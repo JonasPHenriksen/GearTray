@@ -17,6 +17,14 @@ obj/
 .mingit/
 git.bat
 
+# ---------------------------------------------------------------------
+# The .NET SDK kept inside the project folder, the same way: .dotnet/ is
+# the official SDK zip unpacked and .nuget/ holds NuGet's packages and
+# caches. build.bat uses both, so nothing is installed machine-wide.
+# ---------------------------------------------------------------------
+.dotnet/
+.nuget/
+
 # Windows litter
 Thumbs.db
 desktop.ini

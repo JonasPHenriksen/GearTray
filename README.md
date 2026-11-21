@@ -117,6 +117,14 @@ build.bat
 publish\GearTray.exe --install-startup      (run as administrator)
 ```
 
+`build.bat` uses the .NET 10 SDK kept inside this folder: `.dotnet\` is the
+official SDK zip (`dotnet-sdk-10.0.x-win-x64.zip` from
+[dotnet.microsoft.com](https://dotnet.microsoft.com/download/dotnet/10.0))
+unpacked, NuGet's packages and caches go to `.nuget\`, and `nuget.config` is
+the only NuGet config it reads. Both folders are gitignored and nothing is
+installed machine-wide; without `.dotnet\`, a dotnet SDK on PATH builds it
+instead. The installed GearTray itself needs only the .NET 10 Desktop Runtime.
+
 To update, run the same two lines; the installer asks the running GearTray to
 exit before replacing it (versions before 0.3.0 have to be exited from the tray
 icon first).
