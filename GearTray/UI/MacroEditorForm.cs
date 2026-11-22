@@ -20,6 +20,7 @@ internal sealed class MacroEditorForm : Form
     private readonly CheckBox _alt = new() { Text = "Alt", AutoSize = true };
     private readonly RadioButton _modeKeys = new() { Text = "Play recorded key presses", AutoSize = true, Checked = true };
     private readonly RadioButton _modeText = new() { Text = "Type this text", AutoSize = true };
+    private readonly RadioButton _modeScreen = new() { Text = "Switch to the other screen", AutoSize = true };
     private readonly Button _record = new() { Text = "Record", AutoSize = true };
     private readonly ListBox _steps = new() { Width = 420, Height = 150, IntegralHeight = false };
     private readonly CheckBox _timing = new() { Text = "Keep the recorded timing", AutoSize = true, Checked = true };
@@ -50,7 +51,7 @@ internal sealed class MacroEditorForm : Form
         g.Dock = DockStyle.None;
         Ui.Row(g, "Name", _name);
         Ui.Row(g, "Trigger key", Section.Line(_trigger, _ctrl, _shift, _alt));
-        Ui.Row(g, "Does", Section.Line(_modeKeys, _modeText));
+        Ui.Row(g, "Does", Section.Line(_modeKeys, _modeText, _modeScreen));
         Ui.Row(g, "", _record);
         Ui.Row(g, "Key presses", _steps);
         Ui.Row(g, "", _timing);
@@ -69,11 +70,13 @@ internal sealed class MacroEditorForm : Form
         _recorded.AddRange(Result.Steps);
         _timing.Checked = Result.KeepTiming;
         _text.Text = Result.Text ?? "";
-        if (!string.IsNullOrEmpty(Result.Text)) _modeText.Checked = true;
+        if (Result.SwitchScreen) _modeScreen.Checked = true;
+        else if (!string.IsNullOrEmpty(Result.Text)) _modeText.Checked = true;
         ShowSteps();
         UpdateMode();
 
         _modeKeys.CheckedChanged += (_, _) => UpdateMode();
+        _modeText.CheckedChanged += (_, _) => UpdateMode();
         _record.Click += (_, _) => ToggleRecording();
         ok.Click += (_, _) => Save();
         FormClosing += (_, _) => { if (_recording) StopRecording(); };
@@ -83,7 +86,8 @@ internal sealed class MacroEditorForm : Form
     {
         bool keys = _modeKeys.Checked;
         _record.Enabled = _steps.Enabled = _timing.Enabled = keys;
-        _text.Enabled = !keys;
+        _text.Enabled = _modeText.Checked;
+        if (_modeScreen.Checked && (_name.Text is "" or "Macro")) _name.Text = "Switch screen";
     }
 
     private void ToggleRecording()
@@ -142,6 +146,7 @@ internal sealed class MacroEditorForm : Form
             Steps = _modeKeys.Checked ? [.. _recorded] : [],
             Text = _modeText.Checked ? _text.Text : null,
             KeepTiming = _timing.Checked,
+            SwitchScreen = _modeScreen.Checked,
         };
         DialogResult = DialogResult.OK;
         Close();

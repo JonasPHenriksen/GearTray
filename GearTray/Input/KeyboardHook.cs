@@ -59,7 +59,7 @@ public sealed unsafe class KeyboardHook : IDisposable
         _blockAltTab = blockAltTab;
         _blockAltF4 = blockAltF4;
         _remaps = remaps.Where(r => r.From != 0).GroupBy(r => r.From).ToDictionary(g => g.Key, g => g.Last().To);
-        _macros = macros.Where(m => m.Enabled && m.TriggerVk != 0 && (m.Steps.Count > 0 || !string.IsNullOrEmpty(m.Text))).ToArray();
+        _macros = macros.Where(m => m.Enabled && m.TriggerVk != 0 && m.HasAction).ToArray();
         UpdateRunning();
     }
 
@@ -143,6 +143,7 @@ public sealed unsafe class KeyboardHook : IDisposable
                     foreach (var m in _macros)
                     {
                         if (m.TriggerVk != vk || m.Ctrl != Down(VK_CONTROL) || m.Shift != Down(VK_SHIFT) || m.Alt != Down(VK_MENU)) continue;
+                        if (m.SwitchScreen && _swallowUp.Contains(vk)) return 1; // held down: switch once, not on every repeat
                         _swallowUp.Add(vk);
                         MacroPlayer.Play(m);
                         return 1;
@@ -170,6 +171,7 @@ public static class KeyNames
     /// <summary>Readable key name as Windows shows it ("Caps Lock", "Right Ctrl").</summary>
     public static string Name(int vk)
     {
+        if (vk == 0x13) return "Pause"; // its scan code is E1 1D 45, which would read as "Ctrl"
         uint scan = MapVirtualKeyW((uint)vk, 4 /* VK_TO_VSC_EX */);
         if (scan != 0)
         {

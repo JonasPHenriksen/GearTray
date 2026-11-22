@@ -22,11 +22,17 @@ public sealed class Macro
     public string? Text { get; set; }
     /// <summary>Play the recorded delays (false = as fast as possible, 10 ms apart).</summary>
     public bool KeepTiming { get; set; } = true;
+    /// <summary>Instead of keys or text: show only the next connected monitor (AOC only ↔ MSI only).</summary>
+    public bool SwitchScreen { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasAction => SwitchScreen || Steps.Count > 0 || !string.IsNullOrEmpty(Text);
 
     public string TriggerName =>
         (Ctrl ? "Ctrl+" : "") + (Shift ? "Shift+" : "") + (Alt ? "Alt+" : "") + (TriggerVk == 0 ? "?" : KeyNames.Name(TriggerVk));
 
-    public string Summary => !string.IsNullOrEmpty(Text)
+    public string Summary => SwitchScreen ? "switches to the other screen"
+        : !string.IsNullOrEmpty(Text)
         ? $"types “{(Text.Length > 30 ? Text[..30] + "…" : Text)}”"
         : $"{Steps.Count(s => !s.Up)} key presses";
 
@@ -58,6 +64,17 @@ public static unsafe class MacroPlayer
     public static void Play(Macro m)
     {
         if (Interlocked.Exchange(ref _playing, 1) == 1) return;
+        if (m.SwitchScreen)
+        {
+            // off the hook thread: a display change takes a second or two, far longer than a hook may block
+            new Thread(() =>
+            {
+                try { GearTray.Util.Displays.Switch(); }
+                catch (Exception ex) { GearTray.Util.Log.Error($"Screen switch failed: {ex.Message}"); }
+                finally { Volatile.Write(ref _playing, 0); }
+            }) { IsBackground = true, Name = "GearTray screen switch" }.Start();
+            return;
+        }
         var steps = m.Steps.ToList();
         string? text = m.Text;
         bool timing = m.KeepTiming;

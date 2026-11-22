@@ -184,5 +184,16 @@ public sealed class SettingsForm : Form
                 part.Save(Path.Combine(dir, $"section-{section.Id}.png"), System.Drawing.Imaging.ImageFormat.Png);
             }
         }
+        // The macro editor, filled in as a screen-switch macro on Pause.
+        var sample = new Input.Macro { Name = "Switch screen", TriggerVk = 0x13, SwitchScreen = true };
+        using var dlg = new MacroEditorForm(_tray, sample) { StartPosition = FormStartPosition.Manual, Location = new Point(-4000, -4000), ShowInTaskbar = false };
+        dlg.Show();
+        await Task.Delay(500);
+        using (var shot = new Bitmap(dlg.Width, dlg.Height))
+        {
+            dlg.DrawToBitmap(shot, new Rectangle(0, 0, shot.Width, shot.Height));
+            shot.Save(Path.Combine(dir, "dialog-macro.png"), System.Drawing.Imaging.ImageFormat.Png);
+        }
+        dlg.Close();
     }
 }

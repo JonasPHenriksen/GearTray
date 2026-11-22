@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.0 (2026-11-22)
+
+- **Switch screens with one key.** A macro can now "Switch to the other
+  screen" instead of playing keys or typing: each press shows only the next
+  connected monitor and turns the other off (here: AOC only ↔ MSI only). It
+  uses the same Windows display settings as Win+P, so each monitor comes back
+  with the resolution and refresh rate Windows remembers for it (the MSI at
+  175 Hz). Holding the key switches once. Set up on Pause/Break.
+- The Pause key is now named "Pause" in key boxes (it read as "Ctrl").
+- `--screens` lists the connected monitors and whether each is on;
+  `--switch-screen` does what the macro does. `--screenshot` also saves the
+  macro editor.
+
 ## 0.13.0 (2026-11-15)
 
 - **Burn-in protection section** on the Headset tab, each part switchable:

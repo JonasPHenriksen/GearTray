@@ -25,6 +25,8 @@ namespace GearTray;
 ///   --write-icon FILE.ico [PREVIEW.png]       write GearTray.ico (and a preview sheet) from the logo drawing
 ///   --theme-preview FILE.png                  sample window in the light and the dark look, captured from the screen
 ///   --weather PLACE                           look a place up and print its weather now (Open-Meteo)
+///   --screens                                 connected monitors and whether each is on
+///   --switch-screen                           show only the next monitor (what a "switch screen" macro does)
 /// Global: --trace (log every HID report), --out FILE. Several commands can be chained with ";;".
 /// </summary>
 internal static class Cli
@@ -33,7 +35,7 @@ internal static class Cli
         ["--probe", "--list-hid", "--mouse", "--mouse-light", "--kb-light", "--kb-gamemode", "--headset", "--install-startup", "--uninstall-startup",
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
-         "--open-test", "--write-icon", "--theme-preview", "--weather"];
+         "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -119,6 +121,15 @@ internal static class Cli
                     return XboxLight(rest);
                 case "--xbox-light-test":
                     return XboxLightTest();
+                case "--screens":
+                    foreach (var m in Displays.List()) Console.WriteLine($"{m.Name}: {(m.Active ? FormattableString.Invariant($"on, {m.Hz:0.##} Hz") : "off")} (output {m.TargetId})");
+                    return 0;
+                case "--switch-screen":
+                {
+                    string? name = Displays.Switch();
+                    Console.WriteLine(name is null ? "Nothing to switch to" : $"Now showing {name}");
+                    return name is null ? 1 : 0;
+                }
             }
 
             using var mgr = CreateManager();
