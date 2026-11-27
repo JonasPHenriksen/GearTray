@@ -101,7 +101,7 @@ public sealed class TrayContext : ApplicationContext
             _rescanTimer.Stop();
             _rescanTimer.Start();
             if (Settings.Controller.LightCustom) { _lightTimer.Stop(); _lightTimer.Start(); }
-        }, ShowSettings, OnDisplayState, () => { Log.Info("Exiting for an update"); ExitThread(); });
+        }, ShowSettings, OnDisplayState, () => { Log.Info("Exiting for an update"); ExitThread(); }, OnSessionEnd);
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _hook.KeyEvent += (vk, scan, extended, up) =>
         {
@@ -298,6 +298,18 @@ public sealed class TrayContext : ApplicationContext
             ApplyHeadsetScreen();
             ReapplyControllerLight();
         }, null);
+    }
+
+    /// <summary>
+    /// Windows is shutting down, restarting or signing out. It ends GearTray without the normal exit, so the history is
+    /// saved here: written out when Windows asks, and finished (the minute, any game session) once it's certain.
+    /// </summary>
+    private void OnSessionEnd(bool final)
+    {
+        if (!final) { History.Flush(); return; }
+        Log.Info("Windows is ending the session: saving the history");
+        Sampler.Use("history", false);
+        History.SessionEnding();
     }
 
     private void OnDisplayState(bool on)

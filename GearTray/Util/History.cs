@@ -77,7 +77,7 @@ public sealed class History : IDisposable
     public void OnSample(PcSample s)
     {
         var cfg = _settings();
-        if (!cfg.Enabled) return;
+        if (!cfg.Enabled || _stopped) return;
         lock (_gate)
         {
             if (cfg.Sessions || cfg.FrameTimes) TrackSession(s, cfg);
@@ -662,8 +662,20 @@ public sealed class History : IDisposable
             Ram.Avg, Vram.Avg, Fps.Avg, FpsLow.Avg, Down.Avg, Up.Avg);
     }
 
-    public void Dispose()
+    /// <summary>
+    /// Windows is shutting down, restarting or signing out: it ends GearTray without a normal exit, so finish the minute
+    /// and any game session and write everything now. Readings after this are ignored.
+    /// </summary>
+    public void SessionEnding() => Stop("GearTray stopped (Windows is shutting down or signing out)");
+
+    public void Dispose() => Stop("GearTray stopped");
+
+    private volatile bool _stopped;
+
+    private void Stop(string why)
     {
+        if (_stopped) return;
+        _stopped = true;
         _upkeep?.Dispose();
         _upkeep = null;
         lock (_gate)
@@ -671,7 +683,7 @@ public sealed class History : IDisposable
             EndMinute();
             EndSession();
         }
-        Note("gear", "GearTray stopped");
+        Note("gear", why);
         Flush();
     }
 

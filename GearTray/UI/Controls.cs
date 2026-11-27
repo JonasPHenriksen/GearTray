@@ -124,11 +124,13 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
 {
     private const string Caption = "GearTray device watcher";
     private const int WM_DEVICECHANGE = 0x0219, WM_POWERBROADCAST = 0x0218, PBT_POWERSETTINGCHANGE = 0x8013;
+    private const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
     private const int WM_SHOW_SETTINGS = 0x8000 + 0x47; // WM_APP + 0x47
     private const int WM_EXIT = 0x8000 + 0x48;          // from an (elevated) installer replacing the exe
     private static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
     private readonly Action _onChange, _onShow, _onExit;
     private readonly Action<bool> _onDisplay;
+    private readonly Action<bool>? _onSessionEnd;
     private readonly IntPtr _powerNotify;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -147,12 +149,17 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
 
     /// <param name="onDisplay">Called with false when the displays turn off, true when they come back.</param>
     /// <param name="onExit">Called when an installer asks this instance to exit so it can replace the exe.</param>
-    public DeviceChangeWindow(Action onChange, Action onShow, Action<bool> onDisplay, Action onExit)
+    /// <param name="onSessionEnd">
+    /// Windows is about to shut down, restart or sign out: called with false when it asks (it may still be cancelled),
+    /// then with true when it's certain. Windows ends the process soon after, without a normal exit.
+    /// </param>
+    public DeviceChangeWindow(Action onChange, Action onShow, Action<bool> onDisplay, Action onExit, Action<bool>? onSessionEnd = null)
     {
         _onChange = onChange;
         _onShow = onShow;
         _onDisplay = onDisplay;
         _onExit = onExit;
+        _onSessionEnd = onSessionEnd;
         CreateHandle(new CreateParams { Caption = Caption });
         // Let a non-elevated second launch reach this (possibly elevated) window. WM_EXIT stays blocked for
         // non-elevated senders: only an installer running as administrator may close an elevated GearTray.
@@ -165,6 +172,8 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
         if (m.Msg == WM_DEVICECHANGE) _onChange();
         else if (m.Msg == WM_SHOW_SETTINGS) _onShow();
         else if (m.Msg == WM_EXIT) _onExit();
+        else if (m.Msg == WM_QUERYENDSESSION) _onSessionEnd?.Invoke(false);           // DefWindowProc answers "yes, go ahead"
+        else if (m.Msg == WM_ENDSESSION && m.WParam != IntPtr.Zero) _onSessionEnd?.Invoke(true);
         else if (m.Msg == WM_POWERBROADCAST && (int)m.WParam == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
         {
             // POWERBROADCAST_SETTING: GUID, DWORD length, data (0 = off, 1 = on, 2 = dimmed)

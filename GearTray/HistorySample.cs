@@ -129,6 +129,45 @@ internal static class HistorySample
         public double? Fps => _fps.Avg;
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+
+    /// <summary>
+    /// The shutdown path: 40 seconds of a pretend game fed to a history, then the tray's hidden window gets Windows'
+    /// WM_QUERYENDSESSION and WM_ENDSESSION. The game session and the rest must be on disk afterwards.
+    /// </summary>
+    public static int EndSessionTest()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"geartray-endsession-test-{Environment.ProcessId}");
+        var cfg = new HistorySettings();
+        var history = new History(dir, () => cfg, () => [], _ => false);
+        using var me = Process.GetCurrentProcess();
+        var game = new GameSession("Test game", (uint)me.Id, me.StartTime.ToFileTime());
+        var stats = new PcStatsInfo(30, 10, 64, 90, 65, 8, 16, 70, 150, 100, 150) { CpuCoreMax = 60, GpuPowerW = 250 };
+        var start = DateTime.Now.AddSeconds(-40);
+        for (int i = 0; i < 40; i++) history.OnSample(new PcSample(start.AddSeconds(i), stats, 0.1, 0.01, game));
+        Console.WriteLine($"Fed 40 seconds of \"{game.Name}\"; on disk before the shutdown messages: {(Directory.Exists(dir) ? Directory.GetFiles(dir).Length : 0)} file(s)");
+
+        using var window = new UI.DeviceChangeWindow(() => { }, () => { }, _ => { }, () => { },
+            final => { if (final) history.SessionEnding(); else history.Flush(); });
+        SendMessageW(window.Handle, 0x0011, IntPtr.Zero, IntPtr.Zero);   // WM_QUERYENDSESSION
+        Console.WriteLine($"After WM_QUERYENDSESSION: perf rows on disk {PerfRows()}, session rows {Rows("sessions.csv")}");
+        SendMessageW(window.Handle, 0x0016, (IntPtr)1, IntPtr.Zero);     // WM_ENDSESSION, ending
+        history.OnSample(new PcSample(DateTime.Now, stats, 0, 0, game)); // after the end: must be ignored
+        history.Flush();
+        int sessions = Rows("sessions.csv");
+        var events = Directory.GetFiles(dir, "events-*.csv").SelectMany(File.ReadAllLines).Skip(1).ToList();
+        Console.WriteLine($"After WM_ENDSESSION: perf rows {PerfRows()}, session rows {sessions}");
+        foreach (var e in events) Console.WriteLine("  event: " + e);
+        bool ok = PerfRows() == 40 && sessions == 1 && events.Any(e => e.Contains("Test game ended")) && events.Any(e => e.Contains("Windows is shutting down"));
+        Console.WriteLine(ok ? "PASS: everything was saved" : "FAIL");
+        try { Directory.Delete(dir, recursive: true); } catch (Exception) { }
+        return ok ? 0 : 1;
+
+        int Rows(string file) => File.Exists(Path.Combine(dir, file)) ? File.ReadAllLines(Path.Combine(dir, file)).Length - 1 : 0;
+        int PerfRows() => Directory.Exists(dir) ? Directory.GetFiles(dir, "perf-*.csv").Sum(f => File.ReadAllLines(f).Length - 1) : 0;
+    }
+
     /// <summary>Runs the sampler and recorder as the tray would (desktop, then a pretend game) and reports the cost.</summary>
     public static int Bench(int seconds)
     {

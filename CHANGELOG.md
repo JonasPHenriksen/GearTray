@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.1 (2026-11-27)
+
+- **The history is saved when Windows shuts down, restarts or signs out.**
+  Windows ends GearTray then without its normal exit (the log had 46 starts
+  but only 13 exits), so the last up to 30 seconds of rows, and the session of
+  a game still running, were lost. GearTray now writes everything out when
+  Windows asks to end the session, and finishes the minute and any game
+  session once it's certain. `--endsession-test` checks this path.
+
 ## 0.15.0 (2026-11-27)
 
 - **Insights tab and the PC's history.** GearTray now keeps a history in

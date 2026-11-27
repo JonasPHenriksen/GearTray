@@ -36,7 +36,7 @@ internal static class Cli
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
-         "--hardware"];
+         "--hardware", "--endsession-test"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -137,6 +137,8 @@ internal static class Cli
                     return 0;
                 case "--history-bench":
                     return HistorySample.Bench(rest.Count > 1 ? int.Parse(rest[1]) : 30);
+                case "--endsession-test":
+                    return HistorySample.EndSessionTest();
                 case "--hardware":
                 {
                     var sw = System.Diagnostics.Stopwatch.StartNew();

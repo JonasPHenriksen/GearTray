@@ -260,6 +260,7 @@ whole test run).
 --history-sample DIR                 write a made-up history (with this PC's real hardware list) for previews
 --history-bench SECONDS              what recording the history costs: each reading's parts, CPU use, file sizes
 --hardware                           the hardware list, disk health and the last 30 days of Windows' problem reports
+--endsession-test                    a pretend game session, then Windows' shutdown messages: is everything saved?
 ```
 
 ## How it talks to the devices
