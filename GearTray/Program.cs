@@ -29,7 +29,11 @@ internal static class Program
                 return Cli.Run(args);
 
             if (args.Length > 1 && args[0].Equals("--screenshot", StringComparison.OrdinalIgnoreCase))
+            {
+                // --history DIR: show the Insights tab with the history in DIR (e.g. made by --history-sample).
+                if (args.Length > 3 && args[2].Equals("--history", StringComparison.OrdinalIgnoreCase)) TrayContext.HistoryDirectoryOverride = args[3];
                 return Screenshot(args[1]);
+            }
 
             return RunTray(fromStartupTask: args.Contains("--startup", StringComparer.OrdinalIgnoreCase));
         }

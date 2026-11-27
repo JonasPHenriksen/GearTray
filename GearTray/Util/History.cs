@@ -1,0 +1,713 @@
+using System.Globalization;
+using System.IO.Compression;
+using System.Text;
+using System.Text.Json;
+using GearTray.Devices;
+using GearTray.Input;
+
+namespace GearTray.Util;
+
+/// <summary>
+/// The PC's history for the Insights tab and for later analysis: CSV files in Log.Directory\history (README.txt there
+/// lists them). Fed by the shared PcSampler once a second (in games every second becomes a row; on the desktop a
+/// minute becomes one row of averages and maxima), by the tray (batteries, devices, sleep and wake) and by an hourly
+/// upkeep on a low-priority thread (Windows' problem reports, the hardware list and disks once a day, summaries,
+/// compression and cleanup). Rows are kept in memory and written every 30 seconds, so the disk is touched rarely.
+/// Never records key presses, input of any kind, window titles, non-game programs, media, the screen, sound, serial
+/// numbers, network addresses or places.
+/// </summary>
+public sealed class History : IDisposable
+{
+    public static string DefaultDirectory => Path.Combine(Log.Directory, "history");
+
+    public const string PerfHeader = "time,seconds,game,cpu,cpu_max,cpu_core_max,cpu_temp,cpu_temp_max,gpu,gpu_max,gpu_temp,gpu_temp_max," +
+                                     "gpu_power_w,gpu_clock_mhz,gpu_mem_clock_mhz,gpu_fan,gpu_limit,ram_gb,vram_gb,fps,fps_low,down_mbs,up_mbs";
+    public const string SessionHeader = "start,end,minutes,game,fps_avg,fps_1pct_low,hitches,limited_by,cpu_avg,cpu_core_max,cpu_temp_max," +
+                                        "gpu_avg,gpu_temp_max,gpu_power_avg_w,vram_max_gb,ram_max_gb";
+    public const string DailyHeader = "date,hours_on,gaming_minutes,sessions,cpu_avg,cpu_temp_max,gpu_avg,gpu_temp_max,gpu_power_avg_w,fps_avg,down_gb,up_gb";
+    public const string EventHeader = "time,kind,text";
+    public const string BatteryHeader = "time,device,percent,charging";
+    public const string DiskHeader = "date,disk,model,size_gb,free_gb,drives,temp_c,wear_pct,spare_pct,media_errors,power_on_hours,unsafe_shutdowns";
+
+    public string Directory { get; }
+    private readonly Func<HistorySettings> _settings;
+    private readonly Func<IEnumerable<GearDevice>> _devices;
+    private readonly Func<string, bool> _isGame;
+    private readonly object _gate = new();
+    private readonly object _writeGate = new();
+    private readonly Dictionary<string, StringBuilder> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _started = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _flushedAt = DateTime.UtcNow;
+    private Agg? _minute;
+    private DateTime _minuteStart;
+    private Session? _session;
+    private readonly Dictionary<string, (int Percent, bool Charging)> _battery = [];
+    private readonly Dictionary<string, bool> _connected = [];
+    private readonly List<float> _frames = [];
+    private System.Threading.Timer? _upkeep;
+    private int _upkeepBusy;
+
+    /// <param name="devices">The peripherals, for the hardware list (read on the upkeep thread; only names and details).</param>
+    /// <param name="isGame">Whether a program path is a game: only games' crashes are recorded.</param>
+    public History(string directory, Func<HistorySettings> settings, Func<IEnumerable<GearDevice>> devices, Func<string, bool> isGame)
+    {
+        Directory = directory;
+        _settings = settings;
+        _devices = devices;
+        _isGame = isGame;
+    }
+
+    /// <summary>Begin: the README, a "GearTray started" event, and the upkeep (first after 2 minutes, then hourly).</summary>
+    public void Start()
+    {
+        if (_upkeep is not null) return;
+        try
+        {
+            System.IO.Directory.CreateDirectory(Directory);
+            string readme = Path.Combine(Directory, "README.txt");
+            if (!File.Exists(readme) || File.ReadAllText(readme) != Readme) File.WriteAllText(readme, Readme);
+        }
+        catch (Exception ex) { Log.Warn("History folder: " + ex.Message); }
+        if (_settings().Events) Event("gear", $"GearTray {Application.ProductVersion} started");
+        _upkeep = new System.Threading.Timer(_ => _ = Upkeep(), null, TimeSpan.FromMinutes(2), TimeSpan.FromHours(1));
+    }
+
+    // ---------- once a second, from the sampler ----------
+
+    public void OnSample(PcSample s)
+    {
+        var cfg = _settings();
+        if (!cfg.Enabled) return;
+        lock (_gate)
+        {
+            if (cfg.Sessions || cfg.FrameTimes) TrackSession(s, cfg);
+            bool perf = cfg.Performance && s.Stats is not null;
+            if (perf || cfg.Network)
+            {
+                var stats = cfg.Performance ? s.Stats : null;
+                double? down = cfg.Network ? s.Down : null, up = cfg.Network ? s.Up : null;
+                if (s.Game is not null)
+                {
+                    EndMinute();
+                    var one = new Agg();
+                    one.Add(stats, down, up);
+                    Add($"perf-{s.Time:yyyy-MM-dd}.csv", PerfHeader, one.Row(s.Time, s.Game.Name));
+                }
+                else
+                {
+                    var minute = new DateTime(s.Time.Year, s.Time.Month, s.Time.Day, s.Time.Hour, s.Time.Minute, 0);
+                    if (_minute is not null && minute != _minuteStart) EndMinute();
+                    if (_minute is null) { _minute = new Agg(); _minuteStart = minute; }
+                    _minute.Add(stats, down, up);
+                }
+            }
+        }
+        if (DateTime.UtcNow - _flushedAt > TimeSpan.FromSeconds(30)) Flush();
+    }
+
+    private void EndMinute()
+    {
+        if (_minute is { Seconds: > 0 } m) Add($"perf-{_minuteStart:yyyy-MM-dd}.csv", PerfHeader, m.Row(_minuteStart, null));
+        _minute = null;
+    }
+
+    private sealed class Session
+    {
+        public required GameSession Game;
+        public DateTime Start, Last;
+        public readonly Agg Agg = new();
+        public readonly Dictionary<string, int> Bound = [];
+        public (long Frames, int Low, int Hitches)? Frames;
+        public int? FpsAvg;
+        public string? FrameFile;
+    }
+
+    private void TrackSession(PcSample s, HistorySettings cfg)
+    {
+        var game = s.Game;
+        if (_session is not null && (game is null || game.Pid != _session.Game.Pid || game.CreatedFileTime != _session.Game.CreatedFileTime))
+            EndSession();
+        if (game is null) return;
+        if (_session is null)
+        {
+            _session = new Session { Game = game, Start = s.Time, Last = s.Time };
+            if (cfg.Events) Event("game", $"{game.Name} started");
+        }
+        var ses = _session;
+        ses.Last = s.Time;
+        ses.Agg.Add(s.Stats, null, null);
+        if (s.Stats is { Fps: > 0 } st)
+        {
+            string bound = st.Gpu >= 95 ? "GPU" : st.CpuCoreMax >= 90 ? "CPU" : st.Gpu < 80 && st.CpuCoreMax < 80 ? "cap" : "mixed";
+            ses.Bound[bound] = ses.Bound.GetValueOrDefault(bound) + 1;
+            ses.Frames = FpsCounter.SessionFrames() ?? ses.Frames;
+            ses.FpsAvg = st.FpsAvg ?? ses.FpsAvg;
+            if (cfg.FrameTimes)
+            {
+                _frames.Clear();
+                FpsCounter.DrainFrameTimes(_frames);
+                if (_frames.Count > 0)
+                {
+                    ses.FrameFile ??= Path.Combine("frametimes", $"{ses.Start:yyyy-MM-dd HHmm} {SafeName(game.Name)}.csv");
+                    var sb = new StringBuilder(_frames.Count * 6);
+                    foreach (var f in _frames) sb.Append(f.ToString("0.##", CultureInfo.InvariantCulture)).Append('\n');
+                    Add(ses.FrameFile, "ms", sb.ToString(), raw: true);
+                }
+            }
+        }
+    }
+
+    private void EndSession()
+    {
+        var ses = _session;
+        _session = null;
+        if (ses is null) return;
+        var cfg = _settings();
+        double minutes = (ses.Last - ses.Start).TotalMinutes;
+        if (cfg.Events) Event("game", $"{ses.Game.Name} ended after {Duration(ses.Last - ses.Start)}");
+        if (!cfg.Sessions || minutes < 0.5) return;
+        var a = ses.Agg;
+        string? limited = null;
+        int total = ses.Bound.Values.Sum();
+        if (total > 0)
+        {
+            var top = ses.Bound.MaxBy(kv => kv.Value);
+            limited = $"{top.Key} {100 * top.Value / total}%";
+        }
+        Add("sessions.csv", SessionHeader, Csv.Line(ses.Start, ses.Last, Math.Round(minutes, 1), ses.Game.Name,
+            ses.FpsAvg ?? a.Fps.Avg, ses.Frames?.Low, ses.Frames?.Hitches, limited, a.Cpu.Avg, a.CpuCore.Max, a.CpuTemp.Max,
+            a.Gpu.Avg, a.GpuTemp.Max, a.GpuPower.Avg, a.Vram.Max, a.Ram.Max));
+        Flush();
+    }
+
+    private static string SafeName(string s)
+    {
+        var bad = Path.GetInvalidFileNameChars();
+        var clean = new string(s.Select(c => bad.Contains(c) ? '_' : c).ToArray()).Trim();
+        return clean.Length > 60 ? clean[..60] : clean;
+    }
+
+    public static string Duration(TimeSpan t) => t.TotalHours >= 1 ? $"{(int)t.TotalHours} h {t.Minutes} min" : $"{Math.Max(1, (int)Math.Round(t.TotalMinutes))} min";
+
+    // ---------- from the tray ----------
+
+    /// <summary>A battery reading; written when the level or charging changes. Null = unknown right now (not written).</summary>
+    public void Battery(string device, BatteryInfo? b)
+    {
+        var cfg = _settings();
+        if (!cfg.Enabled || !cfg.Batteries || b is null) return;
+        lock (_gate)
+        {
+            if (_battery.TryGetValue(device, out var last) && last == (b.Percent, b.Charging)) return;
+            _battery[device] = (b.Percent, b.Charging);
+            var now = DateTime.Now;
+            Add($"batteries-{now:yyyy-MM}.csv", BatteryHeader, Csv.Line(now, device, b.Percent, b.Charging));
+        }
+    }
+
+    /// <summary>Which devices are connected now; writes the ones that came or went.</summary>
+    public void Devices(IEnumerable<(string Name, bool Connected)> devices)
+    {
+        var cfg = _settings();
+        if (!cfg.Enabled || !cfg.Events) return;
+        lock (_gate)
+        {
+            foreach (var (name, on) in devices)
+            {
+                bool known = _connected.TryGetValue(name, out bool was);
+                _connected[name] = on;
+                if (known ? was != on : on) Event("device", $"{name} {(on ? "connected" : "disconnected")}");
+            }
+        }
+    }
+
+    /// <summary>Sleep, wake, displays on/off and the like (kind "power"), or any other kind.</summary>
+    public void Note(string kind, string text)
+    {
+        var cfg = _settings();
+        if (cfg.Enabled && cfg.Events) Event(kind, text);
+        if (kind == "power" && text.StartsWith("sleep", StringComparison.Ordinal)) Flush();
+    }
+
+    private void Event(string kind, string text)
+    {
+        var now = DateTime.Now;
+        lock (_gate) Add($"events-{now:yyyy-MM}.csv", EventHeader, Csv.Line(now, kind, text));
+    }
+
+    // ---------- writing ----------
+
+    /// <summary>Queue a line (or, raw, ready-made text) for a file; the header goes first when the file is new.</summary>
+    private void Add(string file, string header, string line, bool raw = false)
+    {
+        lock (_gate)
+        {
+            if (!_pending.TryGetValue(file, out var sb)) _pending[file] = sb = new StringBuilder();
+            if (_started.Add(file) && !File.Exists(Path.Combine(Directory, file))) sb.Append(header).Append('\n');
+            sb.Append(line);
+            if (!raw) sb.Append('\n');
+        }
+    }
+
+    /// <summary>Write what's queued (every 30 s, at a game's end, before sleep and at exit).</summary>
+    public void Flush()
+    {
+        List<(string File, string Text)> work;
+        lock (_gate)
+        {
+            _flushedAt = DateTime.UtcNow;
+            work = _pending.Where(kv => kv.Value.Length > 0).Select(kv => (kv.Key, kv.Value.ToString())).ToList();
+            foreach (var sb in _pending.Values) sb.Clear();
+        }
+        if (work.Count == 0) return;
+        lock (_writeGate)
+        {
+            foreach (var (file, text) in work)
+            {
+                try
+                {
+                    string path = Path.Combine(Directory, file);
+                    System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    Csv.Append(path, text);
+                }
+                catch (Exception ex) { Log.Warn($"History {file}: {ex.Message}"); }
+            }
+        }
+    }
+
+    // ---------- hourly upkeep ----------
+
+    private sealed class State
+    {
+        public DateTime? EventsUntil { get; set; }
+        public DateTime? LastDaily { get; set; }
+        public DateTime? SummarizedUntil { get; set; }
+    }
+
+    private string StatePath => Path.Combine(Directory, "state.json");
+
+    /// <summary>Starts the upkeep on a low-priority background thread (skipped while one runs). force = the daily part too.</summary>
+    public Task Upkeep(bool force = false)
+    {
+        if (Interlocked.Exchange(ref _upkeepBusy, 1) == 1) return Task.CompletedTask;
+        var done = new TaskCompletionSource();
+        var t = new Thread(() =>
+        {
+            try { DoUpkeep(force); }
+            catch (Exception ex) { Log.Warn("History upkeep: " + ex.Message); }
+            finally { Volatile.Write(ref _upkeepBusy, 0); done.SetResult(); }
+        }) { IsBackground = true, Priority = ThreadPriority.Lowest, Name = "GearTray history upkeep" };
+        t.Start();
+        return done.Task;
+    }
+
+    private void DoUpkeep(bool force)
+    {
+        var cfg = _settings();
+        if (!cfg.Enabled) return;
+        State state;
+        try { state = JsonSerializer.Deserialize<State>(File.ReadAllText(StatePath)) ?? new(); }
+        catch (Exception) { state = new(); }
+
+        if (cfg.WindowsProblems)
+        {
+            // The first time, the last 30 days: what happened before GearTray kept a history.
+            var since = state.EventsUntil ?? DateTime.Now.AddDays(-30);
+            state.EventsUntil = WindowsProblems.Read(since, (time, kind, text) =>
+            {
+                lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
+            }, _isGame);
+        }
+
+        var today = DateTime.Today;
+        if (force || state.LastDaily != today)
+        {
+            if (cfg.Hardware)
+            {
+                HardwareList();
+                DiskRows();
+            }
+            Summarize(state);
+            Cleanup(cfg);
+            state.LastDaily = today;
+        }
+        Flush();
+        try { File.WriteAllText(StatePath, JsonSerializer.Serialize(state)); }
+        catch (Exception ex) { Log.Warn("History state: " + ex.Message); }
+    }
+
+    /// <summary>The hardware list as hardware.json; what changed since the last one becomes events.</summary>
+    private void HardwareList()
+    {
+        string path = Path.Combine(Directory, "hardware.json");
+        Dictionary<string, string> old = [];
+        try { old = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path)) ?? []; }
+        catch (Exception) { }
+        var now = HardwareInventory.Collect(_devices());
+        // Peripherals that aren't connected right now keep their last known entry (no "removed" every day it's off).
+        foreach (var (k, v) in old)
+            if (k.StartsWith("Device: ", StringComparison.Ordinal) && !now.ContainsKey(k)) now[k] = v;
+        if (old.Count > 0)
+        {
+            foreach (var (k, v) in now)
+                if (!old.TryGetValue(k, out var before)) Event("change", $"{k}: {v} (new)");
+                else if (before != v) Event("change", $"{k}: {before} → {v}");
+            foreach (var k in old.Keys.Where(k => !now.ContainsKey(k))) Event("change", $"{k}: {old[k]} (gone)");
+        }
+        File.WriteAllText(path, JsonSerializer.Serialize(now, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+    }
+
+    private void DiskRows()
+    {
+        var today = DateTime.Today;
+        foreach (var d in DiskHealth.Read())
+            Add("disks.csv", DiskHeader, Csv.Line(today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), d.Name, d.Model, Math.Round(d.SizeGb),
+                d.FreeGb is double f ? Math.Round(f, 1) : null, d.Drives, d.TempC, d.WearPct, d.SparePct, d.MediaErrors, d.PowerOnHours, d.UnsafeShutdowns));
+    }
+
+    /// <summary>A daily.csv row for every finished day that has rows and no summary yet.</summary>
+    private void Summarize(State state)
+    {
+        var yesterday = DateTime.Today.AddDays(-1);
+        var from = state.SummarizedUntil?.AddDays(1) ?? yesterday.AddDays(-400);
+        var sessions = ReadSessions(Directory).ToList();
+        for (var day = from.Date; day <= yesterday; day = day.AddDays(1))
+        {
+            var file = PerfFile(Directory, day);
+            if (file is null) continue;
+            var d = SummarizeDay(file);
+            int count = sessions.Count(s => s.Start.Date == day);
+            Add("daily.csv", DailyHeader, Csv.Line(day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Math.Round(d.Seconds / 3600.0, 2),
+                Math.Round(d.GameSeconds / 60.0), count, d.Cpu.Avg, d.CpuTempMax.Max, d.Gpu.Avg, d.GpuTempMax.Max, d.Power.Avg, d.Fps.Avg,
+                d.DownGb, d.UpGb));
+        }
+        state.SummarizedUntil = yesterday;
+    }
+
+    public sealed class DaySummary
+    {
+        public double Seconds, GameSeconds, DownGb, UpGb;
+        public readonly Stat Cpu = new(), CpuTempMax = new(), Gpu = new(), GpuTempMax = new(), Power = new(), Fps = new();
+    }
+
+    /// <summary>Totals of one perf file (rows weighted by the seconds they cover).</summary>
+    public static DaySummary SummarizeDay(string file)
+    {
+        var d = new DaySummary();
+        foreach (var r in Csv.Rows(file))
+        {
+            double secs = r.Num("seconds") ?? 0;
+            if (secs <= 0) continue;
+            d.Seconds += secs;
+            if (r.Str("game").Length > 0) d.GameSeconds += secs;
+            d.Cpu.Add(r.Num("cpu"), secs);
+            d.CpuTempMax.Add(r.Num("cpu_temp_max"));
+            d.Gpu.Add(r.Num("gpu"), secs);
+            d.GpuTempMax.Add(r.Num("gpu_temp_max"));
+            d.Power.Add(r.Num("gpu_power_w"), secs);
+            d.Fps.Add(r.Num("fps"), secs);
+            d.DownGb += (r.Num("down_mbs") ?? 0) * secs / 1000;
+            d.UpGb += (r.Num("up_mbs") ?? 0) * secs / 1000;
+        }
+        d.DownGb = Math.Round(d.DownGb, 2);
+        d.UpGb = Math.Round(d.UpGb, 2);
+        return d;
+    }
+
+    /// <summary>One day's perf file (.csv or, once compressed, .csv.gz), or null.</summary>
+    public static string? PerfFile(string dir, DateTime day)
+    {
+        string csv = Path.Combine(dir, $"perf-{day:yyyy-MM-dd}.csv");
+        return File.Exists(csv) ? csv : File.Exists(csv + ".gz") ? csv + ".gz" : null;
+    }
+
+    // ---------- compression and cleanup ----------
+
+    /// <summary>Files that are always kept as they are: small, read often, or still being written.</summary>
+    private static readonly string[] KeepAsIs = ["sessions.csv", "daily.csv", "disks.csv", "hardware.json", "state.json", "README.txt"];
+
+    public sealed record CleanupResult(int Compressed, int Deleted, long BytesBefore, long BytesAfter);
+
+    /// <summary>
+    /// Compresses finished CSV files older than CompressAfterDays (gzip, about a sixth of the size; the Insights tab
+    /// and any CSV tool that reads .gz still read them) and deletes per-second/minute rows and frame times past their
+    /// keep times. Summaries, sessions, events, batteries, disks and the hardware list are never deleted here.
+    /// </summary>
+    public CleanupResult Cleanup(HistorySettings cfg)
+    {
+        Flush();
+        long before = Usage().Bytes;
+        int compressed = 0, deleted = 0;
+        var now = DateTime.Now;
+        HashSet<string> current;
+        lock (_gate) current = new(_pending.Keys.Select(k => Path.GetFullPath(Path.Combine(Directory, k))), StringComparer.OrdinalIgnoreCase);
+        current.Add(Path.GetFullPath(Path.Combine(Directory, $"perf-{now:yyyy-MM-dd}.csv")));
+        current.Add(Path.GetFullPath(Path.Combine(Directory, $"events-{now:yyyy-MM}.csv")));
+        current.Add(Path.GetFullPath(Path.Combine(Directory, $"batteries-{now:yyyy-MM}.csv")));
+        if (!System.IO.Directory.Exists(Directory)) return new(0, 0, 0, 0);
+        foreach (var path in System.IO.Directory.EnumerateFiles(Directory, "*", SearchOption.AllDirectories).ToList())
+        {
+            try
+            {
+                string name = Path.GetFileName(path);
+                if (KeepAsIs.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
+                var age = now - File.GetLastWriteTime(path);
+                bool frames = path.Contains(Path.DirectorySeparatorChar + "frametimes" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                bool perf = name.StartsWith("perf-", StringComparison.OrdinalIgnoreCase);
+                int keep = frames ? cfg.KeepFrameTimesDays : perf ? cfg.KeepDetailDays : 0;
+                if (keep > 0 && age > TimeSpan.FromDays(keep) && !current.Contains(path))
+                {
+                    File.Delete(path);
+                    deleted++;
+                    continue;
+                }
+                if (cfg.CompressAfterDays > 0 && name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)
+                    && age > TimeSpan.FromDays(cfg.CompressAfterDays) && !current.Contains(path))
+                {
+                    Compress(path);
+                    compressed++;
+                }
+            }
+            catch (Exception ex) { Log.Warn($"History cleanup {path}: {ex.Message}"); }
+        }
+        return new(compressed, deleted, before, Usage().Bytes);
+    }
+
+    private static void Compress(string path)
+    {
+        string gz = path + ".gz";
+        using (var src = File.OpenRead(path))
+        {
+            // Appending to an existing .gz adds a second gzip member; readers see one continuous file.
+            using var dst = new FileStream(gz, FileMode.Append, FileAccess.Write);
+            using var zip = new GZipStream(dst, CompressionLevel.SmallestSize);
+            src.CopyTo(zip);
+        }
+        File.SetLastWriteTime(gz, File.GetLastWriteTime(path));
+        File.Delete(path);
+    }
+
+    /// <summary>Everything recorded so far: bytes and files.</summary>
+    public (long Bytes, int Files) Usage()
+    {
+        if (!System.IO.Directory.Exists(Directory)) return (0, 0);
+        long bytes = 0; int files = 0;
+        foreach (var f in new DirectoryInfo(Directory).EnumerateFiles("*", SearchOption.AllDirectories)) { bytes += f.Length; files++; }
+        return (bytes, files);
+    }
+
+    /// <summary>Deletes the whole history (the folder's contents; the README comes back at the next start).</summary>
+    public void DeleteAll()
+    {
+        lock (_gate)
+        {
+            foreach (var sb in _pending.Values) sb.Clear();
+            _started.Clear();
+            _minute = null;
+            _battery.Clear();
+        }
+        lock (_writeGate)
+        {
+            if (!System.IO.Directory.Exists(Directory)) return;
+            foreach (var f in System.IO.Directory.EnumerateFiles(Directory, "*", SearchOption.AllDirectories).ToList())
+                try { File.Delete(f); } catch (Exception ex) { Log.Warn($"History delete {f}: {ex.Message}"); }
+            foreach (var d in System.IO.Directory.EnumerateDirectories(Directory).ToList())
+                try { System.IO.Directory.Delete(d, recursive: true); } catch (Exception) { }
+        }
+        Log.Info("History deleted");
+    }
+
+    // ---------- reading (Insights tab) ----------
+
+    public sealed record SessionRow(DateTime Start, DateTime End, double Minutes, string Game, double? FpsAvg, double? FpsLow, double? Hitches,
+        string LimitedBy, double? CpuTempMax, double? GpuTempMax, double? GpuPower);
+
+    public static IEnumerable<SessionRow> ReadSessions(string dir)
+    {
+        foreach (var file in new[] { "sessions.csv.gz", "sessions.csv" })
+            foreach (var r in Csv.Rows(Path.Combine(dir, file)))
+                if (r.Time("start") is DateTime start)
+                    yield return new SessionRow(start, r.Time("end") ?? start, r.Num("minutes") ?? 0, r.Str("game"), r.Num("fps_avg"),
+                        r.Num("fps_1pct_low"), r.Num("hitches"), r.Str("limited_by"), r.Num("cpu_temp_max"), r.Num("gpu_temp_max"), r.Num("gpu_power_avg_w"));
+    }
+
+    public sealed record EventRow(DateTime Time, string Kind, string Text);
+
+    /// <summary>Events from the monthly files that cover [since, now].</summary>
+    public static IEnumerable<EventRow> ReadEvents(string dir, DateTime since) => ReadMonthly(dir, "events", since)
+        .Select(r => (r, t: r.Time("time")))
+        .Where(x => x.t >= since)
+        .Select(x => new EventRow(x.t!.Value, x.r.Str("kind"), x.r.Str("text")));
+
+    public sealed record BatteryRow(DateTime Time, string Device, int Percent, bool Charging);
+
+    public static IEnumerable<BatteryRow> ReadBatteries(string dir, DateTime since) => ReadMonthly(dir, "batteries", since)
+        .Select(r => (r, t: r.Time("time")))
+        .Where(x => x.t >= since)
+        .Select(x => new BatteryRow(x.t!.Value, x.r.Str("device"), (int)(x.r.Num("percent") ?? 0), x.r.Str("charging") == "1"));
+
+    private static IEnumerable<Dictionary<string, string>> ReadMonthly(string dir, string prefix, DateTime since)
+    {
+        for (var m = new DateTime(since.Year, since.Month, 1); m <= DateTime.Today; m = m.AddMonths(1))
+            foreach (var ext in new[] { ".csv.gz", ".csv" })
+                foreach (var r in Csv.Rows(Path.Combine(dir, $"{prefix}-{m:yyyy-MM}{ext}")))
+                    yield return r;
+    }
+
+    /// <summary>One point per minute (1-second game rows folded into their minute): averages and maxima.</summary>
+    public sealed record MinutePoint(DateTime Time, double? Cpu, double? CpuTemp, double? Gpu, double? GpuTemp, double? Fps, bool Game);
+
+    public static List<MinutePoint> ReadMinutes(string dir, DateTime since)
+    {
+        var points = new List<MinutePoint>();
+        for (var day = since.Date; day <= DateTime.Today; day = day.AddDays(1))
+        {
+            if (PerfFile(dir, day) is not string file) continue;
+            DateTime? cur = null;
+            Stat cpu = new(), cpuT = new(), gpu = new(), gpuT = new(), fps = new();
+            bool game = false;
+            void Emit()
+            {
+                if (cur is DateTime c && c >= since) points.Add(new MinutePoint(c, cpu.Avg, cpuT.Max, gpu.Avg, gpuT.Max, fps.Avg, game));
+                cpu = new(); cpuT = new(); gpu = new(); gpuT = new(); fps = new(); game = false;
+            }
+            foreach (var r in Csv.Rows(file))
+            {
+                if (r.Time("time") is not DateTime t) continue;
+                var minute = new DateTime(t.Year, t.Month, t.Day, t.Hour, t.Minute, 0);
+                if (minute != cur) { Emit(); cur = minute; }
+                double secs = r.Num("seconds") ?? 1;
+                cpu.Add(r.Num("cpu"), secs); cpuT.Add(r.Num("cpu_temp_max")); gpu.Add(r.Num("gpu"), secs); gpuT.Add(r.Num("gpu_temp_max"));
+                fps.Add(r.Num("fps"), secs);
+                game |= r.Str("game").Length > 0;
+            }
+            Emit();
+        }
+        return points;
+    }
+
+    public sealed record DailyRow(DateTime Date, double HoursOn, double GamingMinutes, int Sessions, double? CpuTempMax, double? GpuTempMax, double? FpsAvg);
+
+    /// <summary>The daily summaries, plus today's so far.</summary>
+    public static List<DailyRow> ReadDaily(string dir)
+    {
+        var rows = new List<DailyRow>();
+        foreach (var file in new[] { "daily.csv.gz", "daily.csv" })
+            foreach (var r in Csv.Rows(Path.Combine(dir, file)))
+                if (r.Time("date") is DateTime d)
+                    rows.Add(new DailyRow(d, r.Num("hours_on") ?? 0, r.Num("gaming_minutes") ?? 0, (int)(r.Num("sessions") ?? 0),
+                        r.Num("cpu_temp_max"), r.Num("gpu_temp_max"), r.Num("fps_avg")));
+        if (PerfFile(dir, DateTime.Today) is string today && rows.All(r => r.Date != DateTime.Today))
+        {
+            var s = SummarizeDay(today);
+            int sessions = ReadSessions(dir).Count(x => x.Start.Date == DateTime.Today);
+            rows.Add(new DailyRow(DateTime.Today, s.Seconds / 3600, s.GameSeconds / 60, sessions, s.CpuTempMax.Max, s.GpuTempMax.Max, s.Fps.Avg));
+        }
+        return rows.GroupBy(r => r.Date).Select(g => g.Last()).OrderBy(r => r.Date).ToList();
+    }
+
+    public static Dictionary<string, string> ReadHardware(string dir)
+    {
+        try { return JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(dir, "hardware.json"))) ?? []; }
+        catch (Exception) { return []; }
+    }
+
+    public static List<Dictionary<string, string>> ReadLatestDisks(string dir)
+    {
+        var rows = Csv.Rows(Path.Combine(dir, "disks.csv")).ToList();
+        string last = rows.Count == 0 ? "" : rows[^1].Str("date");
+        return rows.Where(r => r.Str("date") == last).ToList();
+    }
+
+    // ---------- stats ----------
+
+    /// <summary>Running average (optionally weighted) and maximum of a value that may be missing.</summary>
+    public sealed class Stat
+    {
+        private double _sum, _weight, _max = double.MinValue;
+        public void Add(double? v, double weight = 1)
+        {
+            if (v is not double x || !double.IsFinite(x)) return;
+            _sum += x * weight;
+            _weight += weight;
+            if (x > _max) _max = x;
+        }
+        public double? Avg => _weight > 0 ? Math.Round(_sum / _weight, 1) : null;
+        public double? Max => _weight > 0 ? _max : null;
+    }
+
+    /// <summary>One row's worth of samples: a second in games, a minute on the desktop.</summary>
+    private sealed class Agg
+    {
+        public int Seconds;
+        public readonly Stat Cpu = new(), CpuCore = new(), CpuTemp = new(), Gpu = new(), GpuTemp = new(), GpuPower = new(), GpuClock = new(),
+            GpuMemClock = new(), GpuFan = new(), Ram = new(), Vram = new(), Fps = new(), FpsLow = new(), Down = new(), Up = new();
+        private readonly Dictionary<string, int> _limits = [];
+
+        public void Add(PcStatsInfo? s, double? down, double? up)
+        {
+            Seconds++;
+            Down.Add(down);
+            Up.Add(up);
+            if (s is null) return;
+            Cpu.Add(s.Cpu); CpuCore.Add(s.CpuCoreMax); CpuTemp.Add(s.CpuTemp);
+            Gpu.Add(s.Gpu); GpuTemp.Add(s.GpuTemp); GpuPower.Add(s.GpuPowerW); GpuClock.Add(s.GpuClockMhz); GpuMemClock.Add(s.GpuMemClockMhz);
+            GpuFan.Add(s.GpuFan); Ram.Add(s.RamUsedGb); Vram.Add(s.VramUsedGb); Fps.Add(s.Fps); FpsLow.Add(s.FpsLow);
+            if (s.GpuLimit is string l) _limits[l] = _limits.GetValueOrDefault(l) + 1;
+        }
+
+        public string Row(DateTime time, string? game) => Csv.Line(time, Seconds, game,
+            Cpu.Avg, Cpu.Max, CpuCore.Max, CpuTemp.Avg, CpuTemp.Max, Gpu.Avg, Gpu.Max, GpuTemp.Avg, GpuTemp.Max,
+            GpuPower.Avg, GpuClock.Avg, GpuMemClock.Avg, GpuFan.Avg, _limits.Count == 0 ? null : _limits.MaxBy(kv => kv.Value).Key,
+            Ram.Avg, Vram.Avg, Fps.Avg, FpsLow.Avg, Down.Avg, Up.Avg);
+    }
+
+    public void Dispose()
+    {
+        _upkeep?.Dispose();
+        _upkeep = null;
+        lock (_gate)
+        {
+            EndMinute();
+            EndSession();
+        }
+        Note("gear", "GearTray stopped");
+        Flush();
+    }
+
+    private const string Readme = """
+        GearTray history: what this PC did, for the Insights tab and for anyone (or any tool) analysing it later.
+        All times are local. Numbers use a dot. Files ending in .gz are the same CSV compressed with gzip.
+
+        perf-YYYY-MM-DD.csv     One row per second while a game runs (seconds = 1, game = its name), otherwise one row
+                                per minute (seconds = how many 1-second readings it covers) with averages, and *_max
+                                columns with the highest reading of that minute.
+            cpu / cpu_max           total CPU load %
+            cpu_core_max            load % of the busiest logical processor (a single-thread limit shows here)
+            cpu_temp / _max         CPU temperature (Tctl) °C, through PawnIO
+            gpu / gpu_max           GPU load %          gpu_temp / _max   GPU temperature °C
+            gpu_power_w             GPU board power      gpu_clock_mhz / gpu_mem_clock_mhz   clocks
+            gpu_fan                 GPU fan %            gpu_limit         what held the GPU clock back: power, thermal, idle
+            ram_gb / vram_gb        memory in use (GiB)
+            fps / fps_low           frames per second and the 1% low of the last 10 s (games only, DirectX)
+            down_mbs / up_mbs       network MB/s (10^6 bytes)
+        sessions.csv            One row per game session: length, average fps, 1% low over the whole session, hitches
+                                (frames over 50 ms), what it was most likely limited by (GPU = GPU at 95%+, CPU = busiest
+                                core at 90%+, cap = neither busy: a frame cap or v-sync), temperatures, power, memory.
+        daily.csv               One row per day: hours on, gaming minutes, sessions, averages and maxima, network GB.
+        events-YYYY-MM.csv      Things that happened: gear (GearTray start/stop), power (sleep, wake, displays, Windows
+                                start/shut down), device (connected/disconnected), game (start/end), change (in the
+                                hardware list, like a new driver or BIOS), and Windows' own reports: shutdown
+                                (unexpected), crash (games and GearTray only), hardware (WHEA errors), driver, disk, update.
+        batteries-YYYY-MM.csv   Battery level of the mouse, headset, spare battery and controller, when it changes.
+        disks.csv               Once a day per disk: size, free space, temperature, NVMe wear and spare, media errors,
+                                power-on hours, unsafe shutdowns.
+        hardware.json           The hardware list now (CPU, motherboard and BIOS version, memory modules and speed, GPU
+                                and driver, monitors, disks, Windows build, peripherals and firmware). Changes go to events.
+        frametimes/             Only if switched on: one file per game session, every frame's time in ms.
+        state.json              GearTray's own bookkeeping.
+
+        Never recorded: key presses, mouse or controller input, window titles, which (non-game) programs run, music or
+        video, the screen, sound, serial numbers, network addresses, the weather place.
+        """;
+}

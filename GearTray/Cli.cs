@@ -35,7 +35,8 @@ internal static class Cli
         ["--probe", "--list-hid", "--mouse", "--mouse-light", "--kb-light", "--kb-gamemode", "--headset", "--install-startup", "--uninstall-startup",
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
-         "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen"];
+         "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
+         "--hardware"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -129,6 +130,27 @@ internal static class Cli
                     string? name = Displays.Switch();
                     Console.WriteLine(name is null ? "Nothing to switch to" : $"Now showing {name}");
                     return name is null ? 1 : 0;
+                }
+                case "--history-sample":
+                    HistorySample.Write(rest[1]);
+                    Console.WriteLine($"Wrote a sample history to {rest[1]}");
+                    return 0;
+                case "--history-bench":
+                    return HistorySample.Bench(rest.Count > 1 ? int.Parse(rest[1]) : 30);
+                case "--hardware":
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    foreach (var (k, v) in HardwareInventory.Collect([])) Console.WriteLine($"{k}: {v}");
+                    Console.WriteLine($"(hardware list: {sw.ElapsedMilliseconds} ms)");
+                    sw.Restart();
+                    foreach (var d in DiskHealth.Read()) Console.WriteLine(d);
+                    Console.WriteLine($"(disks: {sw.ElapsedMilliseconds} ms)");
+                    sw.Restart();
+                    int n = 0;
+                    WindowsProblems.Read(DateTime.Now.AddDays(-30), (t, kind, text) => { n++; Console.WriteLine($"{t:yyyy-MM-dd HH:mm} [{kind}] {text}"); },
+                        path => Input.GameDetector.IsGamePath(path, [], []));
+                    Console.WriteLine($"(Windows event log, 30 days: {n} entries, {sw.ElapsedMilliseconds} ms)");
+                    return 0;
                 }
             }
 
@@ -481,7 +503,8 @@ internal static class Cli
     {
         var h = mgr.Get<ArctisNovaProWireless>() is { Connected: true } hh ? hh : throw new InvalidOperationException("Base station not connected");
         if (!h.CanDrawScreen) throw new NotSupportedException("No screen channel");
-        using var screen = new Effects.BaseStationScreen(mgr, () => SampleDashboard);
+        using var sampler = new PcSampler(() => null, game => new SamplerNeeds(Stats: true, Fps: false));
+        using var screen = new Effects.BaseStationScreen(mgr, () => SampleDashboard, sampler);
         screen.Start();
         Thread.Sleep(TimeSpan.FromSeconds(Math.Max(3, seconds) / 2.0));
         screen.Popup("Game mode", "On");

@@ -19,6 +19,7 @@ public sealed class AppSettings
     public MouseBatteryLightSettings MouseBatteryLight { get; set; } = new();
     public ControllerSettings Controller { get; set; } = new();
     public HeadsetScreenSettings HeadsetScreen { get; set; } = new();
+    public HistorySettings History { get; set; } = new();
     public List<ProgramProfile> ProgramProfiles { get; set; } = [];
     public bool LightsOff { get; set; }
     public MouseLightingSettings? MouseLightingBeforeOff { get; set; }
@@ -68,6 +69,39 @@ public sealed class HeadsetScreenSettings
     public int OffWhenIdleMinutes { get; set; } = 10;
     /// <summary>The dashboard was showing when GearTray last ran (so the screen gets handed back at startup if needed).</summary>
     public bool WasShowing { get; set; }
+}
+
+/// <summary>
+/// The PC's history (Insights tab): what is recorded and how long it's kept. Never recorded, whatever is ticked: key
+/// presses, mouse or controller input, window titles, which (non-game) programs are used, music, the screen, sound,
+/// serial numbers, network addresses or the weather place.
+/// </summary>
+public sealed class HistorySettings
+{
+    /// <summary>Master switch; off records nothing at all.</summary>
+    public bool Enabled { get; set; } = true;
+    /// <summary>CPU, GPU, temperatures, memory, frame rate: every second in games, min/avg/max per minute otherwise.</summary>
+    public bool Performance { get; set; } = true;
+    /// <summary>Download and upload speed in the performance rows.</summary>
+    public bool Network { get; set; } = true;
+    /// <summary>One row per game session.</summary>
+    public bool Sessions { get; set; } = true;
+    public bool Batteries { get; set; } = true;
+    /// <summary>Devices connecting, sleep and wake, displays on and off, GearTray starting and stopping.</summary>
+    public bool Events { get; set; } = true;
+    /// <summary>The hardware list (and its changes, like a new GPU driver) and disk health, once a day.</summary>
+    public bool Hardware { get; set; } = true;
+    /// <summary>Crashes, unexpected shutdowns, hardware errors and driver resets from Windows' event log, hourly.</summary>
+    public bool WindowsProblems { get; set; } = true;
+    /// <summary>Every frame's time in games, one file per session (about 3 MB an hour at 240 fps).</summary>
+    public bool FrameTimes { get; set; }
+
+    /// <summary>Compress finished files older than this many days; 0 = never.</summary>
+    public int CompressAfterDays { get; set; } = 7;
+    /// <summary>Delete the per-second and per-minute rows after this many days; 0 = keep them. Summaries stay.</summary>
+    public int KeepDetailDays { get; set; } = 90;
+    /// <summary>Delete frame-time files after this many days; 0 = keep them.</summary>
+    public int KeepFrameTimesDays { get; set; } = 14;
 }
 
 /// <summary>Xbox controller preferences.</summary>

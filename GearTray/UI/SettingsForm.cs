@@ -38,6 +38,7 @@ public sealed class SettingsForm : Form
             new HeadsetTab(this, tray),
             new ControllerTab(this, tray),
             new ProgramsTab(this, tray),
+            new InsightsTab(this, tray),
             _general,
         ];
         // Bottom bar: the status line, and the Dark mode switch on the right, where Wabbajack Wizard has it.
@@ -183,6 +184,7 @@ public sealed class SettingsForm : Form
                 section.DrawToBitmap(part, new Rectangle(0, 0, part.Width, part.Height));
                 part.Save(Path.Combine(dir, $"section-{section.Id}.png"), System.Drawing.Imaging.ImageFormat.Png);
             }
+            if (tab is InsightsTab insights) await insights.CaptureChartsAsync(dir);
         }
         // The macro editor, filled in as a screen-switch macro on Pause.
         var sample = new Input.Macro { Name = "Switch screen", TriggerVk = 0x13, SwitchScreen = true };

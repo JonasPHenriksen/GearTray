@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.15.0 (2026-11-27)
+
+- **Insights tab and the PC's history.** GearTray now keeps a history in
+  `Data\history` (CSV, described in its README.txt) and shows it on a new tab:
+  the last 7 days at a glance, CPU and GPU temperatures over 24 hours, 7 or 30
+  days, game sessions (FPS, 1% low, hitches, likely limit), batteries,
+  problems Windows reported, the hardware list with its changes and disk
+  health. Recorded: performance every second in games and per minute
+  otherwise, network speed, sessions, battery changes, devices, sleep and
+  wake, Windows' problem reports (hourly; crashes only of games and GearTray),
+  the hardware list and disks (daily), and optionally every frame's time.
+  Never: key presses, input, window titles, other programs, media, the screen,
+  sound, serial numbers, addresses or places. Every part has its own switch;
+  compression (after 7 days) and cleanup (detail after 90 days, frame times
+  after 14) are adjustable, with Clean up now and Delete all history buttons.
+- **One shared reading** of the PC's load a second for the base-station screen
+  and the history, with only what's needed right now. New: the busiest CPU
+  core, GPU power, clocks, fan and clock limit.
+- **Network speed is ~150× cheaper**: the adapter list is kept and made again
+  only every 30 s or on a network change (it was 3.7 ms every second, now
+  0.02 ms).
+- `--history-sample`, `--history-bench`, `--hardware`; `--screenshot DIR
+  --history HDIR` renders the Insights tab from a given history.
+
 ## 0.14.0 (2026-11-22)
 
 - **Switch screens with one key.** A macro can now "Switch to the other

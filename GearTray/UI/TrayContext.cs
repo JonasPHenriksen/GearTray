@@ -34,6 +34,13 @@ public sealed class TrayContext : ApplicationContext
     public DeviceManager Devices { get; }
     public AppSettings Settings { get; }
     public Task Started { get; }
+    /// <summary>Reads the PC's load once a second for the base-station screen and the history.</summary>
+    public PcSampler Sampler { get; }
+    /// <summary>The PC's history (Insights tab).</summary>
+    public History History { get; }
+
+    /// <summary>Where the history is read from and written to (another folder only for the --screenshot preview).</summary>
+    public static string? HistoryDirectoryOverride { get; set; }
 
     /// <summary>Raised on the UI thread when game mode turns on or off.</summary>
     public event Action? GameModeChanged;
@@ -65,7 +72,11 @@ public sealed class TrayContext : ApplicationContext
         Theme.Set(Settings.DarkMode);
         Devices = DeviceManager.CreateDefault();
         _effects = new EffectEngine(Devices);
-        _screen = new BaseStationScreen(Devices, DashboardSnapshot);
+        Sampler = new PcSampler(() => _games?.RunningGame(), SamplerNeedsNow);
+        History = new History(HistoryDirectoryOverride ?? History.DefaultDirectory, () => Settings.History, () => Devices.Devices,
+            path => GameDetector.IsGamePath(path, Settings.KeyboardFeatures.ExtraGames, Settings.KeyboardFeatures.IgnoredApps));
+        Sampler.Sampled += History.OnSample;
+        _screen = new BaseStationScreen(Devices, DashboardSnapshot, Sampler);
         Devices.DevicesChanged += () => _ui.Post(_ => OnDevicesChanged(), null);
         Devices.DeviceArrived += d =>
         {
@@ -114,6 +125,33 @@ public sealed class TrayContext : ApplicationContext
         RefreshStatus();
         ApplyHeadsetScreen();
         ReapplyControllerLight();
+        ApplyHistory();
+    }
+
+    // ---------- history ----------
+
+    /// <summary>Start or stop recording the history, per the settings.</summary>
+    public void ApplyHistory()
+    {
+        bool on = Settings.History.Enabled;
+        if (on) History.Start(); else History.Flush();
+        Sampler.Use("history", on);
+        if (on) RecordDevices();
+    }
+
+    /// <summary>What the sampler should read this second (called on its thread).</summary>
+    private SamplerNeeds SamplerNeedsNow(bool gameRunning)
+    {
+        var h = Settings.History;
+        bool screenStats = _screen.Running && Settings.HeadsetScreen.ShowPcStats && gameRunning;
+        bool history = h.Enabled && (h.Performance || (gameRunning && (h.Sessions || h.FrameTimes)));
+        return new SamplerNeeds(Stats: screenStats || history, Fps: gameRunning && (screenStats || history));
+    }
+
+    private void RecordDevices()
+    {
+        if (!Settings.History.Enabled) return;
+        History.Devices(Devices.Devices.Select(d => (d.Name, d.Connected)).Append(("Xbox controller", _controllerConnected)));
     }
 
     // ---------- Xbox controller ----------
@@ -231,6 +269,7 @@ public sealed class TrayContext : ApplicationContext
     {
         if (Devices.Get<RazerHuntsmanElite>() is not { Connected: true }) _effects.Stop();
         RefreshStatus();
+        RecordDevices();
         _form?.OnDevicesChanged();
     }
 
@@ -238,6 +277,7 @@ public sealed class TrayContext : ApplicationContext
     {
         if (e.Mode == PowerModes.Suspend)
         {
+            History.Note("power", "sleep");
             _ui.Post(_ =>
             {
                 _effects.Stop();
@@ -246,6 +286,7 @@ public sealed class TrayContext : ApplicationContext
             return;
         }
         if (e.Mode != PowerModes.Resume) return;
+        History.Note("power", "wake");
         _ui.Post(async _ =>
         {
             await Task.Delay(5000);           // let USB devices come back after sleep
@@ -264,6 +305,7 @@ public sealed class TrayContext : ApplicationContext
         if (on == _displayOn) return;
         _displayOn = on;
         Log.Info($"Displays {(on ? "on" : "off")}");
+        History.Note("power", on ? "displays on" : "displays off");
         if (Settings.KeyboardFeatures.LightsOffWhenDisplayOff) ApplyKeyboardLook(persist: false);
     }
 
@@ -497,6 +539,11 @@ public sealed class TrayContext : ApplicationContext
                 ScreenPopup("Controller", _controllerConnected ? "Connected" : "Disconnected");
             _controllerShown = _controllerConnected;
             _controllerBattery = slot >= 0 ? XInput.GetBattery(slot) : null;
+            History.Battery("Mouse", _mouseAsleep ? null : _mouseBattery);
+            History.Battery("Headset", HeadsetBattery);
+            if (_headset?.SpareBatteryPercent is int spare) History.Battery("Spare headset battery", new BatteryInfo(spare, false));
+            History.Battery("Controller", ControllerBattery);
+            RecordDevices();
             UpdateIcon();
             CheckLowBattery();
             UpdateMouseBatteryLight();
@@ -852,6 +899,8 @@ public sealed class TrayContext : ApplicationContext
             Settings.HeadsetScreen.WasShowing = false;
             SettingsStore.Save(Settings);
         }
+        Sampler.Dispose();
+        History.Dispose();
         _hook.Dispose();
         _games.Dispose();
         _deviceWatcher.Dispose();

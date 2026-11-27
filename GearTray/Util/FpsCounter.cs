@@ -46,6 +46,12 @@ public static unsafe class FpsCounter
     private static Dictionary<uint, int>? _survey;
     // For the average: frames and time while the game kept drawing (gaps over a second, like alt-tab, don't count).
     private static long _activeFrames, _activeTicks, _lastStamp;
+    // Since the watched process was first seen: frame times in 0.1 ms steps (up to 200 ms; slower ones in the last
+    // step), for the session's 1% low, and the hitches (frames over 50 ms while it kept drawing).
+    private static readonly int[] Histogram = new int[2000];
+    private static int _hitches;
+    // How far DrainFrameTimes has read the stamps.
+    private static int _drained;
 
     /// <summary>Count frames of this process (0 = none). The trace stops after ~10 s without a process to watch.</summary>
     public static void Watch(uint pid)
@@ -66,8 +72,9 @@ public static unsafe class FpsCounter
                 lock (StampGate)
                 {
                     _pid = pid;
-                    _stampCount = 0;
+                    _stampCount = _drained = _hitches = 0;
                     _activeFrames = _activeTicks = _lastStamp = 0;
+                    Array.Clear(Histogram);
                 }
             }
             if (_session == 0 && !_failed) StartLocked();
@@ -105,6 +112,41 @@ public static unsafe class FpsCounter
                 if (p99 > 0) low = (int)Math.Round(freq / (double)p99);
             }
             return (frames, low, avg);
+        }
+    }
+
+    /// <summary>
+    /// The watched process since it was first seen: frames counted while it kept drawing, its 1% low (from the frame
+    /// time of the slowest 1% of all those frames) and how many frames took over 50 ms. Null before 100 frames.
+    /// </summary>
+    public static (long Frames, int Low, int Hitches)? SessionFrames()
+    {
+        lock (StampGate)
+        {
+            if (_activeFrames < 100) return null;
+            long slowest = _activeFrames / 100, seen = 0;
+            int bucket = Histogram.Length - 1;
+            for (; bucket > 0; bucket--)
+            {
+                seen += Histogram[bucket];
+                if (seen >= slowest) break;
+            }
+            double ms = (bucket + 1) / 10.0; // the bucket's upper edge
+            return (_activeFrames, (int)Math.Round(1000 / ms), _hitches);
+        }
+    }
+
+    /// <summary>Adds the frame times (ms) of the watched process since the previous call.</summary>
+    public static void DrainFrameTimes(List<float> into)
+    {
+        lock (StampGate)
+        {
+            if (_drained > _stampCount || _stampCount - _drained >= Stamps.Length) _drained = Math.Max(0, _stampCount - Stamps.Length + 1);
+            int mask = Stamps.Length - 1;
+            double toMs = 1000.0 / Stopwatch.Frequency;
+            for (int i = Math.Max(_drained, 1); i < _stampCount; i++)
+                into.Add((float)((Stamps[i & mask] - Stamps[(i - 1) & mask]) * toMs));
+            _drained = _stampCount;
         }
     }
 
@@ -250,6 +292,9 @@ public static unsafe class FpsCounter
             {
                 _activeTicks += gap;
                 _activeFrames++;
+                long tenths = gap * 10_000 / Stopwatch.Frequency;
+                Histogram[(int)Math.Min(tenths, Histogram.Length - 1)]++;
+                if (tenths > 500) _hitches++;
             }
             _lastStamp = stamp;
         }

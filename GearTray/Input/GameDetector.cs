@@ -98,11 +98,16 @@ public sealed class GameDetector : IDisposable
         Changed?.Invoke();
     }
 
-    private bool IsGame(string path)
+    private bool IsGame(string path) => IsGamePath(path, _extra, _ignored);
+
+    /// <summary>Whether a program (full path, or just its exe name) counts as a game, given the user's lists.</summary>
+    public static bool IsGamePath(string path, IEnumerable<string> extra, IEnumerable<string> ignored)
     {
         string exe = Path.GetFileName(path);
-        if (_ignored.Contains(exe)) return false;
-        if (_extra.Contains(exe)) return true;
+        bool Listed(IEnumerable<string> names) => names.Any(n => n.Trim().Equals(exe, StringComparison.OrdinalIgnoreCase)
+                                                                || (n.Trim() + ".exe").Equals(exe, StringComparison.OrdinalIgnoreCase));
+        if (Listed(ignored)) return false;
+        if (Listed(extra)) return true;
         if (NotGames.Any(n => path.Contains(n, StringComparison.OrdinalIgnoreCase))) return false;
         return LibraryFolders.Any(f => path.Contains(f, StringComparison.OrdinalIgnoreCase));
     }

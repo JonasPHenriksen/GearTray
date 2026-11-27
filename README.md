@@ -88,6 +88,44 @@ GearTray does those parts itself:
 - **Xbox button light**: controllers forget it on every reconnect, so GearTray
   sets it again each time.
 
+## Insights: the PC's history
+
+The **Insights** tab shows what the PC has been doing, from a history GearTray
+keeps in `C:\Program Files\GearTray\Data\history` (CSV files; a `README.txt`
+there describes every column):
+
+- **Performance**: CPU load (and the busiest core), CPU and GPU temperature,
+  GPU load, power, clocks, fan and what limits its clock, memory, video memory,
+  FPS and 1% low, network speed. Every second while a game runs, otherwise one
+  row per minute with averages and maxima.
+- **Game sessions**: length, average FPS, the 1% low over the whole session,
+  hitches (frames over 50 ms) and a best guess at what limited it (GPU, CPU or
+  a frame cap), with temperatures; plus daily summaries.
+- **Batteries** of the mouse, headset (and spare) and controller, when they
+  change; **devices** connecting, sleep and wake, displays on and off.
+- **Problems Windows reports** (read hourly from its event log): unexpected
+  shutdowns, blue screens, hardware (WHEA) errors, GPU driver resets, disk
+  errors, installed updates and crashes of games (other programs' crashes are
+  skipped).
+- **The hardware list** once a day (Windows build, CPU, motherboard and BIOS
+  version, memory modules and speed, GPU, driver and PCIe lanes, monitors,
+  disks, peripherals and firmware) with what changed, and **disk health**
+  (temperature, NVMe wear, spare, media errors, power-on hours).
+- Optionally **every frame's time** in games, for finding stutter.
+
+Never recorded: key presses, mouse or controller input, window titles, which
+programs are used besides games, music or video, the screen, sound, serial
+numbers, network addresses or the weather place. Each part can be switched off
+on the tab, and so can the whole history.
+
+It costs well under a millisecond a second: one shared reading feeds both the
+base-station screen and the history, the network adapters are listed only when
+they change, rows are written every 30 seconds (about 0.45 MB per hour of play,
+a sixth of that once compressed), and the event log, hardware list and disks
+are read on a lowest-priority thread. Files older than a week are compressed,
+second and minute rows are deleted after 90 days and frame times after 14
+(all adjustable); summaries, sessions and events are kept.
+
 ## Not possible without the vendor's software
 
 - Razer: Hypershift, and macros or remaps stored on the keyboard, need Razer's
@@ -218,7 +256,10 @@ whole test run).
 --write-icon FILE.ico [PREVIEW.png]  write the app icon (and a sheet of all its sizes) from the logo drawing
 --theme-preview FILE.png             a sample window and menu in the light and the dark look, captured from the screen
 --weather PLACE                      look a place up and print its weather now (Open-Meteo)
---screenshot DIR                     render each settings tab to a PNG
+--screenshot DIR [--history HDIR]    render each settings tab to a PNG (the Insights tab from the history in HDIR)
+--history-sample DIR                 write a made-up history (with this PC's real hardware list) for previews
+--history-bench SECONDS              what recording the history costs: each reading's parts, CPU use, file sizes
+--hardware                           the hardware list, disk health and the last 30 days of Windows' problem reports
 ```
 
 ## How it talks to the devices
@@ -248,5 +289,6 @@ GearTray/
 ├── Effects/                Ambient (DXGI / GDI screen sampling), audio meter, ripple, base-station screen
 ├── Input/                  keyboard hook (game mode, remaps, macros), macro player, game detection
 ├── UI/                     tray icon, logo, light/dark theme, settings window (one file per tab), keyboard painter, controller view
-└── Util/                   settings, log, elevation and the logon task
+└── Util/                   settings, log, elevation and the logon task, PC stats and the shared sampler, the history
+                            (recorder, hardware list, disk health, Windows' problem reports)
 ```

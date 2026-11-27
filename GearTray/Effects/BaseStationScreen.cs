@@ -75,10 +75,14 @@ public sealed partial class BaseStationScreen : IDisposable
     private int _weatherBusy;
     private volatile bool _weatherFailing;
 
-    public BaseStationScreen(DeviceManager devices, Func<DashboardData> data)
+    private readonly PcSampler _sampler;
+
+    /// <param name="sampler">Shared with the history: PC stats, frame rate and network speed, read once a second.</param>
+    public BaseStationScreen(DeviceManager devices, Func<DashboardData> data, PcSampler sampler)
     {
         _devices = devices;
         _data = data;
+        _sampler = sampler;
     }
 
     public bool Running => _running;
@@ -89,6 +93,7 @@ public sealed partial class BaseStationScreen : IDisposable
         _running = true;
         _lastFrame = null;
         _nextLiveRead = DateTime.MinValue;
+        _sampler.Use("screen", true);
         _timer = new System.Threading.Timer(_ => Tick(), null, 500, TickMs);
         Log.Info("Base station screen: GearTray screen on");
     }
@@ -125,7 +130,7 @@ public sealed partial class BaseStationScreen : IDisposable
         _running = false;
         _timer?.Dispose();
         _timer = null;
-        FpsCounter.Stop();
+        _sampler.Use("screen", false);
         _meter?.Dispose();
         _meter = null;
         Interlocked.Exchange(ref _testUntilTicks, 0);
@@ -232,14 +237,9 @@ public sealed partial class BaseStationScreen : IDisposable
         {
             _slowAt = DateTime.UtcNow;
             _media = d.ShowMedia ? MediaSession.Read() : null;
-            FpsCounter.Watch(statsOn ? d.GamePid : 0);
-            _stats = null;
-            if (statsOn)
-            {
-                var (fps, low, avg) = FpsCounter.Read();
-                _stats = PcStats.Read() with { Fps = fps, FpsLow = low, FpsAvg = avg };
-            }
-            _net = NetworkSpeed.Read();
+            var sample = _sampler.Latest; // the sampler watches the game's frames while the stats page is on
+            _stats = statsOn ? sample?.Stats : null;
+            _net = sample is null ? default : (sample.Down, sample.Up);
             if (!string.IsNullOrWhiteSpace(d.PingHost)) Ping(d.PingHost.Trim());
             else _pingHost = null;
             RefreshWeather(d.WeatherLatitude, d.WeatherLongitude);
