@@ -31,6 +31,23 @@ public sealed class DeviceManager : IDisposable
         Devices = devices.ToList();
         _worker = new Thread(Run) { IsBackground = true, Name = "GearTray devices" };
         _worker.Start();
+        HidConnection.Lost += OnHandleLost;
+    }
+
+    // Devices whose handle went dead while Windows still lists them (replugged faster than a rescan, or a USB reset):
+    // opened again by the next rescan, at most once per 30 s each so a device in trouble isn't reopened in a loop.
+    private readonly HashSet<GearDevice> _lost = [];
+    private readonly Dictionary<GearDevice, long> _reopenedAt = [];
+    private int _reopenQueued;
+
+    private void OnHandleLost(HidDeviceInfo info)
+    {
+        var dev = Devices.FirstOrDefault(d => d.Matches(info.VendorId, info.ProductId));
+        if (dev is null) return;
+        lock (_lost) _lost.Add(dev);
+        // After the failing action has finished: it's still running on the worker thread right now.
+        if (Interlocked.Exchange(ref _reopenQueued, 1) == 0)
+            _ = RunAsync(() => { Volatile.Write(ref _reopenQueued, 0); Rescan(); });
     }
 
     public T? Get<T>() where T : GearDevice => Devices.OfType<T>().FirstOrDefault();
@@ -63,6 +80,17 @@ public sealed class DeviceManager : IDisposable
         Rescan();
     });
 
+    /// <summary>Whether a connected device's handle was reported dead and may be opened again now.</summary>
+    private bool TakeLost(GearDevice dev)
+    {
+        lock (_lost) if (!_lost.Remove(dev)) return false;
+        long now = Environment.TickCount64;
+        if (_reopenedAt.TryGetValue(dev, out long at) && now - at < 30_000) return false;
+        _reopenedAt[dev] = now;
+        Log.Warn($"{dev.Name}: its connection stopped working while Windows still lists it; opening it again");
+        return true;
+    }
+
     private bool _scannedOnce;
 
     /// <summary>Raised (on the worker thread) for each device that connected after the first scan.</summary>
@@ -90,7 +118,7 @@ public sealed class DeviceManager : IDisposable
                     dev.Attach(mine, hotPlug);
                     if (dev.Connected && hotPlug) DeviceArrived?.Invoke(dev);
                 }
-                else if (dev.NeedsReattach(mine))
+                else if (dev.NeedsReattach(mine) || TakeLost(dev))
                 {
                     dev.Detach();
                     dev.Attach(mine, hotPlug);
@@ -121,6 +149,7 @@ public sealed class DeviceManager : IDisposable
 
     public void Dispose()
     {
+        HidConnection.Lost -= OnHandleLost;
         _queue.Add(() => { foreach (var d in Devices) { try { d.Detach(); } catch { } } });
         _queue.CompleteAdding();
         _worker.Join(2000);

@@ -168,6 +168,70 @@ internal static class HistorySample
         int PerfRows() => Directory.Exists(dir) ? Directory.GetFiles(dir, "perf-*.csv").Sum(f => File.ReadAllLines(f).Length - 1) : 0;
     }
 
+    /// <summary>
+    /// 0.16.0's history fixes: (1) a file held open by another program (as Excel does) loses no rows, they arrive once
+    /// it's closed; (2) a run that ends without a normal exit (a crash) keeps its game session and is noted at the
+    /// next start; (3) a session the PC slept through counts only the time the game was running.
+    /// </summary>
+    public static int GapsTest()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"geartray-gaps-test-{Environment.ProcessId}");
+        var cfg = new HistorySettings();
+        using var me = Process.GetCurrentProcess();
+        var game = new GameSession("Test game", (uint)me.Id, me.StartTime.ToFileTime());
+        var stats = new PcStatsInfo(30, 10, 64, 90, 65, 8, 16, 70, 150, 100, 150) { CpuCoreMax = 60, GpuPowerW = 250 };
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+        int Rows(string file) => File.Exists(Path.Combine(dir, file)) ? File.ReadAllLines(Path.Combine(dir, file)).Length - 1 : 0;
+        int PerfRows() => Directory.GetFiles(dir, "perf-*.csv").Sum(f => File.ReadAllLines(f).Length - 1);
+        try
+        {
+            // (1) locked file
+            var h1 = new History(dir, () => cfg, () => [], _ => false);
+            h1.Start();
+            var start = DateTime.Now.AddMinutes(-5);
+            for (int i = 0; i < 30; i++) h1.OnSample(new PcSample(start.AddSeconds(i), stats, 0.1, 0.01, game));
+            h1.Flush();
+            int before = PerfRows();
+            string perf = Directory.GetFiles(dir, "perf-*.csv").Single();
+            using (new FileStream(perf, FileMode.Open, FileAccess.Read, FileShare.None)) // what Excel does
+            {
+                for (int i = 30; i < 60; i++) h1.OnSample(new PcSample(start.AddSeconds(i), stats, 0.1, 0.01, game));
+                h1.Flush();
+            }
+            Check(before == 30, $"30 rows written before the file was locked ({before})");
+            h1.Flush();
+            Check(PerfRows() == 60, $"all 60 rows on disk after the file was closed again ({PerfRows()})");
+
+            // (2) crash in the middle of the session: no Stop/Dispose, a new History starts on the same folder
+            Check(File.Exists(Path.Combine(dir, "open.json")), "open.json exists while running");
+            var h2 = new History(dir, () => cfg, () => [], _ => false);
+            h2.Start();
+            h2.Flush();
+            var events = Directory.GetFiles(dir, "events-*.csv").SelectMany(File.ReadAllLines).ToList();
+            Check(Rows("sessions.csv") == 1, $"the crashed run's game session was kept ({Rows("sessions.csv")} row)");
+            Check(events.Any(e => e.Contains("stopped unexpectedly")), "an event says GearTray stopped unexpectedly");
+            Check(h2.UnexpectedEndAt is not null, "the new run knows the last one ended unexpectedly");
+            h2.Dispose();
+            Check(!File.Exists(Path.Combine(dir, "open.json")), "open.json is gone after a normal exit");
+
+            // (3) 10 minutes of play, 8 hours asleep, 10 more minutes
+            var h3 = new History(dir, () => cfg, () => [], _ => false);
+            h3.Start();
+            var t = DateTime.Now.AddHours(-9);
+            var game2 = game with { Name = "Sleepy game" };
+            for (int i = 0; i < 600; i++) h3.OnSample(new PcSample(t.AddSeconds(i), stats, 0, 0, game2));
+            t = t.AddHours(8);
+            for (int i = 0; i < 600; i++) h3.OnSample(new PcSample(t.AddSeconds(i), stats, 0, 0, game2));
+            h3.Dispose();
+            var row = History.ReadSessions(dir).LastOrDefault(r => r.Game == "Sleepy game");
+            Check(row is { Minutes: 20 }, $"a session the PC slept through counts 20 minutes, not 8 h 20 min ({row?.Minutes})");
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (Exception) { } }
+        Console.WriteLine(ok ? "PASS: all history gap checks" : "FAIL");
+        return ok ? 0 : 1;
+    }
+
     /// <summary>Runs the sampler and recorder as the tray would (desktop, then a pretend game) and reports the cost.</summary>
     public static int Bench(int seconds)
     {

@@ -77,6 +77,7 @@ internal sealed unsafe class DesktopDuplicationSampler : IScreenSampler
     private IntPtr _device, _context, _output1, _dup, _mipTex, _srv, _staging;
     private uint _width, _height, _level, _levelW, _levelH;
     private byte[]? _last;
+    private long _openRetryAt;
 
     public string Method => "GPU desktop duplication";
 
@@ -112,6 +113,7 @@ internal sealed unsafe class DesktopDuplicationSampler : IScreenSampler
 
     private void Open()
     {
+        Dispose(); // anything from before (after a lost duplication): a fresh device needs fresh textures too
         IntPtr factory = IntPtr.Zero, adapter = IntPtr.Zero, output = IntPtr.Zero;
         try
         {
@@ -192,7 +194,10 @@ internal sealed unsafe class DesktopDuplicationSampler : IScreenSampler
     {
         if (_dup == IntPtr.Zero)
         {
-            try { Open(); } catch { return false; }
+            // Not while the secure desktop (UAC, lock screen) is up: duplication fails there, so try once a second.
+            if (Environment.TickCount64 < _openRetryAt) return false;
+            try { Open(); }
+            catch { _openRetryAt = Environment.TickCount64 + 1000; return false; }
         }
         var info = stackalloc byte[64];
         IntPtr resource;
@@ -200,8 +205,9 @@ internal sealed unsafe class DesktopDuplicationSampler : IScreenSampler
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return Reuse(grid, cols, rows);   // picture unchanged
         if (hr == DXGI_ERROR_ACCESS_LOST || hr < 0)
         {
-            // Mode change, UAC prompt, lock screen…: start over next time.
-            Release(ref _dup);
+            // Mode change, fullscreen game, HDR switch, UAC prompt, lock screen…: start over next time, with everything
+            // made again (the old device's textures can't be used with a new device).
+            Dispose();
             return Reuse(grid, cols, rows);
         }
         IntPtr tex = IntPtr.Zero;
@@ -269,6 +275,7 @@ internal sealed unsafe class DesktopDuplicationSampler : IScreenSampler
         Release(ref _output1);
         Release(ref _context);
         Release(ref _device);
+        _width = _height = 0;
     }
 }
 

@@ -18,6 +18,26 @@ public sealed unsafe class HidConnection : IDisposable
     /// <summary>Log every report sent and received (CLI --trace).</summary>
     public static bool Trace { get; set; }
 
+    /// <summary>
+    /// Raised (on the calling thread) when a call fails because the device behind this handle is gone: unplugged and
+    /// plugged back in too fast for a rescan to notice, or its USB port was reset. The handle stays dead from then on;
+    /// the DeviceManager opens the device again.
+    /// </summary>
+    public static event Action<HidDeviceInfo>? Lost;
+
+    // ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_BAD_COMMAND... are also answers some devices give to commands
+    // they don't know; only "device not connected" and "no such device" say for sure that the handle is dead.
+    private const int ERROR_DEVICE_NOT_CONNECTED = 1167, ERROR_NO_SUCH_DEVICE = 433, ERROR_DEVICE_REMOVED = 1617;
+
+    /// <summary>Diagnostics (--recovery-test): report this device's handle as dead.</summary>
+    public static void SimulateLost(HidDeviceInfo info) => Lost?.Invoke(info);
+
+    private Win32Exception Failure(int err, string message)
+    {
+        if (err is ERROR_DEVICE_NOT_CONNECTED or ERROR_NO_SUCH_DEVICE or ERROR_DEVICE_REMOVED) Lost?.Invoke(Info);
+        return new Win32Exception(err, message);
+    }
+
     private string Tag => $"{Info.VendorId:X4}:{Info.ProductId:X4}/{Info.Interface}.{Info.Collection}";
 
     private HidConnection(HidDeviceInfo info, SafeFileHandle handle, bool overlapped)
@@ -100,7 +120,7 @@ public sealed unsafe class HidConnection : IDisposable
         if (Trace) Util.Log.Info($"{Tag} SETF {Util.Log.Hex(buf, 24)}");
         fixed (byte* p = buf)
             if (!Native.HidD_SetFeature(_handle, p, len))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), $"SetFeature failed on {Info.Product}");
+                throw Failure(Marshal.GetLastWin32Error(), $"SetFeature failed on {Info.Product}");
     }
 
     public byte[] GetFeature(byte reportId, int length)
@@ -110,7 +130,7 @@ public sealed unsafe class HidConnection : IDisposable
         buf[0] = reportId;
         fixed (byte* p = buf)
             if (!Native.HidD_GetFeature(_handle, p, len))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), $"GetFeature failed on {Info.Product}");
+                throw Failure(Marshal.GetLastWin32Error(), $"GetFeature failed on {Info.Product}");
         if (Trace) Util.Log.Info($"{Tag} GETF {Util.Log.Hex(buf, 24)}");
         return buf;
     }
@@ -131,7 +151,7 @@ public sealed unsafe class HidConnection : IDisposable
             if (!ok)
             {
                 int err = Marshal.GetLastWin32Error();
-                if (err != Native.ERROR_IO_PENDING) throw new Win32Exception(err, $"{(write ? "Write" : "Read")} failed on {Info.Product}");
+                if (err != Native.ERROR_IO_PENDING) throw Failure(err, $"{(write ? "Write" : "Read")} failed on {Info.Product}");
                 if (Native.WaitForSingleObject(evt, (uint)Math.Max(1, timeoutMs)) != Native.WAIT_OBJECT_0)
                     Native.CancelIoEx(_handle, ov);
             }
@@ -140,7 +160,7 @@ public sealed unsafe class HidConnection : IDisposable
             {
                 int err = Marshal.GetLastWin32Error();
                 if (err == Native.ERROR_OPERATION_ABORTED) return false;
-                throw new Win32Exception(err, $"{(write ? "Write" : "Read")} failed on {Info.Product}");
+                throw Failure(err, $"{(write ? "Write" : "Read")} failed on {Info.Product}");
             }
             if (!write) new Span<byte>(mem, transferred).CopyTo(buffer);
             return true;

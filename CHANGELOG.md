@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.16.0 (2026-11-28)
+
+Closing the places where something could stop working, or record wrong data,
+without saying so.
+
+- **Games found wherever they're installed.** Besides the Steam, Xbox, Epic and
+  GOG folders, GearTray now also uses Windows' own list of games (Game Bar's)
+  and the Ubisoft, EA, Riot, Rockstar, Battle.net and Amazon folders. On this
+  PC that adds the NordicSouls Skyrim modlist, Stardew Valley through SMAPI,
+  Minecraft and The Division 2, which never counted before: no sessions, no
+  PC stats page, no game mode. `--games` lists what Windows knows.
+- **GPU stats, CPU temperature and FPS recover by themselves.** Each was set up
+  once at start and stayed off after a failure, so a GPU driver update left
+  the GPU columns empty until GearTray restarted. NVML is now set up again when
+  the GPU stops answering and retried every minute; PawnIO every 5 minutes;
+  the FPS trace every minute while a game runs. A driver update in progress no
+  longer shows up as "GPU (gone)" in the hardware changes.
+- **No lost history rows when a file is open in Excel.** Excel locks the CSV;
+  the rows used to be dropped. They now wait and are written once it's closed.
+- **A crash no longer loses the game session**, and GearTray restarts itself:
+  Windows starts it again after a crash or hang (after it ran for a minute).
+  The next start notes "GearTray stopped unexpectedly" in the events, keeps the
+  session that was running (from `open.json`, updated every 30 s), and shows a
+  notification if it was in the last 10 minutes.
+- **Session length counts only play.** It was end − start, so a PC put to sleep
+  with a game open counted the night, and October's clock change could make a
+  session negative (and lost). Now it's the seconds the game actually ran.
+- **The keyboard hook comes back when Windows drops it.** Windows silently
+  removes a keyboard hook that once answered too slowly (e.g. while a game
+  loads); remaps, macros (the Pause/Break screen switch) and game mode's key
+  blocking then stopped until a restart. A watchdog on raw keyboard input now
+  notices and puts it back. `--kb-hook-test` checks this.
+- **Dark base station before sleep, for sure.** The black frame was queued and
+  Windows didn't wait for it, so the OLED could keep GearTray's last picture
+  all night. GearTray now waits (up to 1.5 s) until it's sent.
+- **The mouse's battery on the base station isn't shown as live when it isn't.**
+  While the mouse sleeps: its last level without a charging bolt, and after an
+  hour a dash. The tray says how old the reading is.
+- **A device whose connection went dead is opened again.** Replugged faster than
+  a rescan (or a USB reset), it stayed "connected" while every command failed.
+- **All Xbox controllers**, not just the first: battery in the tray, warnings
+  and the history for each (the Controller tab could already pick any).
+- **Ambient keyboard effect** no longer freezes (and leaks a graphics device) after
+  a fullscreen game, a refresh-rate or HDR change, and the keyboard effect
+  starts over after an error instead of stopping on its last frame.
+- **Without admin rights it says so**: a notification, a tray menu entry
+  "Restart with admin rights", and the General tab list what's off (FPS, CPU
+  temperature, disk health, keyboard lighting) and that settings and history
+  are kept apart.
+- **Uninstalling** says that the PC history is deleted with the settings (and
+  how much there is), stops a leftover FPS trace, and mentions PawnIO.
+- **The motherboard is never opened**: `--list-hid` used to read the name of
+  every HID device, the ASUS Aura controller included. ASUS Aura motherboard
+  controllers are now skipped before anything opens them.
+- **A broken settings file no longer resets everything quietly.** Settings are
+  written in one step and waited for on the disk; every start that reads them
+  keeps a copy (`settings.json.bak`). An unreadable file is set aside (never
+  overwritten), the copy is used, and a notification says so.
+- **The tray icon comes back after Explorer restarts.** Windows kept Explorer's
+  "taskbar created" message from the elevated GearTray, so the icon stayed gone.
+- **Switching to a screen that shows nothing goes back by itself.** After the
+  switch-screen key, a small "Keep this screen?" notice appears on the new
+  screen; any mouse movement or key press keeps it (and the notice goes), and
+  with no input for 15 seconds GearTray switches back.
+- History's `state.json` and `hardware.json` are written in one step (no half
+  files after a power cut). New checks: `--history-gaps-test`, `--recovery-test`,
+  `--settings-test`, `--switch-notice-preview`.
+
 ## 0.15.1 (2026-11-27)
 
 - **The history is saved when Windows shuts down, restarts or signs out.**

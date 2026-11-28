@@ -33,6 +33,31 @@ public sealed unsafe class KeyboardHook : IDisposable
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string? name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateWindowExW(int exStyle, string cls, string name, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr DispatchMessageW(byte* msg);
+    [DllImport("user32.dll")] private static extern UIntPtr SetTimer(IntPtr hwnd, UIntPtr id, uint ms, IntPtr proc);
+    [DllImport("user32.dll")] private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE* devices, uint count, uint size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUTDEVICE { public ushort UsagePage, Usage; public uint Flags; public IntPtr Target; }
+    private const uint WM_INPUT = 0x00FF, WM_TIMER = 0x0113, RIDEV_INPUTSINK = 0x100;
+    private const uint WM_SIMULATE_DROP = 0x8000 + 0x50; // --kb-hook-test: unhook as Windows would, without telling the thread
+    private static readonly IntPtr HWND_MESSAGE = new(-3);
+    private int _hookCalls;
+
+    /// <summary>How often the hook was called (diagnostics).</summary>
+    public int HookCalls => Volatile.Read(ref _hookCalls);
+
+    /// <summary>Diagnostics: remove the hook behind the watchdog's back, the way Windows does after a timeout.</summary>
+    public void SimulateDrop() => PostThreadMessageW(_threadId, WM_SIMULATE_DROP, IntPtr.Zero, IntPtr.Zero);
+
+    // Watchdog. Windows silently removes a low-level hook that once answered too slowly (LowLevelHooksTimeout, e.g.
+    // while a game loads and the PC is swamped), and never says so. Raw keyboard input still arrives then, so the hook
+    // thread also listens to that: several real key events with no call of the hook means it's gone, and it's put back.
+    private long _lastHookCall;     // Environment.TickCount64 of the last real (not injected) key event the hook saw
+    private int _rawSinceHook;      // raw key events since then
 
     private readonly HookProc _proc;            // kept alive for as long as the hook exists
     private Thread? _thread;
@@ -93,16 +118,62 @@ public sealed unsafe class KeyboardHook : IDisposable
         _thread = new Thread(() =>
         {
             _threadId = GetCurrentThreadId();
-            IntPtr hook = SetWindowsHookExW(WH_KEYBOARD_LL, _proc, GetModuleHandleW(null), 0);
-            if (hook == IntPtr.Zero) Log.Error($"Keyboard hook failed (error {Marshal.GetLastWin32Error()})");
+            IntPtr hook = Install(first: true);
+            // Raw keyboard input for the watchdog, to an invisible message-only window of this thread.
+            IntPtr sink = CreateWindowExW(0, "STATIC", "GearTray keyboard watchdog", 0, 0, 0, 0, 0, HWND_MESSAGE, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (sink != IntPtr.Zero)
+            {
+                var rid = new RAWINPUTDEVICE { UsagePage = 0x01, Usage = 0x06 /* keyboard */, Flags = RIDEV_INPUTSINK, Target = sink };
+                if (!RegisterRawInputDevices(&rid, 1, (uint)sizeof(RAWINPUTDEVICE))) Log.Warn("Keyboard hook watchdog: raw input unavailable");
+            }
+            SetTimer(IntPtr.Zero, UIntPtr.Zero, 5000, IntPtr.Zero); // retries a hook that couldn't be installed
+            _lastHookCall = Environment.TickCount64;
+            _rawSinceHook = 0;
             ready.Set();
             byte* msg = stackalloc byte[48];
-            while (GetMessageW(msg, IntPtr.Zero, 0, 0) > 0) { }
+            while (GetMessageW(msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                uint id = *(uint*)(msg + 8); // MSG.message (after the 8-byte hwnd)
+                if (id == WM_INPUT)
+                {
+                    // Key events reach the hook before raw input, so 4 raw events and 2 s with no hook call: it's gone.
+                    if (hook != IntPtr.Zero && ++_rawSinceHook >= 4 && Environment.TickCount64 - Volatile.Read(ref _lastHookCall) > 2000)
+                    {
+                        UnhookWindowsHookEx(hook); // fails harmlessly when Windows already removed it
+                        hook = Install(first: false);
+                        Log.Warn(hook != IntPtr.Zero
+                            ? "Keyboard hook: Windows had removed it (it answered too slowly once); installed it again"
+                            : "Keyboard hook: Windows had removed it, and installing it again failed; trying every 5 s");
+                    }
+                }
+                else if (id == WM_SIMULATE_DROP)
+                {
+                    UnhookWindowsHookEx(hook); // `hook` keeps the dead handle, as after a real removal
+                    Log.Info("Keyboard hook: removed for the test");
+                }
+                else if (id == WM_TIMER && hook == IntPtr.Zero)
+                {
+                    hook = Install(first: false);
+                    if (hook != IntPtr.Zero) Log.Info("Keyboard hook installed");
+                }
+                DispatchMessageW(msg); // WM_INPUT needs DefWindowProc to clean up
+            }
             if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
+            if (sink != IntPtr.Zero) DestroyWindow(sink); // its raw input registration goes with it
         }) { IsBackground = true, Name = "GearTray keyboard hook", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
         ready.Wait(2000);
         Log.Info("Keyboard hook on");
+    }
+
+    /// <summary>Installs the hook (on the hook thread). Zero when it failed; the thread's timer tries again.</summary>
+    private IntPtr Install(bool first)
+    {
+        IntPtr hook = SetWindowsHookExW(WH_KEYBOARD_LL, _proc, GetModuleHandleW(null), 0);
+        if (hook == IntPtr.Zero && first) Log.Error($"Keyboard hook failed (error {Marshal.GetLastWin32Error()}); trying again every 5 s");
+        Volatile.Write(ref _lastHookCall, Environment.TickCount64);
+        _rawSinceHook = 0;
+        return hook;
     }
 
     private void Stop()
@@ -121,6 +192,9 @@ public sealed unsafe class KeyboardHook : IDisposable
         if (code >= 0)
         {
             var k = (KBDLLHOOKSTRUCT*)lParam;
+            Volatile.Write(ref _lastHookCall, Environment.TickCount64); // alive (typed or sent keys alike: both make raw input)
+            _rawSinceHook = 0;
+            Interlocked.Increment(ref _hookCalls);
             if (k->dwExtraInfo != MacroPlayer.Marker)
             {
                 int vk = (int)k->vkCode;

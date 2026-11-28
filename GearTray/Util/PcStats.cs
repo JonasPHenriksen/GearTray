@@ -54,8 +54,15 @@ public static unsafe class PcStats
     private const double GiB = 1024.0 * 1024 * 1024;
     private static long _idle, _kernel, _user;
     private static long[] _coreIdle = [], _coreTotal = [];
-    private static bool _nvmlTried;
+    // NVML is set up on first use and again whenever it stops answering (a driver update replaces the library under
+    // a running GearTray): tried at most once a minute while it isn't working. NvmlGate keeps the hardware list's
+    // Describe (upkeep thread) from using the library while the sampler swaps it.
+    private static readonly object NvmlGate = new();
+    private static long _nvmlRetryAt;
+    private static int _nvmlMisses;
+    private static bool _nvmlDownLogged;
     private static IntPtr _nvml, _gpu;
+    private static delegate* unmanaged[Cdecl]<int> _shutdown;
     private static delegate* unmanaged[Cdecl]<IntPtr, NvUtilization*, int> _utilization;
     private static delegate* unmanaged[Cdecl]<IntPtr, int, uint*, int> _temperature;
     private static delegate* unmanaged[Cdecl]<IntPtr, NvMemory*, int> _memory;
@@ -81,21 +88,31 @@ public static unsafe class PcStats
         int? gpu = null, temp = null, clock = null, memClock = null, fan = null;
         double? vramUsed = null, vramTotal = null, power = null;
         string? limit = null;
-        if (Nvml())
+        lock (NvmlGate)
         {
-            NvUtilization u;
-            if (_utilization(_gpu, &u) == 0) gpu = (int)u.Gpu;
-            uint t;
-            if (_temperature(_gpu, 0 /* NVML_TEMPERATURE_GPU */, &t) == 0) temp = (int)t;
-            NvMemory mem;
-            if (_memory(_gpu, &mem) == 0) { vramUsed = mem.Used / GiB; vramTotal = mem.Total / GiB; }
-            uint v;
-            if (_power != null && _power(_gpu, &v) == 0) power = v / 1000.0;
-            if (_clock != null && _clock(_gpu, 0 /* graphics */, &v) == 0) clock = (int)v;
-            if (_clock != null && _clock(_gpu, 2 /* memory */, &v) == 0) memClock = (int)v;
-            if (_fan != null && _fan(_gpu, &v) == 0) fan = (int)v;
-            ulong r;
-            if (_reasons != null && _reasons(_gpu, &r) == 0) limit = LimitName(r);
+            if (Nvml())
+            {
+                NvUtilization u;
+                if (_utilization(_gpu, &u) == 0) gpu = (int)u.Gpu;
+                uint t;
+                if (_temperature(_gpu, 0 /* NVML_TEMPERATURE_GPU */, &t) == 0) temp = (int)t;
+                NvMemory mem;
+                if (_memory(_gpu, &mem) == 0) { vramUsed = mem.Used / GiB; vramTotal = mem.Total / GiB; }
+                uint v;
+                if (_power != null && _power(_gpu, &v) == 0) power = v / 1000.0;
+                if (_clock != null && _clock(_gpu, 0 /* graphics */, &v) == 0) clock = (int)v;
+                if (_clock != null && _clock(_gpu, 2 /* memory */, &v) == 0) memClock = (int)v;
+                if (_fan != null && _fan(_gpu, &v) == 0) fan = (int)v;
+                ulong r;
+                if (_reasons != null && _reasons(_gpu, &r) == 0) limit = LimitName(r);
+                // Load and temperature both failing for several readings in a row: the driver went away under us
+                // (updated, reinstalled or crashed). Let go of the library so the next try loads the new one.
+                if (gpu is null && temp is null)
+                {
+                    if (++_nvmlMisses >= 5) ResetNvml("the GPU stopped answering (driver update or crash?)");
+                }
+                else _nvmlMisses = 0;
+            }
         }
         int? cpuTemp = CpuTemperature.Read() is double c ? (int)Math.Round(c) : null;
         return new PcStatsInfo(Math.Clamp(cpu, 0, 100), (m.ullTotalPhys - m.ullAvailPhys) / GiB, m.ullTotalPhys / GiB, gpu, temp, vramUsed, vramTotal, cpuTemp)
@@ -118,6 +135,7 @@ public static unsafe class PcStats
         Time("GetSystemTimes", () => GetSystemTimes(out _, out _, out _));
         Time("per-core times", () => BusiestCore());
         Time("memory", () => { var m = new MEMORYSTATUSEX { dwLength = (uint)sizeof(MEMORYSTATUSEX) }; GlobalMemoryStatusEx(ref m); });
+        lock (NvmlGate)
         if (Nvml())
         {
             byte* s = (byte*)NativeMemory.AllocZeroed(64);
@@ -163,8 +181,16 @@ public static unsafe class PcStats
         return first ? null : Math.Clamp(max, 0, 100);
     }
 
+    /// <summary>Whether NVML has been set up and still answers (false: no NVIDIA GPU, or it's being set up again).</summary>
+    public static bool GpuReadable { get { lock (NvmlGate) return Nvml(); } }
+
     /// <summary>The first NVIDIA GPU's name, driver, VBIOS and PCIe link width; null without NVML.</summary>
     public static GpuDescription? Describe()
+    {
+        lock (NvmlGate) return DescribeLocked();
+    }
+
+    private static GpuDescription? DescribeLocked()
     {
         if (!Nvml()) return null;
         string? Text(string export, bool perDevice)
@@ -185,11 +211,54 @@ public static unsafe class PcStats
             Text("nvmlDeviceGetVbiosVersion", true), Number("nvmlDeviceGetCurrPcieLinkWidth"), Number("nvmlDeviceGetMaxPcieLinkWidth"));
     }
 
-    /// <summary>Loads NVML from its fixed install paths (never the search path) and picks the first GPU.</summary>
+    /// <summary>Diagnostics (--recovery-test): let go of NVML as after a driver update.</summary>
+    public static void SimulateGpuLoss() { lock (NvmlGate) ResetNvml("test"); }
+
+    /// <summary>Diagnostics: skip the wait before NVML is tried again.</summary>
+    public static void RetryNowForTest() { lock (NvmlGate) _nvmlRetryAt = 0; }
+
+    /// <summary>Lets go of NVML (call with NvmlGate held); the next reading tries to set it up again in a few seconds.</summary>
+    private static void ResetNvml(string why)
+    {
+        Log.Warn($"GPU stats: {why}; setting NVML up again");
+        try { if (_shutdown != null) _shutdown(); } catch (Exception) { }
+        if (_nvml != IntPtr.Zero) NativeLibrary.Free(_nvml);
+        _nvml = _gpu = IntPtr.Zero;
+        _shutdown = null;
+        _utilization = null; _temperature = null; _memory = null; _power = null; _fan = null; _clock = null; _reasons = null;
+        _nvmlMisses = 0;
+        _nvmlDownLogged = false;
+        _nvmlRetryAt = Environment.TickCount64 + 10_000; // give a driver install a moment
+    }
+
+    /// <summary>
+    /// Loads NVML from its fixed install paths (never the search path) and picks the first GPU. While that fails it's
+    /// tried again at most once a minute (cheap: a file check, and nvmlInit only when the library is there).
+    /// Call with NvmlGate held.
+    /// </summary>
     private static bool Nvml()
     {
-        if (_nvmlTried) return _gpu != IntPtr.Zero;
-        _nvmlTried = true;
+        if (_gpu != IntPtr.Zero) return true;
+        long now = Environment.TickCount64;
+        if (now < _nvmlRetryAt) return false;
+        _nvmlRetryAt = now + 60_000;
+        bool ok = LoadNvml(out string? why);
+        if (ok)
+        {
+            if (_nvmlDownLogged) Log.Info("GPU stats: NVML answers again");
+            _nvmlDownLogged = false;
+        }
+        else if (!_nvmlDownLogged)
+        {
+            _nvmlDownLogged = true;
+            Log.Info($"GPU stats unavailable: {why ?? "no NVIDIA driver found"}; trying again every minute");
+        }
+        return ok;
+    }
+
+    private static bool LoadNvml(out string? why)
+    {
+        why = null;
         string[] paths = [Path.Combine(Environment.SystemDirectory, "nvml.dll"), @"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"];
         foreach (var path in paths)
         {
@@ -197,10 +266,19 @@ public static unsafe class PcStats
             try
             {
                 var init = (delegate* unmanaged[Cdecl]<int>)NativeLibrary.GetExport(lib, "nvmlInit_v2");
-                if (init() != 0) { Log.Info("NVML didn't start; no GPU stats"); return false; }
+                int rc = init();
+                if (rc != 0) { why = $"NVML didn't start ({rc})"; NativeLibrary.Free(lib); return false; }
+                var shutdown = (delegate* unmanaged[Cdecl]<int>)NativeLibrary.GetExport(lib, "nvmlShutdown");
                 var byIndex = (delegate* unmanaged[Cdecl]<uint, IntPtr*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetHandleByIndex_v2");
                 IntPtr device;
-                if (byIndex(0, &device) != 0 || device == IntPtr.Zero) return false;
+                if (byIndex(0, &device) != 0 || device == IntPtr.Zero)
+                {
+                    why = "NVML found no GPU";
+                    shutdown();
+                    NativeLibrary.Free(lib);
+                    return false;
+                }
+                _shutdown = shutdown;
                 _utilization = (delegate* unmanaged[Cdecl]<IntPtr, NvUtilization*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetUtilizationRates");
                 _temperature = (delegate* unmanaged[Cdecl]<IntPtr, int, uint*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetTemperature");
                 _memory = (delegate* unmanaged[Cdecl]<IntPtr, NvMemory*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetMemoryInfo");
@@ -216,7 +294,8 @@ public static unsafe class PcStats
             }
             catch (EntryPointNotFoundException ex)
             {
-                Log.Info("NVML is missing a function: " + ex.Message);
+                why = "NVML is missing a function: " + ex.Message;
+                NativeLibrary.Free(lib);
                 return false;
             }
         }

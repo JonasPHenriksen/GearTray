@@ -68,6 +68,7 @@ public sealed class History : IDisposable
             if (!File.Exists(readme) || File.ReadAllText(readme) != Readme) File.WriteAllText(readme, Readme);
         }
         catch (Exception ex) { Log.Warn("History folder: " + ex.Message); }
+        RecoverUnexpectedEnd();
         if (_settings().Events) Event("gear", $"GearTray {Application.ProductVersion} started");
         _upkeep = new System.Threading.Timer(_ => _ = Upkeep(), null, TimeSpan.FromMinutes(2), TimeSpan.FromHours(1));
     }
@@ -115,6 +116,11 @@ public sealed class History : IDisposable
     {
         public required GameSession Game;
         public DateTime Start, Last;
+        /// <summary>
+        /// The session's length: one reading a second while the game runs, so a count of them. Unlike end − start it
+        /// doesn't count a night the PC slept with the game open, and the clock going back an hour can't change it.
+        /// </summary>
+        public TimeSpan Length => TimeSpan.FromSeconds(Agg.Seconds);
         public readonly Agg Agg = new();
         public readonly Dictionary<string, int> Bound = [];
         public (long Frames, int Low, int Hitches)? Frames;
@@ -163,9 +169,20 @@ public sealed class History : IDisposable
         _session = null;
         if (ses is null) return;
         var cfg = _settings();
-        double minutes = (ses.Last - ses.Start).TotalMinutes;
-        if (cfg.Events) Event("game", $"{ses.Game.Name} ended after {Duration(ses.Last - ses.Start)}");
-        if (!cfg.Sessions || minutes < 0.5) return;
+        if (cfg.Events) Event("game", $"{ses.Game.Name} ended after {Duration(ses.Length)}");
+        if (cfg.Sessions && SessionLine(ses) is string line) Add("sessions.csv", SessionHeader, line);
+        Flush();
+    }
+
+    /// <summary>
+    /// The sessions.csv row for a session, or null when it's too short to keep (under half a minute). Its length is
+    /// the time the PC was awake (a PC put to sleep with the game open doesn't count the night, and the clock going
+    /// back an hour in October can't make it negative).
+    /// </summary>
+    private static string? SessionLine(Session ses)
+    {
+        double minutes = ses.Length.TotalMinutes;
+        if (minutes < 0.5) return null;
         var a = ses.Agg;
         string? limited = null;
         int total = ses.Bound.Values.Sum();
@@ -174,10 +191,9 @@ public sealed class History : IDisposable
             var top = ses.Bound.MaxBy(kv => kv.Value);
             limited = $"{top.Key} {100 * top.Value / total}%";
         }
-        Add("sessions.csv", SessionHeader, Csv.Line(ses.Start, ses.Last, Math.Round(minutes, 1), ses.Game.Name,
+        return Csv.Line(ses.Start, ses.Last, Math.Round(minutes, 1), ses.Game.Name,
             ses.FpsAvg ?? a.Fps.Avg, ses.Frames?.Low, ses.Frames?.Hitches, limited, a.Cpu.Avg, a.CpuCore.Max, a.CpuTemp.Max,
-            a.Gpu.Avg, a.GpuTemp.Max, a.GpuPower.Avg, a.Vram.Max, a.Ram.Max));
-        Flush();
+            a.Gpu.Avg, a.GpuTemp.Max, a.GpuPower.Avg, a.Vram.Max, a.Ram.Max);
     }
 
     private static string SafeName(string s)
@@ -249,17 +265,27 @@ public sealed class History : IDisposable
         }
     }
 
-    /// <summary>Write what's queued (every 30 s, at a game's end, before sleep and at exit).</summary>
+    /// <summary>Files that couldn't be written last time (open in Excel, which locks them): rows wait in memory.</summary>
+    private readonly HashSet<string> _failing = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxWaitingChars = 16_000_000; // ~30 hours of one-second game rows for one file
+
+    /// <summary>
+    /// Write what's queued (every 30 s, at a game's end, before sleep and at exit). A file that can't be written right
+    /// now (Excel keeps an open CSV locked) keeps its rows queued and gets them at a later flush, in order.
+    /// </summary>
     public void Flush()
     {
+        // Lock order: _gate is never taken while _writeGate is held (EndSession flushes while holding _gate).
         List<(string File, string Text)> work;
+        OpenState? open;
         lock (_gate)
         {
             _flushedAt = DateTime.UtcNow;
             work = _pending.Where(kv => kv.Value.Length > 0).Select(kv => (kv.Key, kv.Value.ToString())).ToList();
             foreach (var sb in _pending.Values) sb.Clear();
+            open = _stopped ? null : OpenSnapshot();
         }
-        if (work.Count == 0) return;
+        var failed = new List<(string File, string Text)>();
         lock (_writeGate)
         {
             foreach (var (file, text) in work)
@@ -269,11 +295,94 @@ public sealed class History : IDisposable
                     string path = Path.Combine(Directory, file);
                     System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                     Csv.Append(path, text);
+                    if (_failing.Remove(file)) Log.Info($"History {file}: written again");
                 }
-                catch (Exception ex) { Log.Warn($"History {file}: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    if (_failing.Add(file)) Log.Warn($"History {file}: {ex.Message} Keeping its rows until it can be written (is it open in another program?)");
+                    failed.Add((file, text));
+                }
+            }
+            if (open is not null && !_stopped)
+            {
+                try { SafeFile.Write(OpenPath, JsonSerializer.Serialize(open)); }
+                catch (Exception ex) { Log.Warn("History open.json: " + ex.Message); }
+            }
+        }
+        foreach (var (file, text) in failed) Requeue(file, text);
+    }
+
+    /// <summary>Puts rows that couldn't be written back in front of anything queued for the file since.</summary>
+    private void Requeue(string file, string text)
+    {
+        lock (_gate)
+        {
+            if (!_pending.TryGetValue(file, out var sb)) _pending[file] = sb = new StringBuilder();
+            sb.Insert(0, text);
+            if (sb.Length > MaxWaitingChars)
+            {
+                // Waiting far too long: drop the oldest whole lines (the header stays only if the file is new anyway).
+                string all = sb.ToString();
+                int cut = all.IndexOf('\n', all.Length - MaxWaitingChars);
+                sb.Clear().Append(cut < 0 ? "" : all[(cut + 1)..]);
+                Log.Warn($"History {file}: still can't be written; dropped its oldest waiting rows");
             }
         }
     }
+
+    // ---------- an unexpected end (crash, power cut, forced shutdown) ----------
+
+    /// <summary>Written at every flush while GearTray runs, deleted at a normal exit: if it's still there at the next
+    /// start, that run ended unexpectedly. Holds the last time GearTray was alive and the game session it was in.</summary>
+    private string OpenPath => Path.Combine(Directory, "open.json");
+
+    private sealed class OpenState
+    {
+        public DateTime Alive { get; set; }
+        public string? Game { get; set; }
+        public string? SessionLine { get; set; }
+        public double Minutes { get; set; }
+    }
+
+    /// <summary>What open.json should hold right now (call with _gate held).</summary>
+    private OpenState OpenSnapshot()
+    {
+        var ses = _session;
+        return new OpenState
+        {
+            Alive = DateTime.Now,
+            Game = ses?.Game.Name,
+            SessionLine = ses is not null && _settings().Sessions ? SessionLine(ses) : null,
+            Minutes = ses is null ? 0 : Math.Round(ses.Length.TotalMinutes, 1),
+        };
+    }
+
+    /// <summary>At start: if the last run didn't end normally, say so in the events and keep the game session it was in.</summary>
+    private void RecoverUnexpectedEnd()
+    {
+        if (!File.Exists(OpenPath)) return;
+        OpenState? state = null;
+        try { state = JsonSerializer.Deserialize<OpenState>(File.ReadAllText(OpenPath)); }
+        catch (Exception) { }
+        try { File.Delete(OpenPath); } catch (Exception) { }
+        if (state is null) return;
+        var cfg = _settings();
+        Log.Warn($"The last GearTray run ended unexpectedly (last alive {state.Alive:yyyy-MM-dd HH:mm:ss})");
+        lock (_gate)
+        {
+            if (state.Game is not null && cfg.Events)
+                Add($"events-{state.Alive:yyyy-MM}.csv", EventHeader, Csv.Line(state.Alive, "game",
+                    $"{state.Game} ended after {Duration(TimeSpan.FromMinutes(state.Minutes))} (GearTray stopped with it)"));
+            if (cfg.Events)
+                Add($"events-{state.Alive:yyyy-MM}.csv", EventHeader, Csv.Line(state.Alive, "gear",
+                    "GearTray stopped unexpectedly (crash, power cut or forced shutdown); last seen running"));
+            if (state.SessionLine is not null && cfg.Sessions) Add("sessions.csv", SessionHeader, state.SessionLine);
+        }
+        UnexpectedEndAt = state.Alive;
+    }
+
+    /// <summary>When the previous run was last seen alive, if it ended unexpectedly (set by Start).</summary>
+    public DateTime? UnexpectedEndAt { get; private set; }
 
     // ---------- hourly upkeep ----------
 
@@ -332,7 +441,7 @@ public sealed class History : IDisposable
             state.LastDaily = today;
         }
         Flush();
-        try { File.WriteAllText(StatePath, JsonSerializer.Serialize(state)); }
+        try { SafeFile.Write(StatePath, JsonSerializer.Serialize(state), durable: true); }
         catch (Exception ex) { Log.Warn("History state: " + ex.Message); }
     }
 
@@ -347,6 +456,10 @@ public sealed class History : IDisposable
         // Peripherals that aren't connected right now keep their last known entry (no "removed" every day it's off).
         foreach (var (k, v) in old)
             if (k.StartsWith("Device: ", StringComparison.Ordinal) && !now.ContainsKey(k)) now[k] = v;
+        // Same for the graphics card while NVML is being set up again (a driver update in progress): unknown, not gone.
+        if (!now.ContainsKey("GPU"))
+            foreach (var (k, v) in old)
+                if (k == "GPU" || k.StartsWith("GPU ", StringComparison.Ordinal)) now[k] = v;
         if (old.Count > 0)
         {
             foreach (var (k, v) in now)
@@ -354,7 +467,7 @@ public sealed class History : IDisposable
                 else if (before != v) Event("change", $"{k}: {before} → {v}");
             foreach (var k in old.Keys.Where(k => !now.ContainsKey(k))) Event("change", $"{k}: {old[k]} (gone)");
         }
-        File.WriteAllText(path, JsonSerializer.Serialize(now, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+        SafeFile.Write(path, JsonSerializer.Serialize(now, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }), durable: true);
     }
 
     private void DiskRows()
@@ -424,7 +537,7 @@ public sealed class History : IDisposable
     // ---------- compression and cleanup ----------
 
     /// <summary>Files that are always kept as they are: small, read often, or still being written.</summary>
-    private static readonly string[] KeepAsIs = ["sessions.csv", "daily.csv", "disks.csv", "hardware.json", "state.json", "README.txt"];
+    private static readonly string[] KeepAsIs = ["sessions.csv", "daily.csv", "disks.csv", "hardware.json", "state.json", "open.json", "README.txt"];
 
     public sealed record CleanupResult(int Compressed, int Deleted, long BytesBefore, long BytesAfter);
 
@@ -685,6 +798,8 @@ public sealed class History : IDisposable
         }
         Note("gear", why);
         Flush();
+        lock (_writeGate) // after any flush still writing it
+            try { File.Delete(OpenPath); } catch (Exception) { } // a normal end: nothing to recover at the next start
     }
 
     private const string Readme = """
@@ -703,7 +818,8 @@ public sealed class History : IDisposable
             ram_gb / vram_gb        memory in use (GiB)
             fps / fps_low           frames per second and the 1% low of the last 10 s (games only, DirectX)
             down_mbs / up_mbs       network MB/s (10^6 bytes)
-        sessions.csv            One row per game session: length, average fps, 1% low over the whole session, hitches
+        sessions.csv            One row per game session: length (time the PC was awake; sleep doesn't count), average
+                                fps, 1% low over the whole session, hitches
                                 (frames over 50 ms), what it was most likely limited by (GPU = GPU at 95%+, CPU = busiest
                                 core at 90%+, cap = neither busy: a frame cap or v-sync), temperatures, power, memory.
         daily.csv               One row per day: hours on, gaming minutes, sessions, averages and maxima, network GB.
@@ -718,6 +834,8 @@ public sealed class History : IDisposable
                                 and driver, monitors, disks, Windows build, peripherals and firmware). Changes go to events.
         frametimes/             Only if switched on: one file per game session, every frame's time in ms.
         state.json              GearTray's own bookkeeping.
+        open.json               Only while GearTray runs (updated every 30 s): if it's still there at the next start,
+                                the run ended unexpectedly; the game session in progress is then kept from it.
 
         Never recorded: key presses, mouse or controller input, window titles, which (non-game) programs run, music or
         video, the screen, sound, serial numbers, network addresses, the weather place.

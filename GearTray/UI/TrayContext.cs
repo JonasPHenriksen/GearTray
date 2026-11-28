@@ -49,15 +49,18 @@ public sealed class TrayContext : ApplicationContext
 
     // last known state
     private BatteryInfo? _mouseBattery;
+    private DateTime _mouseBatteryAt;   // UTC of the last real reading of _mouseBattery
     private bool _mouseAsleep;
     private MouseBatteryLook _mouseLook;
     private enum MouseBatteryLook { Dark, Low, Charged }
     private HeadsetState? _headset;
-    private PadBattery? _controllerBattery;
+    /// <summary>Every connected Xbox controller (XInput slot 0–3) and its battery (null: not reported).</summary>
+    private List<(int Slot, PadBattery? Battery)> _controllers = [];
     private bool _controllerConnected;
+    private readonly HashSet<int> _controllerLowShown = [];
     /// <summary>Last states shown as base-station pop-ups (null until first known, so startup shows none).</summary>
     private bool? _gameModeShown, _controllerShown;
-    private bool _mouseLowShown, _headsetLowShown, _controllerLowShown, _refreshing;
+    private bool _mouseLowShown, _headsetLowShown, _refreshing;
     private bool _displayOn = true, _idle;
     private bool? _gameModeApplied;
     private int? _mouseProfileBefore, _eqBefore;
@@ -102,6 +105,15 @@ public sealed class TrayContext : ApplicationContext
             _rescanTimer.Start();
             if (Settings.Controller.LightCustom) { _lightTimer.Stop(); _lightTimer.Start(); }
         }, ShowSettings, OnDisplayState, () => { Log.Info("Exiting for an update"); ExitThread(); }, OnSessionEnd);
+        _deviceWatcher.TaskbarCreated += () =>
+        {
+            // WinForms adds its icon back on the same message (let through above); doing it here too makes sure.
+            Log.Info("The taskbar was restarted: tray icon added again");
+            _icon.Visible = false;
+            _icon.Visible = true;
+            UpdateIcon();
+        };
+        Displays.Switched += OnScreenSwitched;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _hook.KeyEvent += (vk, scan, extended, up) =>
         {
@@ -126,6 +138,14 @@ public sealed class TrayContext : ApplicationContext
         ApplyHeadsetScreen();
         ReapplyControllerLight();
         ApplyHistory();
+        if (SettingsStore.LoadProblem is string problem)
+            _icon.ShowBalloonTip(20_000, "GearTray's settings couldn't be read", problem, ToolTipIcon.Warning);
+        else if (History.UnexpectedEndAt is DateTime end && DateTime.Now - end < TimeSpan.FromMinutes(10))
+            _icon.ShowBalloonTip(10_000, "GearTray started again",
+                $"GearTray stopped unexpectedly at {end:HH:mm} and has started again. The log has the details.", ToolTipIcon.Warning);
+        else if (!Elevation.IsAdmin && File.Exists(Elevation.InstalledExe))
+            _icon.ShowBalloonTip(15_000, "GearTray is running without admin rights", Elevation.WithoutAdminNote +
+                " Choose \"Restart with admin rights\" in the tray menu.", ToolTipIcon.Warning);
     }
 
     // ---------- history ----------
@@ -196,10 +216,21 @@ public sealed class TrayContext : ApplicationContext
         BaseStationScreen.ShiftAgainstBurnIn = s.ShiftPicture;
         var running = _games.RunningGame(); // still counts while alt-tabbed out of it
         var game = s.ShowPcStats ? running : null;
+        // While the mouse sleeps its last level stays up (a sleeping mouse barely uses any), but without a charging bolt
+        // (that can't be known), and only for an hour; after that a dash.
+        var mouse = _mouseBattery;
+        bool stale = false;
+        if (mouse is not null && _mouseAsleep)
+        {
+            mouse = mouse with { Charging = false };
+            stale = DateTime.UtcNow - _mouseBatteryAt > MouseBatteryShownAsleep;
+        }
         return new DashboardData(game?.Name, game?.Started, s.ShowNowPlaying, s.ShowPcStats,
             s.ClockSeconds, s.NowPlayingSeconds, s.PcStatsSeconds, game?.Pid ?? 0, s.PingHost, s.WeatherLatitude, s.WeatherLongitude,
-            _mouseBattery, Blank: ScreenIdle(s, running is not null));
+            mouse, Blank: ScreenIdle(s, running is not null), MouseStale: stale);
     }
+
+    private static readonly TimeSpan MouseBatteryShownAsleep = TimeSpan.FromHours(1);
 
     private bool _screenBlank;
 
@@ -248,7 +279,7 @@ public sealed class TrayContext : ApplicationContext
         finally
         {
             _screen.StopTestPattern();
-            if (startedHere) _screen.Stop();
+            if (startedHere) await _screen.Stop();
             await Devices.RunAsync(() => h.SetScreenBrightness(brightness));
         }
     }
@@ -278,11 +309,15 @@ public sealed class TrayContext : ApplicationContext
         if (e.Mode == PowerModes.Suspend)
         {
             History.Note("power", "sleep");
-            _ui.Post(_ =>
+            // Done right here, not posted for later: Windows suspends as soon as this returns, and a frame still in the
+            // queue then would leave GearTray's last picture (a frozen clock) on the OLED all night. Up to 1.5 s.
+            _effects.Stop();
+            var sent = Settings.HeadsetScreen.DarkWhileAsleep ? _screen.StopDark() : _screen.Stop();
+            try
             {
-                _effects.Stop();
-                if (Settings.HeadsetScreen.DarkWhileAsleep) _screen.StopDark(); else _screen.Stop();
-            }, null);
+                if (!sent.Wait(1500)) Log.Warn("Base station screen: the dark frame wasn't sent before sleep");
+            }
+            catch (Exception ex) { Log.Warn("Base station screen before sleep: " + ex.Message); }
             return;
         }
         if (e.Mode != PowerModes.Resume) return;
@@ -310,6 +345,34 @@ public sealed class TrayContext : ApplicationContext
         Log.Info("Windows is ending the session: saving the history");
         Sampler.Use("history", false);
         History.SessionEnding();
+    }
+
+    private KeepScreenNotice? _keepScreen;
+
+    /// <summary>The switch-screen key changed the monitor (on the switching thread): ask on the new one whether to keep it.</summary>
+    private void OnScreenSwitched(Displays.Monitor now, Displays.Monitor before)
+    {
+        // Input from here on keeps the new screen. The switch itself took a second or two, so the key's own release
+        // is already behind us.
+        uint since = unchecked((uint)Environment.TickCount);
+        _ui.Post(async _ =>
+        {
+            await Task.Delay(800); // let Windows finish moving the desktop, so the notice lands on the new screen
+            ShowKeepScreen(before, since);
+        }, null);
+    }
+
+    private void ShowKeepScreen(Displays.Monitor before, uint since)
+    {
+        _keepScreen?.Finish(); // pressed again while asking: this switch is the one that counts
+        var notice = new KeepScreenNotice(before.Name, since, () => new Thread(() =>
+        {
+            try { Displays.Show(before); }
+            catch (Exception ex) { Log.Error("Switching the screen back failed", ex); }
+        }) { IsBackground = true, Name = "GearTray screen switch back" }.Start());
+        notice.FormClosed += (_, _) => { if (_keepScreen == notice) _keepScreen = null; };
+        _keepScreen = notice;
+        notice.ShowOnPrimary();
     }
 
     private void OnDisplayState(bool on)
@@ -542,19 +605,19 @@ public sealed class TrayContext : ApplicationContext
 
             if (mouse is not { Connected: true }) { _mouseBattery = null; _mouseAsleep = false; }
             else if (mb is null) _mouseAsleep = true;   // keep the last known level while it sleeps
-            else { _mouseBattery = mb; _mouseAsleep = false; }
+            else { _mouseBattery = mb; _mouseAsleep = false; _mouseBatteryAt = DateTime.UtcNow; }
             _headset = headset is { Connected: true } ? hs : null;
 
-            int slot = XInput.ConnectedSlots().DefaultIfEmpty(-1).First();
-            _controllerConnected = slot >= 0;
+            _controllers = XInput.ConnectedSlots().Select(s => (s, XInput.GetBattery(s))).ToList();
+            _controllerConnected = _controllers.Count > 0;
             if (_controllerShown is bool wasConnected && wasConnected != _controllerConnected)
                 ScreenPopup("Controller", _controllerConnected ? "Connected" : "Disconnected");
             _controllerShown = _controllerConnected;
-            _controllerBattery = slot >= 0 ? XInput.GetBattery(slot) : null;
             History.Battery("Mouse", _mouseAsleep ? null : _mouseBattery);
             History.Battery("Headset", HeadsetBattery);
             if (_headset?.SpareBatteryPercent is int spare) History.Battery("Spare headset battery", new BatteryInfo(spare, false));
-            History.Battery("Controller", ControllerBattery);
+            foreach (var (s, b) in _controllers)
+                History.Battery(ControllerName(s), b is { Wireless: true } ? new BatteryInfo(b.ApproxPercent, false) : null);
             RecordDevices();
             UpdateIcon();
             CheckLowBattery();
@@ -603,9 +666,16 @@ public sealed class TrayContext : ApplicationContext
     private BatteryInfo? HeadsetBattery =>
         _headset is { HeadsetOnline: true, BatteryPercent: int p } ? new BatteryInfo(p, _headset.Charging) : null;
 
-    /// <summary>Wireless controller battery as an approximate percentage (XInput only knows four steps).</summary>
+    /// <summary>
+    /// The emptiest wireless controller's battery as an approximate percentage (XInput only knows four steps), for the
+    /// tray icon.
+    /// </summary>
     private BatteryInfo? ControllerBattery =>
-        _controllerBattery is { Wireless: true } b ? new BatteryInfo(b.ApproxPercent, false) : null;
+        _controllers.Where(c => c.Battery is { Wireless: true }).Select(c => new BatteryInfo(c.Battery!.ApproxPercent, false))
+            .MinBy(b => b.Percent);
+
+    /// <summary>"Controller" for the first one (slot 0, as before), "Controller 2" … for the others.</summary>
+    private static string ControllerName(int slot) => slot == 0 ? "Controller" : $"Controller {slot + 1}";
 
     public void UpdateIcon()
     {
@@ -637,18 +707,27 @@ public sealed class TrayContext : ApplicationContext
     private bool Shown(string tab, string? section = null) =>
         !Settings.IsHidden($"tab.{tab}") && (section is null || !Settings.IsHidden($"{tab}.{section}"));
 
-    private string ControllerLine() => _controllerBattery switch
+    /// <summary>One line for all controllers: "Controller: battery low", or "Controllers: 1 battery low · 2 by cable".</summary>
+    private string ControllerLine()
     {
-        { Wireless: true } b => $"Controller: battery {b.Level.ToString().ToLowerInvariant()}",
-        _ => "Controller: connected by cable",
-    };
+        static string State(PadBattery? b) => b is { Wireless: true } ? $"battery {b.Level.ToString().ToLowerInvariant()}" : "by cable";
+        if (_controllers.Count == 1)
+            return _controllers[0].Battery is { Wireless: true } ? $"Controller: {State(_controllers[0].Battery)}" : "Controller: connected by cable";
+        return "Controllers: " + string.Join(" · ", _controllers.Select(c => $"{c.Slot + 1} {State(c.Battery)}"));
+    }
 
     private string MouseLine()
     {
         var m = Devices.Get<RogOmniMouse>();
         if (m is not { Connected: true }) return "Mouse: not connected";
         if (_mouseBattery is null) return _mouseAsleep ? "Mouse: asleep" : "Mouse: battery unknown";
-        return $"Mouse: {_mouseBattery.Percent}%{(_mouseBattery.Charging ? " (charging)" : "")}{(_mouseAsleep ? " (asleep)" : "")}";
+        if (_mouseAsleep)
+        {
+            var age = DateTime.UtcNow - _mouseBatteryAt;
+            string ago = age.TotalHours >= 1 ? $"{(int)age.TotalHours} h" : $"{Math.Max(1, (int)age.TotalMinutes)} min";
+            return $"Mouse: asleep, {_mouseBattery.Percent}% {ago} ago";
+        }
+        return $"Mouse: {_mouseBattery.Percent}%{(_mouseBattery.Charging ? " (charging)" : "")}";
     }
 
     private string HeadsetLine()
@@ -681,14 +760,19 @@ public sealed class TrayContext : ApplicationContext
         string swap = _headset?.SpareBatteryPercent is int s ? $"Swap in the spare battery from the base station ({s}%)." : "Charge it soon.";
         Check(HeadsetBattery, ref _headsetLowShown, "Headset", swap);
 
-        if (Settings.Controller.LowBatteryNotification && _controllerBattery is { Wireless: true } pad)
+        if (Settings.Controller.LowBatteryNotification)
         {
-            bool low = pad.Level is PadBatteryLevel.Low or PadBatteryLevel.Empty;
-            if (!low) _controllerLowShown = false;
-            else if (!_controllerLowShown)
+            _controllerLowShown.RemoveWhere(s => !_controllers.Any(c => c.Slot == s)); // gone: warn again next time
+            foreach (var (slot, b) in _controllers)
             {
-                _controllerLowShown = true;
-                _icon.ShowBalloonTip(10_000, "Controller battery low", $"The Xbox controller's battery is {pad.Level.ToString().ToLowerInvariant()}. Charge it or swap the batteries soon.", ToolTipIcon.Warning);
+                if (b is not { Wireless: true } pad) continue;
+                bool low = pad.Level is PadBatteryLevel.Low or PadBatteryLevel.Empty;
+                if (!low) _controllerLowShown.Remove(slot);
+                else if (_controllerLowShown.Add(slot))
+                {
+                    string which = _controllers.Count > 1 ? $"Xbox controller {slot + 1}" : "The Xbox controller";
+                    _icon.ShowBalloonTip(10_000, "Controller battery low", $"{which}'s battery is {pad.Level.ToString().ToLowerInvariant()}. Charge it or swap the batteries soon.", ToolTipIcon.Warning);
+                }
             }
         }
 
@@ -743,9 +827,11 @@ public sealed class TrayContext : ApplicationContext
             _menu.Items.Add(game);
         }
 
-        var kb = Devices.Get<RazerHuntsmanElite>();
-        if (kb is { Connected: false, Problem: not null } && !Elevation.IsAdmin)
-            _menu.Items.Add("Restart as admin (for the keyboard)", null, (_, _) => RestartElevated());
+        if (!Elevation.IsAdmin)
+        {
+            Info("Running without admin rights: some parts are off");
+            _menu.Items.Add("Restart with admin rights", null, (_, _) => RestartElevated());
+        }
 
         if (Shown("keyboard", "lighting") || Shown("mouse", "lighting"))
         {
@@ -897,6 +983,8 @@ public sealed class TrayContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        Displays.Switched -= OnScreenSwitched;
+        _keepScreen?.Finish();
         _statusTimer.Dispose();
         _rescanTimer.Dispose();
         _idleTimer.Dispose();

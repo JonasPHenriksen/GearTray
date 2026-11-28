@@ -136,7 +136,7 @@ public sealed class SettingsForm : Form
                 try { await tab.LoadAsync(); }
                 catch (Exception ex) { Log.Error($"Loading the {tab.Title} tab", ex); }
             }
-            Status(Elevation.IsAdmin ? "Ready." : "Ready. Running without admin rights, so the keyboard's lighting can't be controlled.");
+            Status(Elevation.IsAdmin ? "Ready." : "Ready. Running without admin rights: no keyboard lighting, FPS, CPU temperature or disk health (see General).");
         }
         finally { _loading = false; }
     }

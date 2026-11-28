@@ -31,6 +31,11 @@ public static class Elevation
 
     public static string ExePath => Environment.ProcessPath ?? Application.ExecutablePath;
 
+    /// <summary>What's different when GearTray runs without admin rights (shown in the tray, General tab and status bar).</summary>
+    public const string WithoutAdminNote =
+        "Without admin rights there's no keyboard lighting, FPS, CPU temperature or disk health, and settings and " +
+        "history are kept separately (in %APPDATA%\\GearTray) from the installed GearTray's.";
+
     /// <summary>Relaunch this exe elevated (UAC prompt) with the given arguments. Returns false if the user declined.</summary>
     public static bool RunElevated(string args, bool wait)
     {
@@ -133,6 +138,7 @@ public static class Elevation
     {
         // Logs only when something goes wrong: every log line would (re)create the Data folder.
         if (!UI.DeviceChangeWindow.AskRunningInstanceToExit(10_000)) Log.Warn("The running GearTray didn't exit when asked");
+        try { FpsCounter.StopLeftoverSession(); } catch (Exception) { } // its FPS trace, if it was left running
         if (StartupTaskExists()) UninstallStartupTask();
         try { File.Delete(StartMenuShortcut); } catch (Exception ex) { Log.Warn("Start menu shortcut: " + ex.Message); }
         using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))

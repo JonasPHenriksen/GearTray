@@ -36,7 +36,7 @@ public static unsafe class FpsCounter
     private static Thread? _thread;
     private static IntPtr _loggerName;
     private static byte* _logfile;                     // EVENT_TRACE_LOGFILEW, kept until the trace is closed
-    private static bool _failed;
+    private static long _retryAt; // after a failed start: not again before this (Environment.TickCount64)
     private static DateTime _idleSince = DateTime.MaxValue;
 
     // Present timestamps (QPC) of the watched process, newest last; or per-process counts while surveying.
@@ -77,7 +77,7 @@ public static unsafe class FpsCounter
                     Array.Clear(Histogram);
                 }
             }
-            if (_session == 0 && !_failed) StartLocked();
+            if (_session == 0 && Environment.TickCount64 >= _retryAt) StartLocked();
         }
     }
 
@@ -205,6 +205,8 @@ public static unsafe class FpsCounter
                 ProcessTrace(&h, 1, IntPtr.Zero, IntPtr.Zero); // returns when the session stops
             }) { IsBackground = true, Name = "GearTray FPS trace" };
             _thread.Start();
+            if (_retryAt != 0) Log.Info("FPS counter works again");
+            _retryAt = 0;
             Log.Info("FPS counter started");
         }
         catch (Exception ex) { Fail(ex.Message); }
@@ -262,8 +264,15 @@ public static unsafe class FpsCounter
 
     private static void Fail(string why)
     {
-        _failed = true; // don't retry every second; GearTray's next start tries again
-        Log.Warn("FPS counter unavailable: " + why);
+        bool first = _retryAt == 0;
+        _retryAt = Environment.TickCount64 + 60_000; // not every second: once a minute while a game runs
+        if (first) Log.Warn($"FPS counter unavailable: {why}; trying again every minute while a game runs");
+    }
+
+    /// <summary>Stops a "GearTray FPS" trace session left running by a GearTray that didn't exit (for the uninstaller).</summary>
+    public static void StopLeftoverSession()
+    {
+        lock (Gate) if (_session == 0) StopSession();
     }
 
     /// <summary>ETW callback (on the trace thread): EVENT_RECORD.EventHeader has ProcessId at 12, TimeStamp at 16, ProviderId at 24, Id at 40.</summary>

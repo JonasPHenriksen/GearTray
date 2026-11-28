@@ -8,11 +8,12 @@ public enum ServerState { NotSet, Checking, On, Off }
 /// <summary>
 /// What the home page shows besides the time and date. Volume is the base station's dial (0–100). With a weather
 /// place set (WeatherSet), the weather goes at the end of the bottom row: Weather, or "…" until the first answer.
-/// HeadsetBattery and MouseBattery are null while not known; the mouse is then left out.
+/// HeadsetBattery and MouseBattery are null while not known; the mouse is then left out. MouseStale: the mouse has
+/// been asleep for over an hour, so its last reading is too old to show (a dash instead).
 /// </summary>
 public sealed record HomeData(bool HeadsetOn, int? Volume, double? DownMBps, double? UpMBps,
     ServerState Server = ServerState.NotSet, bool WeatherSet = false, WeatherNow? Weather = null,
-    BatteryInfo? HeadsetBattery = null, BatteryInfo? MouseBattery = null);
+    BatteryInfo? HeadsetBattery = null, BatteryInfo? MouseBattery = null, bool MouseStale = false);
 
 public sealed partial class BaseStationScreen
 {
@@ -186,7 +187,7 @@ public sealed partial class BaseStationScreen
                 parts.Add(IconText(g, text, baseline, SpeakerPixels, h.Volume?.ToString() ?? "–"));
                 parts.Add(Battery(h.HeadsetBattery, HeadsetPixels, bolts));
             }
-            if (h.MouseBattery is not null) parts.Add(Battery(h.MouseBattery, MousePixels, bolts));
+            if (h.MouseBattery is not null) parts.Add(h.MouseStale ? Battery(null, MousePixels, false) : Battery(h.MouseBattery, MousePixels, bolts));
             if (h.WeatherSet) parts.Add(WeatherPart(g, text, baseline, h.Weather, shortTemperature));
             return parts;
         }

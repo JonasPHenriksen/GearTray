@@ -9,11 +9,13 @@ namespace GearTray.Effects;
 /// What the base-station screen needs from the tray. Game is the running game's name, if any. The *Seconds values are
 /// how long each page stays up when more than one page applies. PingHost is the server to ping (empty: none);
 /// WeatherLatitude/Longitude the place for the home page's weather (null: none); MouseBattery the mouse's last known
-/// battery (null: no mouse, or not read yet). Blank = show nothing (nobody is using the PC).
+/// battery (null: no mouse, or not read yet); MouseStale: that reading is over an hour old (the mouse sleeps).
+/// Blank = show nothing (nobody is using the PC).
 /// </summary>
 public sealed record DashboardData(string? Game = null, DateTime? GameStarted = null, bool ShowMedia = true, bool ShowStats = true,
     int HomeSeconds = 8, int MediaSeconds = 6, int StatsSeconds = 8, uint GamePid = 0, string? PingHost = null,
-    double? WeatherLatitude = null, double? WeatherLongitude = null, BatteryInfo? MouseBattery = null, bool Blank = false);
+    double? WeatherLatitude = null, double? WeatherLongitude = null, BatteryInfo? MouseBattery = null, bool Blank = false,
+    bool MouseStale = false);
 
 public enum ScreenPage { Home, Media, Stats }
 
@@ -99,21 +101,24 @@ public sealed partial class BaseStationScreen : IDisposable
     }
 
     /// <summary>Stop drawing and give the screen back to the base station.</summary>
-    public void Stop()
+    /// <returns>Done once the screen has been handed back.</returns>
+    public Task Stop()
     {
-        if (!Halt()) return;
-        Restore();
+        if (!Halt()) return Task.CompletedTask;
         Log.Info("Base station screen: back to the normal screen");
+        return Restore();
     }
 
     /// <summary>
     /// Stop drawing but leave the screen black instead of handing it back (the PC is going to sleep: the base station's
     /// own screen would otherwise stay up for hours and burn in). Turning a knob still shows its volume screen.
     /// </summary>
-    public void StopDark()
+    /// <returns>Done once the black frame has gone out (wait on it before letting the PC sleep).</returns>
+    public Task StopDark()
     {
-        if (!Halt()) return;
-        _ = _devices.RunAsync(() =>
+        if (!Halt()) return Task.CompletedTask;
+        Log.Info("Base station screen: left dark while the PC sleeps");
+        return _devices.RunAsync(() =>
         {
             try
             {
@@ -121,7 +126,6 @@ public sealed partial class BaseStationScreen : IDisposable
             }
             catch (Exception ex) { Log.Warn("Base station screen (dark): " + ex.Message); }
         });
-        Log.Info("Base station screen: left dark while the PC sleeps");
     }
 
     private bool Halt()
@@ -157,9 +161,9 @@ public sealed partial class BaseStationScreen : IDisposable
     }
 
     /// <summary>Hand the screen back right now (also used at startup after an unclean exit).</summary>
-    public void Restore()
+    public Task Restore()
     {
-        _ = _devices.RunAsync(() =>
+        return _devices.RunAsync(() =>
         {
             try
             {
@@ -277,7 +281,7 @@ public sealed partial class BaseStationScreen : IDisposable
         var server = string.IsNullOrWhiteSpace(d.PingHost) ? ServerState.NotSet
             : !_pingKnown ? ServerState.Checking : _pingOn ? ServerState.On : ServerState.Off;
         return new HomeData(live?.Online ?? false, live?.Volume, _net.Down, _net.Up, server,
-            WeatherSet: _weatherPlace is not null, Weather: _weather, HeadsetBattery: live?.Battery, MouseBattery: d.MouseBattery);
+            WeatherSet: _weatherPlace is not null, Weather: _weather, HeadsetBattery: live?.Battery, MouseBattery: d.MouseBattery, MouseStale: d.MouseStale);
     }
 
     /// <summary>Called once a second: starts a background request for the weather when one is due.</summary>

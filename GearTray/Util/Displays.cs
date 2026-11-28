@@ -95,6 +95,13 @@ public static unsafe class Displays
         return list.OrderBy(m => m.Adapter.High).ThenBy(m => m.Adapter.Low).ThenBy(m => m.TargetId).ToList();
     }
 
+    /// <summary>
+    /// Raised (on the switching thread) after a switch from the macro: the monitor now showing and the one before.
+    /// The tray asks there whether to keep it and goes back by itself if nobody answers (a monitor that's switched
+    /// off would otherwise leave every screen dark).
+    /// </summary>
+    public static event Action<Monitor, Monitor>? Switched;
+
     /// <summary>Shows only the next connected monitor (after the first one now on). Returns its name, or null if there is nothing to switch to.</summary>
     public static string? Switch()
     {
@@ -102,7 +109,9 @@ public static unsafe class Displays
         if (monitors.Count < 2) return null;
         int current = monitors.FindIndex(m => m.Active);
         var next = monitors[(current + 1) % monitors.Count];
-        return Show(next) ? next.Name : null;
+        if (!Show(next)) return null;
+        if (current >= 0) Switched?.Invoke(next, monitors[current]);
+        return next.Name;
     }
 
     /// <summary>Turns every other monitor off and shows the desktop on this one only.</summary>

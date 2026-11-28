@@ -85,26 +85,54 @@ public sealed class EffectEngine : IDisposable
             float left = 0, right = 0;
             var clock = Stopwatch.StartNew();
 
+            string runningStatus = Status;
+            long failingSince = 0;
             while (!_stop)
             {
                 long start = clock.ElapsedMilliseconds;
-                if (sampler is not null)
+                try
                 {
-                    if (sampler.Sample(grid, Cols, KeyRows)) BuildAmbient(grid, target, opt);
+                    if (look.Effect == KeyboardEffect.Ambient)
+                    {
+                        // Made again after a failure (a graphics driver reset, the monitor going away for a moment).
+                        sampler ??= ScreenSamplers.Create(Screen.AllScreens.FirstOrDefault(s => s.DeviceName == opt.MonitorDeviceName) ?? Screen.PrimaryScreen!);
+                        if (sampler.Sample(grid, Cols, KeyRows)) BuildAmbient(grid, target, opt);
+                    }
+                    else if (look.Effect == KeyboardEffect.Ripple)
+                    {
+                        long now = clock.ElapsedMilliseconds;
+                        while (_presses.TryDequeue(out var p)) ripples.Add((p.Row, p.Col, now));
+                        ripples.RemoveAll(r => now - r.StartMs > RippleLifeMs);
+                        BuildRipple(target, ripples, now, look.Color, background);
+                    }
+                    else
+                    {
+                        meter ??= new AudioMeter();
+                        var (l, r) = meter.Read();
+                        left = Math.Max(Level(l), left * 0.82f);    // fast attack, smooth fall
+                        right = Math.Max(Level(r), right * 0.82f);
+                        BuildMeter(target, left, right, look.Color);
+                    }
+                    if (failingSince != 0)
+                    {
+                        failingSince = 0;
+                        Status = runningStatus;
+                        Log.Info("Keyboard effect running again");
+                    }
                 }
-                else if (look.Effect == KeyboardEffect.Ripple)
+                catch (Exception ex)
                 {
-                    long now = clock.ElapsedMilliseconds;
-                    while (_presses.TryDequeue(out var p)) ripples.Add((p.Row, p.Col, now));
-                    ripples.RemoveAll(r => now - r.StartMs > RippleLifeMs);
-                    BuildRipple(target, ripples, now, look.Color, background);
-                }
-                else
-                {
-                    var (l, r) = meter!.Read();
-                    left = Math.Max(Level(l), left * 0.82f);    // fast attack, smooth fall
-                    right = Math.Max(Level(r), right * 0.82f);
-                    BuildMeter(target, left, right, look.Color);
+                    // Keep going instead of leaving the keyboard on its last frame: start the source over in 2 s.
+                    if (failingSince == 0)
+                    {
+                        failingSince = clock.ElapsedMilliseconds;
+                        Log.Warn($"Keyboard effect: {ex.Message}; trying again");
+                    }
+                    Status = "trying again: " + ex.Message;
+                    sampler?.Dispose(); sampler = null;
+                    meter?.Dispose(); meter = null;
+                    for (int i = 0; i < 20 && !_stop; i++) Thread.Sleep(100);
+                    continue;
                 }
                 for (int i = 0; i < frame.Length; i++)
                 {

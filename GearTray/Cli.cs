@@ -36,7 +36,7 @@ internal static class Cli
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
-         "--hardware", "--endsession-test"];
+         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -139,6 +139,68 @@ internal static class Cli
                     return HistorySample.Bench(rest.Count > 1 ? int.Parse(rest[1]) : 30);
                 case "--endsession-test":
                     return HistorySample.EndSessionTest();
+                case "--history-gaps-test":
+                    return HistorySample.GapsTest();
+                case "--games":
+                    foreach (var path in Input.GameDetector.WindowsGames())
+                        Console.WriteLine($"{(Input.GameDetector.IsGamePath(path, [], []) ? "game" : "not ")} {Input.GameDetector.DisplayName(path),-34} {path}");
+                    return 0;
+                case "--kb-hook-test":
+                    return KeyboardHookTest();
+                case "--recovery-test":
+                    return RecoveryTest();
+                case "--settings-test":
+                {
+                    // A broken settings file: set aside (not overwritten), the last start's copy used, the user told.
+                    string dir = Path.Combine(Path.GetTempPath(), $"geartray-settings-test-{Environment.ProcessId}");
+                    Directory.CreateDirectory(dir);
+                    bool ok = true;
+                    void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+                    try
+                    {
+                        SettingsStore.UseFolderForTest(dir);
+                        var s = new AppSettings { LowBatteryPercent = 17 };
+                        SettingsStore.Save(s);
+                        var loaded = SettingsStore.Load<AppSettings>();             // a good start: keeps the .bak copy
+                        Check(loaded.LowBatteryPercent == 17 && File.Exists(Path.Combine(dir, "settings.json.bak")), "a good file loads and is backed up");
+                        File.WriteAllText(Path.Combine(dir, "settings.json"), "{ \"LowBatteryPercent\": 4");   // cut short
+                        loaded = SettingsStore.Load<AppSettings>();
+                        Check(loaded.LowBatteryPercent == 17, $"a broken file: the backup's settings are used ({loaded.LowBatteryPercent})");
+                        Check(Directory.GetFiles(dir, "settings.unreadable-*.json").Length == 1, "the broken file was set aside, not overwritten");
+                        Check(SettingsStore.LoadProblem is not null, "the tray gets a message for the user");
+                        SettingsStore.UseFolderForTest(dir);
+                        File.WriteAllText(Path.Combine(dir, "settings.json"), "garbage");
+                        File.Delete(Path.Combine(dir, "settings.json.bak"));
+                        loaded = SettingsStore.Load<AppSettings>();
+                        Check(loaded.LowBatteryPercent == new AppSettings().LowBatteryPercent && SettingsStore.LoadProblem is not null, "broken and no backup: defaults, and the user is told");
+                    }
+                    finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
+                    return ok ? 0 : 1;
+                }
+                case "--switch-notice-preview":
+                {
+                    // The "keep this screen?" notice in the light and the dark look, side by side.
+                    ApplicationConfiguration.Initialize();
+                    var shots = new List<Bitmap>();
+                    foreach (bool dark in new[] { false, true })
+                    {
+                        UI.Theme.Set(dark);
+                        using var n = new UI.KeepScreenNotice("AG322QWG4", 0, null);
+                        shots.Add(n.Render());
+                    }
+                    int w = shots.Sum(b => b.Width) + 3 * 24, h = shots.Max(b => b.Height) + 48;
+                    using var sheet = new Bitmap(w, h);
+                    using (var g = Graphics.FromImage(sheet))
+                    {
+                        g.Clear(Color.FromArgb(0x5A, 0x6B, 0x7C)); // a desktop-ish background
+                        int x = 24;
+                        foreach (var b in shots) { g.DrawImage(b, x, 24); x += b.Width + 24; }
+                    }
+                    sheet.Save(rest[1]);
+                    foreach (var b in shots) b.Dispose();
+                    Console.WriteLine($"Wrote {rest[1]}");
+                    return 0;
+                }
                 case "--hardware":
                 {
                     var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -436,6 +498,14 @@ internal static class Cli
             ("No weather place set", Effects.BaseStationScreen.RenderHome(home with { WeatherSet = false, Weather = null }, homeTime)),
             ("Extreme: three 100s, charging, snow at -28 °C", Effects.BaseStationScreen.RenderHome(widest with { MouseBattery = new(100, true), Weather = new(-27.6, 73, true) }, lateTime)),
         ], stem + "-home-bottom.png");
+        // 0.16.0: the mouse asleep. Before: its last reading, bolt and all, forever. Now: no bolt, and a dash after an hour.
+        SaveGrid(
+        [
+            ("Before 0.16: asleep after charging (old bolt stays, forever)", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, true) }, homeTime)),
+            ("Now: mouse awake and charging", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, true) }, homeTime)),
+            ("Now: mouse asleep (last level, no bolt)", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, false) }, homeTime)),
+            ("Now: asleep for over an hour (dash)", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, false), MouseStale = true }, homeTime)),
+        ], stem + "-mouse-asleep.png");
         using (var icons = Effects.BaseStationScreen.WeatherIconSheet()) icons.Save(stem + "-weather-icons.png");
         return 0;
     }
@@ -815,5 +885,70 @@ internal static class Cli
                               $"mic LED {now.MicLedBrightness}, EQ {now.EqPreset}, auto-off idx {now.AutoOffIndex}, OLED {now.OledBrightness}");
             return 0;
         });
+    }
+
+    /// <summary>
+    /// The keyboard hook's watchdog: the hook is removed behind its back (as Windows does after a timeout), then F24 is
+    /// pressed a few times (a key nothing uses). The watchdog must notice and put the hook back, so it sees F24 again.
+    /// </summary>
+    private static int KeyboardHookTest()
+    {
+        const int F24 = 0x87;
+        using var hook = new Input.KeyboardHook { WantKeyEvents = true };
+        void Press(int times) { for (int i = 0; i < times; i++) { Input.MacroPlayer.Key(F24, false); Input.MacroPlayer.Key(F24, true); Thread.Sleep(30); } }
+        Thread.Sleep(300);
+        int c0 = hook.HookCalls;
+        Press(2);
+        Thread.Sleep(200);
+        bool works = hook.HookCalls > c0;
+        Console.WriteLine($"{(works ? "PASS" : "FAIL")}: the hook sees keys ({hook.HookCalls - c0} calls)");
+        hook.SimulateDrop();
+        Thread.Sleep(2500);
+        int c1 = hook.HookCalls;
+        Press(4); // raw input still gets these: the watchdog should put the hook back
+        Thread.Sleep(300);
+        int c2 = hook.HookCalls;
+        Press(2);
+        Thread.Sleep(300);
+        bool back = hook.HookCalls > c2;
+        Console.WriteLine($"info: {c2 - c1} hook calls after the drop (the first key events go unseen until the watchdog steps in)");
+        Console.WriteLine($"{(back ? "PASS" : "FAIL")}: the hook was put back and sees keys again ({hook.HookCalls - c2} calls)");
+        return works && back ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Recovery paths that can't wait for the real thing: the GPU library and PawnIO let go of and set up again (as
+    /// after a driver update), and the keyboard's connection reported dead (as after a too-fast replug).
+    /// </summary>
+    private static int RecoveryTest()
+    {
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+
+        PcStats.Read();
+        var before = PcStats.Read();
+        PcStats.SimulateGpuLoss();
+        var during = PcStats.Read();
+        PcStats.RetryNowForTest();
+        var after = PcStats.Read();
+        Check(before.Gpu is not null && after.Gpu is not null && after.GpuTemp is not null,
+            $"GPU stats come back after NVML is let go of (before {before.GpuTemp} °C, while gone {during.GpuTemp?.ToString() ?? "none"}, after {after.GpuTemp} °C)");
+
+        double? t0 = CpuTemperature.Read();
+        CpuTemperature.SimulateLoss();
+        double? t1 = CpuTemperature.Read();
+        Check(t0 is not null && t1 is not null, $"CPU temperature comes back after PawnIO is closed ({t0:0.#} → {t1:0.#} °C)");
+
+        using var mgr = DeviceManager.CreateDefault();
+        mgr.RescanAsync().Wait();
+        var kb = mgr.Get<RazerHuntsmanElite>();
+        if (kb is not { Connected: true }) { Console.WriteLine("SKIP: keyboard not connected"); return ok ? 0 : 1; }
+        var info = HidEnumerator.Enumerate((v, p) => kb.Matches(v, p)).First();
+        bool g0 = mgr.Run(() => kb.GetGameMode());
+        HidConnection.SimulateLost(info);
+        Thread.Sleep(1500);
+        bool g1 = mgr.Run(() => kb.GetGameMode());
+        Check(kb.Connected && g0 == g1, "the keyboard is opened again after its connection is reported dead, and answers");
+        return ok ? 0 : 1;
     }
 }

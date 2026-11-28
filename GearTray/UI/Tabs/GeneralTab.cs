@@ -23,7 +23,7 @@ internal sealed class GeneralTab : SettingsTab
     {
         Info.Text = Elevation.IsAdmin
             ? "GearTray is running with admin rights."
-            : "GearTray is running without admin rights, so the keyboard's lighting can't be controlled.";
+            : "GearTray is running without admin rights. " + Elevation.WithoutAdminNote;
 
         var startup = AddSection("startup", "Startup");
         startup.Span(_startup);

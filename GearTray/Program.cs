@@ -7,6 +7,14 @@ internal static class Program
 {
     private static Mutex? _instance;
 
+    /// <summary>Started by Windows after this GearTray crashed (see RegisterApplicationRestart below).</summary>
+    public static bool RestartedAfterCrash { get; private set; }
+    private const string RestartedArg = "--restarted";
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int RegisterApplicationRestart(string? commandLine, int flags);
+    private const int RESTART_NO_PATCH = 4, RESTART_NO_REBOOT = 8;
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -35,6 +43,7 @@ internal static class Program
                 return Screenshot(args[1]);
             }
 
+            RestartedAfterCrash = args.Contains(RestartedArg, StringComparer.OrdinalIgnoreCase);
             return RunTray(fromStartupTask: args.Contains("--startup", StringComparer.OrdinalIgnoreCase));
         }
         finally
@@ -53,7 +62,8 @@ internal static class Program
             return 0;
         }
 
-        // Started by hand without admin rights: prefer the elevated instance via the startup task (no UAC prompt).
+        // Started by hand (or by Windows after a crash) without admin rights: prefer the elevated instance via the
+        // startup task (no UAC prompt).
         if (!fromStartupTask && !Elevation.IsAdmin && Elevation.StartupTaskExists())
         {
             ReleaseInstanceLock();
@@ -61,7 +71,13 @@ internal static class Program
             if (!AcquireInstanceLock()) return 0;
         }
 
-        Log.Info($"startup: tray mode, from task {fromStartupTask}, admin {Elevation.IsAdmin}, session {System.Diagnostics.Process.GetCurrentProcess().SessionId}, exe {Environment.ProcessPath}");
+        Log.Info($"startup: tray mode, from task {fromStartupTask}, admin {Elevation.IsAdmin}, session {System.Diagnostics.Process.GetCurrentProcess().SessionId}, exe {Environment.ProcessPath}"
+                 + (RestartedAfterCrash ? ", restarted by Windows after a crash" : ""));
+        // If this GearTray crashes or hangs after running for at least a minute, Windows starts it again (with
+        // --restarted; without admin rights that start hands over to the logon task as above). Not after Windows
+        // restarts for updates, and not for a normal exit, an update's exit, or being ended in Task Manager.
+        int rr = RegisterApplicationRestart(RestartedArg, RESTART_NO_PATCH | RESTART_NO_REBOOT);
+        if (rr != 0) Log.Warn($"Restart after a crash couldn't be set up (0x{rr:X8})");
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => Log.Error("Unhandled UI error", e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Error("Fatal error", e.ExceptionObject as Exception);

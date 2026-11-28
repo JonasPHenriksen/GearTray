@@ -30,6 +30,14 @@ public static unsafe partial class HidEnumerator
     [GeneratedRegex(@"vid_([0-9a-f]{4})&pid_([0-9a-f]{4})(?:&mi_([0-9a-f]{2}))?(?:&col([0-9a-f]{2}))?", RegexOptions.IgnoreCase)]
     private static partial Regex PathRegex();
 
+    /// <summary>
+    /// ASUS Aura motherboard lighting controllers (this PC has 0B05:19AF). GearTray never opens them, not even to read
+    /// their name for a diagnostic listing: the user doesn't want anything to touch the motherboard.
+    /// </summary>
+    private static readonly HashSet<ushort> AuraMotherboardPids = [0x1867, 0x1872, 0x18A3, 0x18A5, 0x18F3, 0x1939, 0x19AF, 0x1AA6];
+
+    public static bool IsMotherboard(ushort vid, ushort pid) => vid == 0x0B05 && AuraMotherboardPids.Contains(pid);
+
     public static List<HidDeviceInfo> Enumerate(Func<ushort, ushort, bool>? filter = null)
     {
         var result = new List<HidDeviceInfo>();
@@ -48,6 +56,7 @@ public static unsafe partial class HidEnumerator
                 var m = PathRegex().Match(path);
                 if (!m.Success) continue;
                 ushort vid = Convert.ToUInt16(m.Groups[1].Value, 16), pid = Convert.ToUInt16(m.Groups[2].Value, 16);
+                if (IsMotherboard(vid, pid)) continue; // before anything opens it
                 if (filter != null && !filter(vid, pid)) continue;
                 int mi = m.Groups[3].Success ? Convert.ToInt32(m.Groups[3].Value, 16) : -1;
                 int col = m.Groups[4].Success ? Convert.ToInt32(m.Groups[4].Value, 16) : 0;

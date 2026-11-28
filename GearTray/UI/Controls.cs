@@ -138,6 +138,14 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool ChangeWindowMessageFilterEx(IntPtr hwnd, uint msg, uint action, IntPtr changeInfo);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ChangeWindowMessageFilter(uint msg, uint flag);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern uint RegisterWindowMessageW(string name);
+    private static readonly uint WM_TASKBARCREATED = RegisterWindowMessageW("TaskbarCreated");
+
+    /// <summary>Raised when Explorer's taskbar has (re)started: tray icons have to be added again.</summary>
+    public event Action? TaskbarCreated;
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern IntPtr FindWindowW(string? className, string title);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -164,6 +172,11 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
         // Let a non-elevated second launch reach this (possibly elevated) window. WM_EXIT stays blocked for
         // non-elevated senders: only an installer running as administrator may close an elevated GearTray.
         ChangeWindowMessageFilterEx(Handle, WM_SHOW_SETTINGS, 1 /* MSGFLT_ALLOW */, IntPtr.Zero);
+        // Explorer (not elevated) announces a restarted taskbar with "TaskbarCreated"; Windows keeps that from an
+        // elevated GearTray unless it's let through, and the tray icon would then stay gone until GearTray restarts.
+        // Let through for this window and for the tray icon's own (process-wide; that window belongs to WinForms).
+        ChangeWindowMessageFilterEx(Handle, WM_TASKBARCREATED, 1 /* MSGFLT_ALLOW */, IntPtr.Zero);
+        ChangeWindowMessageFilter(WM_TASKBARCREATED, 1 /* MSGFLT_ADD */);
         _powerNotify = RegisterPowerSettingNotification(Handle, GUID_CONSOLE_DISPLAY_STATE, 0 /* window handle */);
     }
 
@@ -172,6 +185,7 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
         if (m.Msg == WM_DEVICECHANGE) _onChange();
         else if (m.Msg == WM_SHOW_SETTINGS) _onShow();
         else if (m.Msg == WM_EXIT) _onExit();
+        else if ((uint)m.Msg == WM_TASKBARCREATED && WM_TASKBARCREATED != 0) TaskbarCreated?.Invoke();
         else if (m.Msg == WM_QUERYENDSESSION) _onSessionEnd?.Invoke(false);           // DefWindowProc answers "yes, go ahead"
         else if (m.Msg == WM_ENDSESSION && m.WParam != IntPtr.Zero) _onSessionEnd?.Invoke(true);
         else if (m.Msg == WM_POWERBROADCAST && (int)m.WParam == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)

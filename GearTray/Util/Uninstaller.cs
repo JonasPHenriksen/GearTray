@@ -32,7 +32,8 @@ internal static class Uninstaller
             }
         }
 
-        var choice = MessageBox.Show("GearTray will be removed.\n\nAlso delete your GearTray settings and log?",
+        var choice = MessageBox.Show("GearTray will be removed.\n\nAlso delete your GearTray settings, log and PC history" + HistoryAmount() + "?" +
+            "\n\nYes: delete them too.  No: keep them for a later install.",
             Title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
         if (choice == DialogResult.Cancel) return 1;
         bool deleteData = choice == DialogResult.Yes;
@@ -71,6 +72,22 @@ internal static class Uninstaller
         return 0;
     }
 
+    /// <summary>" (since 27 November 2026, 1.2 MB)", or "" when there is no history.</summary>
+    private static string HistoryAmount()
+    {
+        try
+        {
+            var dir = new DirectoryInfo(Path.Combine(Elevation.DataDir, "history"));
+            if (!dir.Exists) return "";
+            var files = dir.EnumerateFiles("*", SearchOption.AllDirectories).ToList();
+            if (files.Count == 0) return "";
+            double mb = files.Sum(f => f.Length) / 1_000_000.0;
+            var first = files.Min(f => f.CreationTime);
+            return $" (kept since {first:d MMMM yyyy}, {(mb < 0.1 ? "under 0.1" : mb.ToString("0.#"))} MB)";
+        }
+        catch (Exception) { return ""; }
+    }
+
     /// <summary>"GearTray has been removed." with what is left behind, looked up after the fact.</summary>
     private static string Removed(bool deleteData)
     {
@@ -78,7 +95,10 @@ internal static class Uninstaller
         if (Directory.Exists(Elevation.InstallDir) && Directory.EnumerateFiles(Elevation.InstallDir, "*.old").Any())
             text += " One leftover file in Program Files is deleted at the next restart.";
         if (!deleteData && Directory.Exists(Elevation.DataDir))
-            text += $"\n\nYour settings and log stay in {Elevation.DataDir} for a later install.";
+            text += $"\n\nYour settings, log and PC history stay in {Elevation.DataDir} for a later install.";
+        if (Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO")))
+            text += "\n\nPawnIO, the driver GearTray used for the CPU temperature, is still installed. Remove it under " +
+                    "Settings > Apps > Installed apps if nothing else needs it.";
         return text;
     }
 

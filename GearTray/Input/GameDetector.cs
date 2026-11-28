@@ -28,8 +28,18 @@ public sealed class GameDetector : IDisposable
     [DllImport("kernel32.dll")] private static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     private const uint QUERY_LIMITED_INFORMATION = 0x1000, STILL_ACTIVE = 259;
 
-    private static readonly string[] LibraryFolders = [@"\steamapps\common\", @"\XboxGames\", @"\Epic Games\", @"\GOG Galaxy\Games\", @"\GOG Games\"];
-    private static readonly string[] NotGames = [@"\Epic Games\Launcher\", @"\wallpaper_engine\", @"\Lossless Scaling\", @"\Steamworks Shared\"];
+    private static readonly string[] LibraryFolders =
+    [
+        @"\steamapps\common\", @"\XboxGames\", @"\Epic Games\", @"\GOG Galaxy\Games\", @"\GOG Games\",
+        @"\Ubisoft Game Launcher\games\", @"\EA Games\", @"\Origin Games\", @"\Riot Games\", @"\Rockstar Games\",
+        @"\Battle.net\Games\", @"\Amazon Games\Library\",
+    ];
+    private static readonly string[] NotGames =
+    [
+        @"\Epic Games\Launcher\", @"\wallpaper_engine\", @"\Lossless Scaling\", @"\Steamworks Shared\",
+        @"\Riot Games\Riot Client\", @"\Rockstar Games\Launcher\", @"\Rockstar Games\Social Club\",
+        @"\League of Legends\LeagueClient", @"\EA Desktop\", @"\Ubisoft Game Launcher\upc",
+    ];
 
     private readonly WinEventProc _proc;
     private readonly IntPtr _hook;
@@ -109,7 +119,63 @@ public sealed class GameDetector : IDisposable
         if (Listed(ignored)) return false;
         if (Listed(extra)) return true;
         if (NotGames.Any(n => path.Contains(n, StringComparison.OrdinalIgnoreCase))) return false;
-        return LibraryFolders.Any(f => path.Contains(f, StringComparison.OrdinalIgnoreCase));
+        return LibraryFolders.Any(f => path.Contains(f, StringComparison.OrdinalIgnoreCase)) || WindowsKnowsAsGame(path);
+    }
+
+    // ---------- Windows' own list of games ----------
+    // Windows' Game Bar keeps every program it has recognised as a game (from its game database, or because the user
+    // said so) under HKCU\System\GameConfigStore\Children, each with MatchedExeFullPath. That finds games wherever
+    // they're installed: a modded Skyrim in a modlist folder, Stardew Valley started through SMAPI, Minecraft's Java,
+    // Battle.net games in Program Files. Read once and again when the key changes (checked at most once a minute).
+
+    private static HashSet<string> _windowsGames = new(StringComparer.OrdinalIgnoreCase);
+    private static long _windowsGamesAt = long.MinValue;
+    private static int _windowsGamesKeyCount = -1;
+    private static readonly object WindowsGamesGate = new();
+
+    private static bool WindowsKnowsAsGame(string path)
+    {
+        if (!path.Contains('\\')) return false; // just an exe name (a crash report): only full paths are listed
+        lock (WindowsGamesGate)
+        {
+            long now = Environment.TickCount64;
+            if (now - _windowsGamesAt > 60_000)
+            {
+                _windowsGamesAt = now;
+                try { RefreshWindowsGames(); }
+                catch (Exception ex) { Util.Log.Warn("Windows' game list: " + ex.Message); }
+            }
+            return _windowsGames.Contains(path);
+        }
+    }
+
+    private static void RefreshWindowsGames()
+    {
+        using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore\Children");
+        if (key is null) return;
+        var names = key.GetSubKeyNames();
+        if (names.Length == _windowsGamesKeyCount) return; // nothing added or removed since last time
+        var games = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in names)
+        {
+            using var child = key.OpenSubKey(name);
+            if (child?.GetValue("MatchedExeFullPath") is string exe && exe.Length > 3 && !NotGames.Any(n => exe.Contains(n, StringComparison.OrdinalIgnoreCase)))
+                games.Add(exe);
+        }
+        _windowsGames = games;
+        _windowsGamesKeyCount = names.Length;
+    }
+
+    /// <summary>Diagnostics (--games): the game paths Windows knows.</summary>
+    public static IReadOnlyCollection<string> WindowsGames()
+    {
+        lock (WindowsGamesGate)
+        {
+            _windowsGamesKeyCount = -1;
+            RefreshWindowsGames();
+            _windowsGamesAt = Environment.TickCount64;
+            return _windowsGames.Order().ToList();
+        }
     }
 
     private static string? ProcessPath(IntPtr hwnd, out bool ownWindow, out uint pid, out long created)
@@ -134,8 +200,13 @@ public sealed class GameDetector : IDisposable
     }
 
     /// <summary>The game's folder in its library ("ELDEN RING"), else the exe's product name, else the exe name.</summary>
-    private static string DisplayName(string path)
+    public static string DisplayName(string path)
     {
+        // Games whose exe says little about them: a mod loader, Minecraft's Java, a modlist's copy of Skyrim.
+        string exe = Path.GetFileName(path);
+        if (exe.Equals("javaw.exe", StringComparison.OrdinalIgnoreCase) && path.Contains("Microsoft.4297127D64EC6", StringComparison.OrdinalIgnoreCase)) return "Minecraft";
+        if (exe.Equals("StardewModdingAPI.exe", StringComparison.OrdinalIgnoreCase)) return "Stardew Valley";
+        if (exe.Equals("SkyrimSE.exe", StringComparison.OrdinalIgnoreCase)) return "Skyrim Special Edition";
         foreach (var folder in LibraryFolders)
         {
             int i = path.IndexOf(folder, StringComparison.OrdinalIgnoreCase);
