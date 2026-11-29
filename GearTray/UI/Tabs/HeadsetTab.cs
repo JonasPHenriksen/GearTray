@@ -141,7 +141,8 @@ internal sealed class HeadsetTab : SettingsTab
         burn.Row("Check for burn-in", Section.Line(_burnTest, Section.Caption("every pixel lit at full brightness for a minute")));
         burn.Note("The base station's screen is an OLED: pixels that stay lit wear and go dimmer. These keep GearTray's screen " +
                   "from wearing the same pixels all day. The screen comes back as soon as you touch the mouse or keyboard, and " +
-                  "never goes off while a game runs (a controller doesn't count as input to Windows). Without \"leave dark\", " +
+                  "never goes off while a game runs (a controller doesn't count as input to Windows) or a video plays " +
+                  "(anything that keeps your monitor on, like Netflix or YouTube). Without \"leave dark\", " +
                   "the base station's own screen shows while the PC sleeps. The burn-in test shows worn areas as darker " +
                   "shapes; click it again to end it early.");
         _shift.Checked = Tray.Settings.HeadsetScreen.ShiftPicture;

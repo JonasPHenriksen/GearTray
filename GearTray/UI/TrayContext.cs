@@ -233,10 +233,11 @@ public sealed class TrayContext : ApplicationContext
     private static readonly TimeSpan MouseBatteryShownAsleep = TimeSpan.FromHours(1);
 
     private bool _screenBlank;
+    private string _screenKeptOnBy = "";
 
     /// <summary>
-    /// Nobody has touched the mouse or keyboard for the set minutes, and no game runs (a controller doesn't count as
-    /// input to Windows, so games are left alone).
+    /// Nobody has touched the mouse or keyboard for the set minutes, no game runs (a controller doesn't count as input
+    /// to Windows, so games are left alone), and nothing asks Windows to keep the display on (a video playing).
     /// </summary>
     private bool ScreenIdle(HeadsetScreenSettings s, bool gameRunning)
     {
@@ -246,6 +247,13 @@ public sealed class TrayContext : ApplicationContext
             var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
             uint limit = (uint)Math.Clamp(s.OffWhenIdleMinutes, 1, 240) * 60_000u;
             idle = GetLastInputInfo(ref info) && unchecked((uint)Environment.TickCount - info.dwTime) > limit;
+        }
+        string keptOnBy = idle ? string.Join(", ", DisplayRequests.Holders().Distinct()) : "";
+        if (keptOnBy.Length > 0) idle = false;
+        if (keptOnBy != _screenKeptOnBy)
+        {
+            _screenKeptOnBy = keptOnBy;
+            if (keptOnBy.Length > 0 && keptOnBy != "(checking)") Log.Info($"Base station screen: kept on, display in use by {keptOnBy}");
         }
         if (idle != _screenBlank)
         {

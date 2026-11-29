@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.16.1 (2026-11-29)
+
+- **The base-station screen stays on while you watch something.** Burn-in
+  protection turned it off after 10 minutes without mouse or keyboard input,
+  even in the middle of a Netflix episode. It now also stays on while any
+  program asks Windows to keep the display on, which is what browsers and
+  video players do while a video plays (and what keeps the monitor on). Paused
+  video, a hidden tab or music alone don't count, so it still goes off then,
+  within about a minute. Checked with `powercfg /requests`, once a minute and
+  only after the idle time has passed. `--display-requests` shows what holds
+  the display right now.
+
 ## 0.16.0 (2026-11-28)
 
 Closing the places where something could stop working, or record wrong data,

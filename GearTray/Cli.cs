@@ -36,7 +36,7 @@ internal static class Cli
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
-         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test"];
+         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -145,6 +145,19 @@ internal static class Cli
                     foreach (var path in Input.GameDetector.WindowsGames())
                         Console.WriteLine($"{(Input.GameDetector.IsGamePath(path, [], []) ? "game" : "not ")} {Input.GameDetector.DisplayName(path),-34} {path}");
                     return 0;
+                case "--display-requests":
+                {
+                    // Parser self-check on a known sample, then the live state (needs admin).
+                    var sample = Util.DisplayRequests.Parse(
+                        "DISPLAY:\r\n[PROCESS] \\Device\\HarddiskVolume3\\Program Files\\Google\\Chrome\\Application\\chrome.exe\r\nVideo Wake Lock\r\n\r\n" +
+                        "SYSTEM:\r\n[DRIVER] Realtek Audio\r\nAn audio stream is currently in use.\r\n\r\nAWAYMODE:\r\nNone.\r\n");
+                    var none = Util.DisplayRequests.Parse("DISPLAY:\r\nNone.\r\n\r\nSYSTEM:\r\n[PROCESS] \\Device\\x\\spotify.exe\r\nPlaying audio\r\n");
+                    bool ok = sample is ["chrome.exe"] && none.Length == 0;
+                    Console.WriteLine($"parser: {(ok ? "ok" : "FAILED")}");
+                    var live = Util.DisplayRequests.Read();
+                    Console.WriteLine(live is null ? "live: can't read (not elevated?)" : $"live: {(live.Length == 0 ? "none" : string.Join(", ", live))}");
+                    return ok && live is not null ? 0 : 1;
+                }
                 case "--kb-hook-test":
                     return KeyboardHookTest();
                 case "--recovery-test":
