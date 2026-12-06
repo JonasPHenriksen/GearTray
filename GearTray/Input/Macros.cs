@@ -24,14 +24,21 @@ public sealed class Macro
     public bool KeepTiming { get; set; } = true;
     /// <summary>Instead of keys or text: show only the next connected monitor (AOC only ↔ MSI only).</summary>
     public bool SwitchScreen { get; set; }
+    /// <summary>Instead of keys or text: show every connected monitor, extended (Win+P → Extend).</summary>
+    public bool BothScreens { get; set; }
+
+    /// <summary>A screen action: runs once per press, not again for every auto-repeat while the key is held.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsScreenAction => SwitchScreen || BothScreens;
 
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool HasAction => SwitchScreen || Steps.Count > 0 || !string.IsNullOrEmpty(Text);
+    public bool HasAction => IsScreenAction || Steps.Count > 0 || !string.IsNullOrEmpty(Text);
 
     public string TriggerName =>
         (Ctrl ? "Ctrl+" : "") + (Shift ? "Shift+" : "") + (Alt ? "Alt+" : "") + (TriggerVk == 0 ? "?" : KeyNames.Name(TriggerVk));
 
     public string Summary => SwitchScreen ? "switches to the other screen"
+        : BothScreens ? "shows both screens"
         : !string.IsNullOrEmpty(Text)
         ? $"types “{(Text.Length > 30 ? Text[..30] + "…" : Text)}”"
         : $"{Steps.Count(s => !s.Up)} key presses";
@@ -64,12 +71,13 @@ public static unsafe class MacroPlayer
     public static void Play(Macro m)
     {
         if (Interlocked.Exchange(ref _playing, 1) == 1) return;
-        if (m.SwitchScreen)
+        if (m.IsScreenAction)
         {
             // off the hook thread: a display change takes a second or two, far longer than a hook may block
+            bool both = m.BothScreens;
             new Thread(() =>
             {
-                try { GearTray.Util.Displays.Switch(); }
+                try { if (both) GearTray.Util.Displays.ShowAll(); else GearTray.Util.Displays.Switch(); }
                 catch (Exception ex) { GearTray.Util.Log.Error($"Screen switch failed: {ex.Message}"); }
                 finally { Volatile.Write(ref _playing, 0); }
             }) { IsBackground = true, Name = "GearTray screen switch" }.Start();
@@ -95,8 +103,11 @@ public static unsafe class MacroPlayer
         }) { IsBackground = true, Name = "GearTray macro" }.Start();
     }
 
-    /// <summary>Press or release a key as its scan code (what games read), like AutoHotkey.</summary>
-    public static void Key(int vk, bool up)
+    /// <summary>
+    /// Press or release a key as its scan code (what games read), like AutoHotkey. marked: GearTray's own hook lets it
+    /// through untouched (unmarked only for tests that need the hook to judge the key as if it were typed).
+    /// </summary>
+    public static void Key(int vk, bool up, bool marked = true)
     {
         uint scan = MapVirtualKeyW((uint)vk, 4 /* MAPVK_VK_TO_VSC_EX */);
         var input = new INPUT
@@ -104,7 +115,7 @@ public static unsafe class MacroPlayer
             type = 1,
             wScan = (ushort)(scan & 0xFF),
             dwFlags = 0x8 /* SCANCODE */ | (up ? 0x2u : 0) | ((scan & 0xFF00) == 0xE000 ? 0x1u : 0),
-            dwExtraInfo = Marker,
+            dwExtraInfo = marked ? Marker : IntPtr.Zero,
         };
         if (scan == 0) { input.wVk = (ushort)vk; input.dwFlags &= ~0x8u; } // keys without a scan code (media keys)
         SendInput(1, &input, sizeof(INPUT));

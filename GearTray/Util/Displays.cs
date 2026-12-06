@@ -48,7 +48,7 @@ public static unsafe class Displays
     }
 
     private const uint QDC_ALL_PATHS = 1, PATH_ACTIVE = 1, INVALID = 0xFFFFFFFF;
-    private const uint SDC_TOPOLOGY_SUPPLIED = 0x10, SDC_USE_SUPPLIED = 0x20, SDC_APPLY = 0x80, SDC_SAVE = 0x200,
+    private const uint SDC_TOPOLOGY_EXTEND = 0x4, SDC_TOPOLOGY_SUPPLIED = 0x10, SDC_USE_SUPPLIED = 0x20, SDC_APPLY = 0x80, SDC_SAVE = 0x200,
                        SDC_ALLOW_CHANGES = 0x400, SDC_ALLOW_PATH_ORDER_CHANGES = 0x2000;
 
     [DllImport("user32.dll")] private static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
@@ -112,6 +112,24 @@ public static unsafe class Displays
         if (!Show(next)) return null;
         if (current >= 0) Switched?.Invoke(next, monitors[current]);
         return next.Name;
+    }
+
+    /// <summary>
+    /// Shows the desktop on every connected monitor, side by side, as Win+P → Extend does: with the layout,
+    /// resolutions and refresh rates Windows remembers for that. The monitor already on stays on, so no "keep this
+    /// screen?" question is needed. Returns false (and logs why) when Windows refused.
+    /// </summary>
+    public static bool ShowAll()
+    {
+        if (List().Count(m => !m.Active) == 0)
+        {
+            Log.Info("Every screen is on already");
+            return true;
+        }
+        int err = SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+        if (err != 0) Log.Error($"Showing every screen failed ({err})");
+        else Log.Info("Showing every screen (extended): " + string.Join(", ", List().Where(m => m.Active).Select(m => m.Name)));
+        return err == 0;
     }
 
     /// <summary>Turns every other monitor off and shows the desktop on this one only.</summary>

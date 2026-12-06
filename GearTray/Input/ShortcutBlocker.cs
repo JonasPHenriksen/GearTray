@@ -51,6 +51,19 @@ internal sealed class ShortcutBlocker
 {
     public const int VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_F1 = 0x70;
 
+    /// <summary>What the hook must send after answering.</summary>
+    public enum Inject
+    {
+        None,
+        /// <summary>The mask key (down and up).</summary>
+        Mask,
+        /// <summary>
+        /// The mask key, then this key's release again (it was held back). For letting go of Win: the mask has to reach
+        /// Windows before the release, and anything sent while answering arrives after the event being answered.
+        /// </summary>
+        MaskThenRelease,
+    }
+
     /// <summary>An unassigned key: sent (down and up) so Windows sees that Win or Alt wasn't pressed on its own.</summary>
     public const int MaskKey = 0xE8;
 
@@ -69,13 +82,13 @@ internal sealed class ShortcutBlocker
     public ShortcutRules Rules { get => _rules; set => _rules = value; }
 
     /// <summary>
-    /// True when the event must not reach Windows. <paramref name="modifiers"/>: Alt/Ctrl/Shift held, as Hotkey's
-    /// flags (asked only when needed). <paramref name="explorerInFront"/>: the desktop, the taskbar or a File Explorer
-    /// window is in front (asked only for F1). <paramref name="sendMask"/>: send <see cref="MaskKey"/> first.
+    /// True when the event must not reach Windows (as it is). <paramref name="modifiers"/>: Alt/Ctrl/Shift held, as
+    /// Hotkey's flags (asked only when needed). <paramref name="explorerInFront"/>: the desktop, the taskbar or a File
+    /// Explorer window is in front (asked only for F1). <paramref name="inject"/>: what to send afterwards.
     /// </summary>
-    public bool Block(int vk, bool up, Func<int> modifiers, Func<bool> explorerInFront, out bool sendMask)
+    public bool Block(int vk, bool up, Func<int> modifiers, Func<bool> explorerInFront, out Inject inject)
     {
-        sendMask = false;
+        inject = Inject.None;
         var rules = _rules;
         if (vk is VK_LWIN or VK_RWIN)
         {
@@ -97,8 +110,13 @@ internal sealed class ShortcutBlocker
             if (_winDown == 0)
             {
                 _winSwallowed = false;
-                // A tap opens Start (or, with Ctrl+Alt+Shift held, Office) when it's let go, unless another key came in between.
-                if (!swallowed && !_masked && (rules.StartBlocked || (rules.OfficeBlocked && modifiers() == 7))) sendMask = true;
+                // A tap opens Start (or, with Ctrl+Alt+Shift held, Office) when it's let go, unless another key came in
+                // between: hold the release back and send the mask key ahead of it.
+                if (!swallowed && !_masked && (rules.StartBlocked || (rules.OfficeBlocked && modifiers() == 7)))
+                {
+                    inject = Inject.MaskThenRelease;
+                    return true;
+                }
             }
             return swallowed;
         }
@@ -123,8 +141,9 @@ internal sealed class ShortcutBlocker
         }
         // A key held from before (W while walking) only has its repeats swallowed; its release must go through.
         if (!_passed.Contains(vk)) _swallowed.Add(vk);
-        if (winCombo) { if (!_masked) _masked = sendMask = true; }
-        else if ((modifiers() & Hotkey.Alt) != 0) sendMask = true;
+        // Swallowed, so the mask sent now still reaches Windows before Win or Alt is let go.
+        if (winCombo) { if (!_masked) { _masked = true; inject = Inject.Mask; } }
+        else if ((modifiers() & Hotkey.Alt) != 0) inject = Inject.Mask;
         return true;
     }
 }

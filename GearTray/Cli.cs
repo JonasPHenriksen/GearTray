@@ -36,7 +36,7 @@ internal static class Cli
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
-         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcuts-preview"];
+         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -164,6 +164,29 @@ internal static class Cli
                     return ShortcutTest();
                 case "--shortcuts-preview":
                     return ShortcutsPreview(rest);
+                case "--shortcut-hook-test":
+                    return ShortcutHookTest();
+                case "--shortcut-live-test":
+                    return ShortcutLiveTest();
+                case "--add-screen-macro":
+                {
+                    // --add-screen-macro both|switch VK NAME: adds a screen macro to the settings (while GearTray is
+                    // stopped, so its next start reads it), unless the key already starts one.
+                    bool both = rest[1] == "both";
+                    int vk = Convert.ToInt32(rest[2], 16);
+                    string name = string.Join(' ', rest.Skip(3));
+                    var s = SettingsStore.Load<AppSettings>();
+                    var macros = s.KeyboardFeatures.Macros;
+                    if (macros.FirstOrDefault(m => m.TriggerVk == vk && !m.Ctrl && !m.Shift && !m.Alt) is { } taken)
+                    {
+                        Console.WriteLine($"{Input.KeyNames.Name(vk)} already starts \"{taken.Name}\": nothing changed");
+                        return 1;
+                    }
+                    macros.Add(new Input.Macro { Name = name, TriggerVk = vk, BothScreens = both, SwitchScreen = !both });
+                    SettingsStore.Save(s);
+                    Console.WriteLine($"Added to {SettingsStore.FilePath}. Macros now: {string.Join("; ", macros)}");
+                    return 0;
+                }
                 case "--recovery-test":
                     return RecoveryTest();
                 case "--settings-test":
@@ -933,23 +956,26 @@ internal static class Cli
 
         void Case(string what, Input.ShortcutRules rules, bool explorer, params (int vk, bool up, int mods, string expect)[] keys)
         {
-            // mods: Alt/Ctrl/Shift held at that moment. expect: "pass" or "block", "mask" = blocked with the mask key
-            // sent first, "pass+mask" = goes through after the mask key.
+            // mods: Alt/Ctrl/Shift held at that moment. expect: "pass" or "block", "mask" = blocked and the mask key
+            // sent, "release" = held back, then the mask key and the release sent (in that order).
             var b = new Input.ShortcutBlocker(rules);
-            var got = keys.Select(k => b.Block(k.vk, k.up, () => k.mods, () => explorer, out bool mask) switch
+            var got = keys.Select(k => (b.Block(k.vk, k.up, () => k.mods, () => explorer, out var inject), inject) switch
             {
-                true => mask ? "mask" : "block",
-                false => mask ? "pass+mask" : "pass",
+                (true, Input.ShortcutBlocker.Inject.MaskThenRelease) => "release",
+                (true, Input.ShortcutBlocker.Inject.Mask) => "mask",
+                (true, _) => "block",
+                (false, Input.ShortcutBlocker.Inject.None) => "pass",
+                _ => "pass+inject (wrong)",
             }).ToList();
             bool good = got.SequenceEqual(keys.Select(k => k.expect));
             Check(good, what + (good ? "" : $" (got {string.Join(' ', got)})"));
         }
-        Case("a tap of the Windows key: Start stays closed (mask before Win is let go)", defaults, false, (Win, false, 0, "pass"), (Win, true, 0, "pass+mask"));
+        Case("a tap of the Windows key: Start stays closed (release held back, mask sent first)", defaults, false, (Win, false, 0, "pass"), (Win, true, 0, "release"));
         Case("with Start allowed, a tap opens it", startAllowed, false, (Win, false, 0, "pass"), (Win, true, 0, "pass"));
         Case("Win+D: D blocked, the mask key sent once, D's repeats and release blocked", defaults, false,
             (Win, false, 0, "pass"), (D, false, 0, "mask"), (D, false, 0, "block"), (D, true, 0, "block"), (Win, true, 0, "pass"));
         Case("Win+D allowed while the rest is blocked", winDAllowed, false,
-            (Win, false, 0, "pass"), (D, false, 0, "pass"), (D, true, 0, "pass"), (Win, true, 0, "pass+mask"));
+            (Win, false, 0, "pass"), (D, false, 0, "pass"), (D, true, 0, "pass"), (Win, true, 0, "release"));
         Case("an unlisted Win+J falls under \"any other Win+key\"", defaults, false,
             (Win, false, 0, "pass"), (J, false, 0, "mask"), (J, true, 0, "block"), (Win, true, 0, "pass"));
         Case("the Copilot key (Win, Shift, F23): Shift goes through, F23 is blocked", defaults, false,
@@ -957,8 +983,8 @@ internal static class Cli
         Case("the Office key (Ctrl, Shift, Alt, then Win): Win never reaches Windows", defaults, false,
             (Ctrl, false, 0, "pass"), (Shift, false, C, "pass"), (Alt, false, C | S, "pass"), (Win, false, 7, "block"),
             (W, false, 7, "pass"), (W, true, 7, "pass"), (Win, true, 7, "block"), (Alt, true, 7, "pass"), (Shift, true, 6, "pass"), (Ctrl, true, 2, "pass"));
-        Case("the Office key with Win first: masked when Win is let go (Start allowed)", startAllowed, false,
-            (Win, false, 0, "pass"), (Ctrl, false, 0, "pass"), (Alt, false, C, "pass"), (Shift, false, C | A, "pass"), (Win, true, 7, "pass+mask"));
+        Case("the Office key with Win first: release held back and masked (Start allowed)", startAllowed, false,
+            (Win, false, 0, "pass"), (Ctrl, false, 0, "pass"), (Alt, false, C, "pass"), (Shift, false, C | A, "pass"), (Win, true, 7, "release"));
         Case("Alt+Tab keeps working (its default)", defaults, false,
             (Alt, false, 0, "pass"), (Tab, false, A, "pass"), (Tab, true, A, "pass"), (Alt, true, A, "pass"));
         Case("Alt+F4 blocked, with the mask so letting go of Alt opens no menu", defaults, false,
@@ -983,6 +1009,82 @@ internal static class Cli
             (F4, false, A, "pass"), (F4, true, A, "pass"), (Alt, true, A, "pass"), (F1, false, 0, "pass"), (F1, true, 0, "pass"));
         Case("plain typing passes", defaults, false, (D, false, 0, "pass"), (D, true, 0, "pass"), (Shift, false, 0, "pass"),
             (W, false, S, "pass"), (W, true, S, "pass"), (Shift, true, S, "pass"));
+        return ok ? 0 : 1;
+    }
+
+    /// <summary>
+    /// The real hook blocking a shortcut, with the mask key: Alt+F24 (nothing uses F24) is made a blocked shortcut and
+    /// pressed 25 times as if typed. The hook must answer Windows quickly every time and never be dropped.
+    /// </summary>
+    private static int ShortcutHookTest()
+    {
+        const int F24 = 0x87, Alt = 0x12;
+        var rules = new Input.ShortcutRules();
+        rules.Add(new Input.Hotkey(Input.Hotkey.Alt, F24), blocked: true);
+        using var hook = new Input.KeyboardHook();
+        hook.Configure(rules, [], []);
+        Thread.Sleep(300);
+        int c0 = hook.HookCalls;
+        for (int i = 0; i < 25; i++)
+        {
+            Input.MacroPlayer.Key(Alt, false, marked: false);
+            Input.MacroPlayer.Key(F24, false, marked: false);
+            Input.MacroPlayer.Key(F24, true, marked: false);
+            Input.MacroPlayer.Key(Alt, true, marked: false);
+            Thread.Sleep(40);
+        }
+        Thread.Sleep(2500); // time for the watchdog to notice a drop
+        int calls = hook.HookCalls - c0;
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+        Check(calls >= 100, $"the hook saw every key ({calls} calls for 100 key events, plus the mask keys)");
+        Check(hook.Reinstalls == 0, $"Windows never dropped the hook ({hook.Reinstalls} times put back)");
+        Check(hook.SlowestMs < 50, FormattableString.Invariant($"slowest answer {hook.SlowestMs:0.##} ms (Windows drops a hook that takes too long)"));
+        return ok ? 0 : 1;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hwnd, System.Text.StringBuilder text, int max);
+
+    /// <summary>
+    /// End to end, on the real desktop: with the default rows blocked, a tap of the Windows key and Win+R are typed (as
+    /// if on the keyboard) and the window in front is looked at afterwards. Start or the Run box opening means the
+    /// shortcut got through; the test closes it again with Esc.
+    /// </summary>
+    private static int ShortcutLiveTest()
+    {
+        var catalog = Input.ShortcutCatalog.Windows;
+        using var hook = new Input.KeyboardHook();
+        hook.Configure(Input.ShortcutCatalog.Compile(catalog.Select(e => (e, e.DefaultOff)).ToList()), [], []);
+        Thread.Sleep(300);
+        bool ok = true;
+        string Front()
+        {
+            IntPtr w = GetForegroundWindow();
+            GetWindowThreadProcessId(w, out uint pid);
+            var title = new System.Text.StringBuilder(256);
+            GetWindowTextW(w, title, 256);
+            string process;
+            try { process = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch (Exception) { process = "?"; }
+            return $"{process}: \"{title}\"";
+        }
+        void Try(string what, int[] keys, Func<string, bool> opened)
+        {
+            string before = Front();
+            foreach (int k in keys) Input.MacroPlayer.Key(Math.Abs(k), up: k < 0, marked: false); // negative = release
+            Thread.Sleep(900);
+            string after = Front();
+            bool got = after != before && opened(after);
+            if (got) { Input.MacroPlayer.Key(0x1B, false); Input.MacroPlayer.Key(0x1B, true); Thread.Sleep(400); }
+            Console.WriteLine($"{(got ? "FAIL" : "PASS")}: {what} {(got ? "got through" : "was blocked")} (in front before: {before}; after: {after})");
+            ok &= !got;
+        }
+        const int Win = 0x5B, R = 0x52;
+        Try("a tap of the Windows key (Start)", [Win, -Win], f => f.StartsWith("StartMenuExperienceHost") || f.StartsWith("SearchHost") || f.StartsWith("ShellExperienceHost"));
+        Try("Win+R (Run)", [Win, R, -R, -Win], f => f.Contains("\"Run\"") || f.Contains("\"Kør\""));
+        Console.WriteLine($"info: hook put back {hook.Reinstalls} times, slowest answer {hook.SlowestMs:0.##} ms");
         return ok ? 0 : 1;
     }
 

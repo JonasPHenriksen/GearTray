@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.17.1 (2026-12-06)
+
+- **A tap of the Windows key really stays blocked.** With "Windows key: opens
+  Start" off, Start still opened: the mask key that tells Windows the key
+  wasn't pressed alone was sent after the key's release, so Windows had
+  already seen a lone tap. The release is now held back and sent after the
+  mask key (the same for the Office key pressed Win-first).
+  `--shortcut-live-test` types a Windows key tap and Win+R on the real desktop
+  and checks that neither Start nor the Run box opens; `--shortcut-hook-test`
+  checks that the hook answers fast and isn't dropped while blocking.
+- **Show both screens with one key.** A new macro action next to "Switch to
+  the other screen": every connected screen on, side by side, the way
+  Win+P → Extend does it. On this PC it's on Scroll Lock.
+- When Windows drops the keyboard hook, the log now says how slow its slowest
+  answer was.
+
 ## 0.17.0 (2026-12-06)
 
 - **Turn Windows' shortcuts off, one by one.** A new Shortcuts list on the

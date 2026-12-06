@@ -46,10 +46,15 @@ public sealed unsafe class KeyboardHook : IDisposable
     private const uint WM_INPUT = 0x00FF, WM_TIMER = 0x0113, RIDEV_INPUTSINK = 0x100;
     private const uint WM_SIMULATE_DROP = 0x8000 + 0x50; // --kb-hook-test: unhook as Windows would, without telling the thread
     private static readonly IntPtr HWND_MESSAGE = new(-3);
-    private int _hookCalls;
+    private int _hookCalls, _reinstalls;
+    private long _slowestTicks;
 
     /// <summary>How often the hook was called (diagnostics).</summary>
     public int HookCalls => Volatile.Read(ref _hookCalls);
+    /// <summary>How often the watchdog found the hook removed and put it back (diagnostics).</summary>
+    public int Reinstalls => Volatile.Read(ref _reinstalls);
+    /// <summary>The slowest answer the hook gave Windows so far, in milliseconds (diagnostics).</summary>
+    public double SlowestMs => Volatile.Read(ref _slowestTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
     /// <summary>Diagnostics: remove the hook behind the watchdog's back, the way Windows does after a timeout.</summary>
     public void SimulateDrop() => PostThreadMessageW(_threadId, WM_SIMULATE_DROP, IntPtr.Zero, IntPtr.Zero);
@@ -141,9 +146,11 @@ public sealed unsafe class KeyboardHook : IDisposable
                     {
                         UnhookWindowsHookEx(hook); // fails harmlessly when Windows already removed it
                         hook = Install(first: false);
+                        Interlocked.Increment(ref _reinstalls);
+                        string slowest = FormattableString.Invariant($"slowest answer so far {SlowestMs:0.#} ms");
                         Log.Warn(hook != IntPtr.Zero
-                            ? "Keyboard hook: Windows had removed it (it answered too slowly once); installed it again"
-                            : "Keyboard hook: Windows had removed it, and installing it again failed; trying every 5 s");
+                            ? $"Keyboard hook: Windows had removed it (it answered too slowly once; {slowest}); installed it again"
+                            : $"Keyboard hook: Windows had removed it ({slowest}), and installing it again failed; trying every 5 s");
                     }
                 }
                 else if (id == WM_SIMULATE_DROP)
@@ -202,6 +209,17 @@ public sealed unsafe class KeyboardHook : IDisposable
 
     private IntPtr Proc(int code, IntPtr wParam, IntPtr lParam)
     {
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { return Answer(code, wParam, lParam); }
+        finally
+        {
+            long took = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            if (took > Volatile.Read(ref _slowestTicks)) Volatile.Write(ref _slowestTicks, took); // only this thread writes it
+        }
+    }
+
+    private IntPtr Answer(int code, IntPtr wParam, IntPtr lParam)
+    {
         if (code >= 0)
         {
             var k = (KBDLLHOOKSTRUCT*)lParam;
@@ -223,7 +241,7 @@ public sealed unsafe class KeyboardHook : IDisposable
                     foreach (var m in _macros)
                     {
                         if (m.TriggerVk != vk || m.Ctrl != Down(VK_CONTROL) || m.Shift != Down(VK_SHIFT) || m.Alt != Down(VK_MENU)) continue;
-                        if (m.SwitchScreen && _swallowUp.Contains(vk)) return 1; // held down: switch once, not on every repeat
+                        if (m.IsScreenAction && _swallowUp.Contains(vk)) return 1; // held down: switch once, not on every repeat
                         _swallowUp.Add(vk);
                         MacroPlayer.Play(m);
                         return 1;
@@ -231,13 +249,14 @@ public sealed unsafe class KeyboardHook : IDisposable
                 }
 
                 // A remapped key is the remap's business, not a shortcut (a Windows key remapped to something else).
-                if (_shortcuts is { } sb && !_remaps.ContainsKey(vk) && sb.Block(vk, up, Modifiers, ExplorerInFront, out bool mask))
+                if (_shortcuts is { } sb && !_remaps.ContainsKey(vk) && sb.Block(vk, up, Modifiers, ExplorerInFront, out var inject))
                 {
-                    if (mask)
+                    if (inject != ShortcutBlocker.Inject.None)
                     {
                         MacroPlayer.Key(ShortcutBlocker.MaskKey, false);
                         MacroPlayer.Key(ShortcutBlocker.MaskKey, true);
                     }
+                    if (inject == ShortcutBlocker.Inject.MaskThenRelease) MacroPlayer.Key(vk, up: true); // marked: passes this hook
                     return 1;
                 }
 
