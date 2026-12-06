@@ -24,6 +24,32 @@ public sealed record PcStatsInfo(int Cpu, double RamUsedGb, double RamTotalGb, i
 public sealed record GpuDescription(string Name, string? Driver, string? Vbios, int? PcieWidth, int? PcieMaxWidth);
 
 /// <summary>
+/// What a graphics card can really report. Anything else is a driver answering with garbage (seen while it was being
+/// updated), and is treated as no reading: when reading it, and when repairing history rows recorded before.
+/// </summary>
+public static class GpuSane
+{
+    public static bool Load(double v) => v is >= 0 and <= 100;
+    public static bool Temp(double v) => v is > 0 and < 130;
+    public static bool PowerW(double v) => v is >= 0 and < 2000;
+    public static bool ClockMhz(double v) => v is >= 0 and < 50_000;
+    public static bool Fan(double v) => v is >= 0 and <= 150; // NVML: "may exceed 100% on some boards"
+    public static bool VramGb(double v) => v is >= 0 and <= 512;
+
+    /// <summary>The check for a GPU column of the perf files, or null for a column that isn't the GPU's.</summary>
+    public static Func<double, bool>? ForColumn(string column) => column switch
+    {
+        "gpu" or "gpu_max" => Load,
+        "gpu_temp" or "gpu_temp_max" => Temp,
+        "gpu_power_w" => PowerW,
+        "gpu_clock_mhz" or "gpu_mem_clock_mhz" => ClockMhz,
+        "gpu_fan" => Fan,
+        "vram_gb" => VramGb,
+        _ => null,
+    };
+}
+
+/// <summary>
 /// CPU load (GetSystemTimes, since the previous reading, and per logical processor through NtQuerySystemInformation),
 /// memory (GlobalMemoryStatusEx) and, on NVIDIA cards, GPU load, temperature, video memory, power, clocks, fan and
 /// clock limits through NVML, the library the NVIDIA driver installs (nvml.dll in System32). CPU temperature comes from
@@ -92,21 +118,23 @@ public static unsafe class PcStats
         {
             if (Nvml())
             {
+                // A driver in the middle of an update can answer "success" with garbage (a load of 686 million %,
+                // 8388369 °C): a value no GPU can have counts as no reading, so it never reaches the history.
                 NvUtilization u;
-                if (_utilization(_gpu, &u) == 0) gpu = (int)u.Gpu;
+                if (_utilization(_gpu, &u) == 0 && GpuSane.Load(u.Gpu)) gpu = (int)u.Gpu;
                 uint t;
-                if (_temperature(_gpu, 0 /* NVML_TEMPERATURE_GPU */, &t) == 0) temp = (int)t;
+                if (_temperature(_gpu, 0 /* NVML_TEMPERATURE_GPU */, &t) == 0 && GpuSane.Temp(t)) temp = (int)t;
                 NvMemory mem;
-                if (_memory(_gpu, &mem) == 0) { vramUsed = mem.Used / GiB; vramTotal = mem.Total / GiB; }
+                if (_memory(_gpu, &mem) == 0 && GpuSane.VramGb(mem.Total / GiB) && mem.Used <= mem.Total) { vramUsed = mem.Used / GiB; vramTotal = mem.Total / GiB; }
                 uint v;
-                if (_power != null && _power(_gpu, &v) == 0) power = v / 1000.0;
-                if (_clock != null && _clock(_gpu, 0 /* graphics */, &v) == 0) clock = (int)v;
-                if (_clock != null && _clock(_gpu, 2 /* memory */, &v) == 0) memClock = (int)v;
-                if (_fan != null && _fan(_gpu, &v) == 0) fan = (int)v;
+                if (_power != null && _power(_gpu, &v) == 0 && GpuSane.PowerW(v / 1000.0)) power = v / 1000.0;
+                if (_clock != null && _clock(_gpu, 0 /* graphics */, &v) == 0 && GpuSane.ClockMhz(v)) clock = (int)v;
+                if (_clock != null && _clock(_gpu, 2 /* memory */, &v) == 0 && GpuSane.ClockMhz(v)) memClock = (int)v;
+                if (_fan != null && _fan(_gpu, &v) == 0 && GpuSane.Fan(v)) fan = (int)v;
                 ulong r;
                 if (_reasons != null && _reasons(_gpu, &r) == 0) limit = LimitName(r);
-                // Load and temperature both failing for several readings in a row: the driver went away under us
-                // (updated, reinstalled or crashed). Let go of the library so the next try loads the new one.
+                // Load and temperature both failing (or both garbage) for several readings in a row: the driver went
+                // away under us (updated, reinstalled or crashed). Let go of the library so the next try loads the new one.
                 if (gpu is null && temp is null)
                 {
                     if (++_nvmlMisses >= 5) ResetNvml("the GPU stopped answering (driver update or crash?)");

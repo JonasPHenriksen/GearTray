@@ -488,13 +488,76 @@ public sealed class History : IDisposable
         {
             var file = PerfFile(Directory, day);
             if (file is null) continue;
-            var d = SummarizeDay(file);
-            int count = sessions.Count(s => s.Start.Date == day);
-            Add("daily.csv", DailyHeader, Csv.Line(day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Math.Round(d.Seconds / 3600.0, 2),
-                Math.Round(d.GameSeconds / 60.0), count, d.Cpu.Avg, d.CpuTempMax.Max, d.Gpu.Avg, d.GpuTempMax.Max, d.Power.Avg, d.Fps.Avg,
-                d.DownGb, d.UpGb));
+            Add("daily.csv", DailyHeader, DailyLine(day, SummarizeDay(file), sessions.Count(s => s.Start.Date == day)));
         }
         state.SummarizedUntil = yesterday;
+    }
+
+    private static string DailyLine(DateTime day, DaySummary d, int sessions) =>
+        Csv.Line(day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Math.Round(d.Seconds / 3600.0, 2),
+            Math.Round(d.GameSeconds / 60.0), sessions, d.Cpu.Avg, d.CpuTempMax.Max, d.Gpu.Avg, d.GpuTempMax.Max, d.Power.Avg, d.Fps.Avg,
+            d.DownGb, d.UpGb);
+
+    /// <summary>
+    /// --history-repair, while GearTray isn't running: GPU values no graphics card can have (a driver answering with
+    /// garbage, recorded before GearTray checked for that) are blanked in the perf files, as if there had been no
+    /// reading, and those days' daily.csv rows are worked out again. Compressed (.gz) files are left as they are.
+    /// Returns one line per change.
+    /// </summary>
+    public static List<string> RepairGpu(string dir)
+    {
+        var report = new List<string>();
+        var changedDays = new List<DateTime>();
+        foreach (var file in System.IO.Directory.GetFiles(dir, "perf-*.csv").Order())
+        {
+            var lines = File.ReadAllLines(file, Encoding.UTF8);
+            if (lines.Length < 2) continue;
+            var header = Csv.Split(lines[0]);
+            var checks = header.Select(GpuSane.ForColumn).ToArray();
+            bool changed = false;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                if (lines[i].Length == 0) continue;
+                var cells = Csv.Split(lines[i]);
+                if (cells.Length > 0 && cells[0] == header[0]) continue;
+                var bad = new List<string>();
+                for (int c = 0; c < cells.Length && c < checks.Length; c++)
+                {
+                    if (checks[c] is not { } ok || !double.TryParse(cells[c], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || ok(v)) continue;
+                    bad.Add($"{header[c]} {cells[c]}");
+                    cells[c] = "";
+                }
+                if (bad.Count == 0) continue;
+                lines[i] = Csv.Line([.. cells]);
+                changed = true;
+                report.Add($"{Path.GetFileName(file)} {cells[0]}: blanked {string.Join(", ", bad)}");
+            }
+            if (!changed) continue;
+            SafeFile.Write(file, string.Join("\n", lines) + "\n", durable: true);
+            if (DateTime.TryParseExact(Path.GetFileNameWithoutExtension(file)[5..], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+                changedDays.Add(day);
+        }
+
+        string daily = Path.Combine(dir, "daily.csv");
+        if (changedDays.Count > 0 && File.Exists(daily))
+        {
+            var sessions = ReadSessions(dir).ToList();
+            var rows = File.ReadAllLines(daily, Encoding.UTF8);
+            bool changed = false;
+            foreach (var day in changedDays)
+            {
+                string prefix = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ",";
+                int i = Array.FindIndex(rows, r => r.StartsWith(prefix, StringComparison.Ordinal));
+                if (i < 0) continue; // not summarized yet: that happens with the repaired file
+                string line = DailyLine(day, SummarizeDay(PerfFile(dir, day)!), sessions.Count(s => s.Start.Date == day));
+                if (line == rows[i]) continue;
+                report.Add($"daily.csv {day:yyyy-MM-dd}: {rows[i]}  →  {line}");
+                rows[i] = line;
+                changed = true;
+            }
+            if (changed) SafeFile.Write(daily, string.Join("\n", rows) + "\n", durable: true);
+        }
+        return report;
     }
 
     public sealed class DaySummary

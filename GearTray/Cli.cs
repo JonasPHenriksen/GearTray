@@ -36,7 +36,7 @@ internal static class Cli
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
-         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro"];
+         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -168,6 +168,52 @@ internal static class Cli
                     return ShortcutHookTest();
                 case "--shortcut-live-test":
                     return ShortcutLiveTest();
+                case "--history-repair":
+                {
+                    // --history-repair [DIR]. The real history only while no GearTray runs: it appends to today's perf
+                    // file and rewrites daily.csv. Another folder (a copy, to see what would change) any time.
+                    string dir = rest.Count > 1 ? rest[1] : History.DefaultDirectory;
+                    int self = Environment.ProcessId;
+                    if (Path.GetFullPath(dir).TrimEnd('\\').Equals(Path.GetFullPath(Path.Combine(Elevation.DataDir, "history")), StringComparison.OrdinalIgnoreCase)
+                        && System.Diagnostics.Process.GetProcessesByName("GearTray").Any(p => p.Id != self))
+                    {
+                        Console.WriteLine("GearTray is running: exit it first (it writes to the same files)");
+                        return 1;
+                    }
+                    var report = History.RepairGpu(dir);
+                    Console.WriteLine(report.Count == 0 ? "Nothing to repair" : string.Join(Environment.NewLine, report));
+                    return 0;
+                }
+                case "--history-repair-test":
+                {
+                    // A day with one garbage GPU minute, as on 2026-12-01: blanked, and its daily row worked out again.
+                    string dir = Path.Combine(Path.GetTempPath(), $"geartray-repair-test-{Environment.ProcessId}");
+                    Directory.CreateDirectory(dir);
+                    bool ok = true;
+                    void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+                    try
+                    {
+                        string head = "time,seconds,game,cpu,gpu,gpu_max,gpu_temp,gpu_temp_max,gpu_power_w,fps";
+                        File.WriteAllText(Path.Combine(dir, "perf-2026-12-01.csv"), head + "\n" +
+                            "2026-12-01 16:34:00,60,,5,4.6,10,34,36,36.5,\n" +
+                            "2026-12-01 16:35:00,60,,5,15257529.6,686588744,186441.7,8388369,95404.3,\n" +
+                            "2026-12-01 16:36:00,60,,5,3.8,8,34.6,37,26,\n");
+                        File.WriteAllText(Path.Combine(dir, "daily.csv"), History.DailyHeader + "\n" +
+                            "2026-11-30,3.22,26,1,5.5,75,16.1,77,61.8,171.3,3.69,0.06\n" +
+                            "2026-12-01,0.05,0,0,5,,98091.1,8388369,637.9,,0,0\n");
+                        var report = History.RepairGpu(dir);
+                        var perf = File.ReadAllLines(Path.Combine(dir, "perf-2026-12-01.csv"));
+                        var daily = File.ReadAllLines(Path.Combine(dir, "daily.csv"));
+                        Check(perf[2] == "2026-12-01 16:35:00,60,,5,,,,,,", $"the garbage minute is blanked, the rest kept ({perf[2]})");
+                        Check(perf[1].EndsWith("36.5,") && perf[3].EndsWith("26,"), "the good minutes are untouched");
+                        Check(daily[1].StartsWith("2026-11-30,3.22"), "other days' rows are untouched");
+                        Check(daily[2] == "2026-12-01,0.05,0,0,5,,4.2,37,31.2,,0,0", $"the day's row is worked out again ({daily[2]})");
+                        Check(History.RepairGpu(dir).Count == 0, "a second run finds nothing");
+                        Console.WriteLine(string.Join(Environment.NewLine, report.Select(r => "  " + r)));
+                    }
+                    finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
+                    return ok ? 0 : 1;
+                }
                 case "--add-screen-macro":
                 {
                     // --add-screen-macro both|switch VK NAME: adds a screen macro to the settings (while GearTray is

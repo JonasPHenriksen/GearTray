@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.17.2 (2026-12-06)
+
+- **No more impossible GPU numbers in the history.** A driver in a strange
+  state can answer "fine" with garbage: on 1 December during one minute the
+  history got a GPU load of 15 million %, 8,388,369 °C and 95 kW, which
+  ruined that day's summary on the Insights tab; on 29 November, just after
+  waking from sleep, one minute had 3,634 W. GPU readings no graphics card can
+  have (load over 100%, temperature from 130 °C, power from 2 kW, and the
+  like) now count as no reading, and garbage load and temperature together
+  count as the GPU not answering, so NVML is set up again after five seconds.
+  `--history-repair` blanks such values in the history recorded before
+  (only while GearTray isn't running) and works those days out again; it ran
+  once with this install. `--history-repair-test` checks it.
+
 ## 0.17.1 (2026-12-06)
 
 - **A tap of the Windows key really stays blocked.** With "Windows key: opens
