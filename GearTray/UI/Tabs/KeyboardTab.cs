@@ -4,7 +4,7 @@ using GearTray.Util;
 
 namespace GearTray.UI.Tabs;
 
-/// <summary>Keyboard: lighting (hardware + software effects), lights-off rules, game mode, remaps, macros.</summary>
+/// <summary>Keyboard: lighting (hardware + software effects), lights-off rules, game mode, shortcuts, remaps, macros.</summary>
 internal sealed class KeyboardTab : SettingsTab
 {
     private readonly ComboBox _effect = Ui.Combo(
@@ -32,12 +32,11 @@ internal sealed class KeyboardTab : SettingsTab
     private readonly ComboBox _idle = Ui.Combo(new Item<int>("Never", 0), new("1 min", 1), new("5 min", 5), new("10 min", 10), new("15 min", 15), new("30 min", 30));
     private readonly CheckBox _gmManual = new() { Text = "On now", AutoSize = true };
     private readonly CheckBox _gmAuto = new() { Text = "Turn on by itself while a game is in front", AutoSize = true };
-    private readonly CheckBox _gmWin = new() { Text = "Windows key", AutoSize = true };
-    private readonly CheckBox _gmAltTab = new() { Text = "Alt+Tab", AutoSize = true };
-    private readonly CheckBox _gmAltF4 = new() { Text = "Alt+F4", AutoSize = true };
     private readonly TextBox _gmExtra = new() { Width = 340 };
     private readonly TextBox _gmIgnore = new() { Width = 340 };
     private readonly Label _gmStatus;
+    private readonly CheckBox _shortcutsOn = new() { Text = "Block the shortcuts ticked below", AutoSize = true };
+    private readonly ShortcutTable _shortcuts = new();
     private readonly ListBox _remaps = new() { Width = 340, Height = 90, IntegralHeight = false };
     private readonly KeyCaptureBox _remapFrom = new(), _remapTo = new();
     private readonly CheckBox _remapDisable = new() { Text = "Disable the key instead", AutoSize = true };
@@ -85,11 +84,19 @@ internal sealed class KeyboardTab : SettingsTab
         var gm = AddSection("gamemode", "Game mode");
         gm.Row("Game mode", _gmManual);
         gm.Row("", _gmAuto);
-        gm.Row("Blocks", Section.Line(_gmWin, _gmAltTab, _gmAltF4));
         gm.Row("More games", _gmExtra);
         gm.Row("Never a game", _gmIgnore);
-        gm.Note("Games installed through Steam, Epic, Xbox or GOG are recognised automatically. Add other programs by name, separated by commas (e.g. eldenring.exe).");
+        gm.Note("Games installed through Steam, Epic, Xbox or GOG are recognised automatically. Add other programs by name, separated by commas (e.g. eldenring.exe). " +
+                "Which shortcuts are blocked in games is set in the “Off in games” column under Shortcuts.");
         _gmStatus = gm.Note("");
+
+        var sc = AddSection("shortcuts", "Shortcuts");
+        sc.Row("Block", _shortcutsOn);
+        sc.Span(_shortcuts);
+        sc.Span(Section.Line(Ui.Button("Block all", (_, _) => _shortcuts.SetAll(true)), Ui.Button("Allow all", (_, _) => _shortcuts.SetAll(false))));
+        sc.Note("Off: blocked all the time. Off in games: blocked while a game is in front or game mode is on. The rows from the Xbox button down " +
+                "are Windows settings: they're changed once and count in games too, and Print Screen and Start search change after you sign in again. " +
+                "Unticking Block puts Windows' settings back as they were. Win+L and Ctrl+Alt+Del always work.");
 
         var remap = AddSection("remap", "Key remapping");
         remap.Row("Key", Section.Line(_remapFrom, Section.Caption("→"), _remapTo, Ui.Button("Add", (_, _) => AddRemap())));
@@ -206,11 +213,10 @@ internal sealed class KeyboardTab : SettingsTab
         Ui.Select(_idle, f.LightsOffIdleMinutes, $"{f.LightsOffIdleMinutes} min");
         _gmManual.Checked = f.GameModeManual;
         _gmAuto.Checked = f.GameModeAuto;
-        _gmWin.Checked = f.BlockWindowsKey;
-        _gmAltTab.Checked = f.BlockAltTab;
-        _gmAltF4.Checked = f.BlockAltF4;
         _gmExtra.Text = string.Join(", ", f.ExtraGames);
         _gmIgnore.Text = string.Join(", ", f.IgnoredApps);
+        _shortcutsOn.Checked = f.BlockShortcuts;
+        _shortcuts.SetRows(Tray.ShortcutRows());
         _remaps.Items.Clear();
         foreach (var r in f.Remaps) _remaps.Items.Add(r);
         _macros.Items.Clear();
@@ -275,11 +281,15 @@ internal sealed class KeyboardTab : SettingsTab
         f.LightsOffIdleMinutes = Ui.Value<int>(_idle);
         f.GameModeManual = _gmManual.Checked;
         f.GameModeAuto = _gmAuto.Checked;
-        f.BlockWindowsKey = _gmWin.Checked;
-        f.BlockAltTab = _gmAltTab.Checked;
-        f.BlockAltF4 = _gmAltF4.Checked;
         f.ExtraGames = SplitNames(_gmExtra.Text);
         f.IgnoredApps = SplitNames(_gmIgnore.Text);
+        f.BlockShortcuts = _shortcutsOn.Checked;
+        foreach (var (entry, off, offInGames) in _shortcuts.Choices())
+        {
+            // Only what differs from the row's default is kept, so new rows in a later version get their default.
+            if (off == entry.DefaultOff && offInGames == entry.DefaultOff) f.Shortcuts.Remove(entry.Id);
+            else f.Shortcuts[entry.Id] = new ShortcutChoice { Off = off, OffInGames = offInGames };
+        }
         f.Remaps = _remaps.Items.Cast<KeyRemap>().ToList();
         f.Macros = _macros.Items.Cast<Macro>().ToList();
         Tray.SaveSettings();

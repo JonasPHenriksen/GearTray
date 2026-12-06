@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.17.0 (2026-12-06)
+
+- **Turn Windows' shortcuts off, one by one.** A new Shortcuts list on the
+  Keyboard tab, with an "Off" and an "Off in games" box for every shortcut (in
+  games: while a game is in front or game mode is on). Everything starts out
+  blocked except Alt+Tab; one "Block" switch turns the whole list on or off.
+  - It lists every Windows key combination by name (Game Bar, the Copilot
+    key, Search, Snipping Tool, the Office key, Win+D, Win+P, Win+arrows …)
+    plus "any other Win+key", also when the program behind it isn't installed;
+    a tap of the Windows key (Start), Ctrl+Esc, Alt+Tab, Alt+F4, Alt+Esc,
+    Alt+Space, Ctrl+Shift+Esc; the Mail, Calculator and browser keys; and F1 on
+    the desktop and in File Explorer, which opens "Get help" as a Bing search
+    (F1 in games still works).
+  - Some rows are Windows settings that GearTray changes: the Xbox button
+    opening the Game Bar, Print Screen opening the Snipping Tool, Bing results
+    in Start search, Alt+Shift/Ctrl+Shift switching the keyboard layout, and
+    the accessibility hotkeys (Shift five times …), with Sticky Keys, Filter
+    Keys and Toggle Keys themselves kept off. What each setting was is kept in
+    `windows-shortcuts.json`, so allowing a row again, unticking Block, or
+    uninstalling puts it back as it was.
+  - Win+L and Ctrl+Alt+Del can't be blocked by any program. Your own macros
+    still win over a shortcut on the same key.
+  - Game mode's "Blocks" row (Windows key, Alt+Tab, Alt+F4) is gone: the "Off
+    in games" column does that now, for every shortcut.
+  - `--shortcut-test` checks the list and the key handling;
+    `--shortcuts-preview FILE` draws the whole list.
+
 ## 0.16.1 (2026-11-29)
 
 - **The base-station screen stays on while you watch something.** Burn-in

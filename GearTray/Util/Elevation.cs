@@ -139,6 +139,8 @@ public static class Elevation
         // Logs only when something goes wrong: every log line would (re)create the Data folder.
         if (!UI.DeviceChangeWindow.AskRunningInstanceToExit(10_000)) Log.Warn("The running GearTray didn't exit when asked");
         try { FpsCounter.StopLeftoverSession(); } catch (Exception) { } // its FPS trace, if it was left running
+        try { WindowsShortcutSettings.Apply(_ => false); } // Windows' shortcut settings back as they were, if GearTray turned them off
+        catch (Exception ex) { Log.Warn("Windows shortcut settings: " + ex.Message); }
         if (StartupTaskExists()) UninstallStartupTask();
         try { File.Delete(StartMenuShortcut); } catch (Exception ex) { Log.Warn("Start menu shortcut: " + ex.Message); }
         using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))

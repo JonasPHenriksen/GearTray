@@ -488,12 +488,39 @@ public sealed class TrayContext : ApplicationContext
         ActiveProfile?.GameMode
         ?? (Settings.KeyboardFeatures.GameModeManual || (Settings.KeyboardFeatures.GameModeAuto && _games.CurrentGame is not null));
 
-    /// <summary>Push game-detection lists, blocked keys, remaps and macros to the detector and the keyboard hook.</summary>
+    /// <summary>Push game-detection lists, blocked shortcuts, remaps and macros to the detector and the keyboard hook,
+    /// and Windows' shortcut settings to Windows.</summary>
     public void ApplyInputFeatures()
     {
         var f = Settings.KeyboardFeatures;
         _games.Configure(f.ExtraGames, f.IgnoredApps);
         UpdateGameMode();
+        var off = ShortcutCatalog.Windows.Where(e => e.Setting is not null)
+            .ToDictionary(e => e.Setting!, e => f.BlockShortcuts && f.Choice(e).Off);
+        _ = Task.Run(() =>
+        {
+            try { WindowsShortcutSettings.Apply(id => off.GetValueOrDefault(id)); }
+            catch (Exception ex) { Log.Error("Windows shortcut settings", ex); }
+        });
+    }
+
+    // ---------- shortcuts ----------
+
+    /// <summary>A game is in front or game mode is on: the "Off in games" column counts.</summary>
+    public bool Gaming => GameModeActive || _games.CurrentGame is not null;
+
+    /// <summary>The Shortcuts list with the user's choices.</summary>
+    internal List<ShortcutRow> ShortcutRows()
+    {
+        var f = Settings.KeyboardFeatures;
+        return ShortcutCatalog.Windows.Select(e => new ShortcutRow(e, f.Choice(e))).ToList();
+    }
+
+    private ShortcutRules? CurrentShortcutRules()
+    {
+        if (!Settings.KeyboardFeatures.BlockShortcuts) return null;
+        bool gaming = Gaming;
+        return ShortcutCatalog.Compile(ShortcutRows().Select(r => (r.Entry, gaming ? r.Choice.OffInGames : r.Choice.Off)).ToList());
     }
 
     /// <summary>Send every key press to the macro editor (and nowhere else) until StopMacroRecording.</summary>
@@ -507,7 +534,7 @@ public sealed class TrayContext : ApplicationContext
     {
         var f = Settings.KeyboardFeatures;
         bool on = GameModeActive;
-        _hook.Configure(on, f.BlockWindowsKey, f.BlockAltTab, f.BlockAltF4, f.Remaps, f.Macros);
+        _hook.Configure(CurrentShortcutRules(), f.Remaps, f.Macros);
         if (_gameModeShown is bool shown && shown != on) ScreenPopup("Game mode", on ? "On" : "Off");
         _gameModeShown = on;
         if (_gameModeApplied == on) return;

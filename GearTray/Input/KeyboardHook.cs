@@ -11,15 +11,14 @@ public sealed record KeyRemap(int From, int To)
 }
 
 /// <summary>
-/// Low-level keyboard hook on its own thread: blocks keys while game mode is on, applies remaps, starts macros and
-/// records new macros. Keys GearTray sends itself are marked and passed through. Only installed while needed.
+/// Low-level keyboard hook on its own thread: starts macros, blocks shortcuts (see ShortcutBlocker), applies remaps
+/// and records new macros. Keys GearTray sends itself are marked and passed through. Only installed while needed.
 /// Works for every keyboard, not just the Razer.
 /// </summary>
 public sealed unsafe class KeyboardHook : IDisposable
 {
     private const int WH_KEYBOARD_LL = 13, WM_KEYUP = 0x101, WM_SYSKEYUP = 0x105, WM_QUIT = 0x12;
-    private const uint LLKHF_ALTDOWN = 0x20;
-    private const int VK_TAB = 0x09, VK_F4 = 0x73, VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12;
+    private const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr dwExtraInfo; }
@@ -31,6 +30,8 @@ public sealed unsafe class KeyboardHook : IDisposable
     [DllImport("user32.dll")] private static extern int GetMessageW(byte* msg, IntPtr hwnd, uint min, uint max);
     [DllImport("user32.dll")] private static extern bool PostThreadMessageW(uint threadId, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassNameW(IntPtr hwnd, char* name, int max);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string? name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -62,7 +63,7 @@ public sealed unsafe class KeyboardHook : IDisposable
     private readonly HookProc _proc;            // kept alive for as long as the hook exists
     private Thread? _thread;
     private uint _threadId;
-    private volatile bool _gameMode, _blockWin, _blockAltTab, _blockAltF4;
+    private volatile ShortcutBlocker? _shortcuts;   // the Shortcuts list; its state belongs to the hook thread
     private volatile Dictionary<int, int> _remaps = [];
     private volatile Macro[] _macros = [];
     private readonly HashSet<int> _swallowUp = [];
@@ -77,12 +78,12 @@ public sealed unsafe class KeyboardHook : IDisposable
 
     public KeyboardHook() => _proc = Proc;
 
-    public void Configure(bool gameMode, bool blockWin, bool blockAltTab, bool blockAltF4, IEnumerable<KeyRemap> remaps, IEnumerable<Macro> macros)
+    /// <summary>shortcuts: what to block now (null: nothing).</summary>
+    internal void Configure(ShortcutRules? shortcuts, IEnumerable<KeyRemap> remaps, IEnumerable<Macro> macros)
     {
-        _gameMode = gameMode;
-        _blockWin = blockWin;
-        _blockAltTab = blockAltTab;
-        _blockAltF4 = blockAltF4;
+        if (shortcuts is null) _shortcuts = null;
+        else if (_shortcuts is { } blocker) blocker.Rules = shortcuts;
+        else _shortcuts = new ShortcutBlocker(shortcuts);
         _remaps = remaps.Where(r => r.From != 0).GroupBy(r => r.From).ToDictionary(g => g.Key, g => g.Last().To);
         _macros = macros.Where(m => m.Enabled && m.TriggerVk != 0 && m.HasAction).ToArray();
         UpdateRunning();
@@ -106,8 +107,7 @@ public sealed unsafe class KeyboardHook : IDisposable
 
     private void UpdateRunning()
     {
-        bool needed = (_gameMode && (_blockWin || _blockAltTab || _blockAltF4)) || _remaps.Count > 0 || _macros.Length > 0
-                      || _recorder is not null || _wantKeyEvents;
+        bool needed = _shortcuts is not null || _remaps.Count > 0 || _macros.Length > 0 || _recorder is not null || _wantKeyEvents;
         if (needed && _thread is null) Start();
         else if (!needed && _thread is not null) Stop();
     }
@@ -186,6 +186,19 @@ public sealed unsafe class KeyboardHook : IDisposable
     }
 
     private static bool Down(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+    /// <summary>Alt, Ctrl and Shift held, as Hotkey's flags.</summary>
+    private static int Modifiers() =>
+        (Down(VK_MENU) ? Hotkey.Alt : 0) | (Down(VK_CONTROL) ? Hotkey.Ctrl : 0) | (Down(VK_SHIFT) ? Hotkey.Shift : 0);
+
+    /// <summary>The desktop, a taskbar or a File Explorer window is in front (by window class: cheap, no process lookup).</summary>
+    private static bool ExplorerInFront()
+    {
+        IntPtr w = GetForegroundWindow();
+        if (w == IntPtr.Zero) return false;
+        char* name = stackalloc char[32];
+        int n = GetClassNameW(w, name, 32);
+        return new ReadOnlySpan<char>(name, n) is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "CabinetWClass" or "ExploreWClass";
+    }
 
     private IntPtr Proc(int code, IntPtr wParam, IntPtr lParam)
     {
@@ -203,14 +216,7 @@ public sealed unsafe class KeyboardHook : IDisposable
                 if (_recorder is { } rec) { rec(vk, up); return 1; }
                 if (_wantKeyEvents) KeyEvent?.Invoke(vk, (int)k->scanCode, (k->flags & 0x01) != 0, up);
 
-                if (_gameMode)
-                {
-                    bool alt = (k->flags & LLKHF_ALTDOWN) != 0;
-                    if (_blockWin && vk is VK_LWIN or VK_RWIN) return 1;
-                    if (_blockAltTab && alt && vk == VK_TAB) return 1;
-                    if (_blockAltF4 && alt && vk == VK_F4) return 1;
-                }
-
+                // Macros come first: the user's own key wins over a shortcut on the same key.
                 if (up && _swallowUp.Remove(vk)) return 1; // release of a macro trigger
                 if (!up)
                 {
@@ -222,6 +228,17 @@ public sealed unsafe class KeyboardHook : IDisposable
                         MacroPlayer.Play(m);
                         return 1;
                     }
+                }
+
+                // A remapped key is the remap's business, not a shortcut (a Windows key remapped to something else).
+                if (_shortcuts is { } sb && !_remaps.ContainsKey(vk) && sb.Block(vk, up, Modifiers, ExplorerInFront, out bool mask))
+                {
+                    if (mask)
+                    {
+                        MacroPlayer.Key(ShortcutBlocker.MaskKey, false);
+                        MacroPlayer.Key(ShortcutBlocker.MaskKey, true);
+                    }
+                    return 1;
                 }
 
                 if (_remaps.TryGetValue(vk, out int to))

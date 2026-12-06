@@ -195,16 +195,31 @@ public sealed class KeyboardLightingSettings
     }
 }
 
+/// <summary>One row of the Shortcuts list: blocked normally, and blocked while a game is in front or game mode is on.</summary>
+public sealed class ShortcutChoice
+{
+    public bool Off { get; set; }
+    public bool OffInGames { get; set; }
+}
+
 /// <summary>Keyboard features that GearTray provides in software (they work with any keyboard).</summary>
 public sealed class KeyboardFeatureSettings
 {
+    /// <summary>The choice for a row, or its default when the user hasn't changed it.</summary>
+    internal ShortcutChoice Choice(Input.ShortcutEntry e) =>
+        Shortcuts.TryGetValue(e.Id, out var c) ? c : new ShortcutChoice { Off = e.DefaultOff, OffInGames = e.DefaultOff };
+
     /// <summary>Game mode switched on by hand (tray menu or settings).</summary>
     public bool GameModeManual { get; set; }
     /// <summary>Game mode switches on by itself while a game is the program in front.</summary>
     public bool GameModeAuto { get; set; }
-    public bool BlockWindowsKey { get; set; } = true;
-    public bool BlockAltTab { get; set; }
-    public bool BlockAltF4 { get; set; }
+    /// <summary>Block the shortcuts as the Shortcuts list says (off: nothing blocked, Windows' settings as they were).</summary>
+    public bool BlockShortcuts { get; set; }
+    /// <summary>
+    /// The user's choice per row of the Shortcuts list (ShortcutEntry.Id). Rows not in here use their default:
+    /// blocked both times, except Alt+Tab.
+    /// </summary>
+    public Dictionary<string, ShortcutChoice> Shortcuts { get; set; } = [];
     /// <summary>Program names counted as games besides the Steam/Epic/Xbox/GOG library folders.</summary>
     public List<string> ExtraGames { get; set; } = [];
     /// <summary>Program names never counted as games.</summary>

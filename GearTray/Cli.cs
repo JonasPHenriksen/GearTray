@@ -36,7 +36,7 @@ internal static class Cli
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
-         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests"];
+         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcuts-preview"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -160,6 +160,10 @@ internal static class Cli
                 }
                 case "--kb-hook-test":
                     return KeyboardHookTest();
+                case "--shortcut-test":
+                    return ShortcutTest();
+                case "--shortcuts-preview":
+                    return ShortcutsPreview(rest);
                 case "--recovery-test":
                     return RecoveryTest();
                 case "--settings-test":
@@ -898,6 +902,103 @@ internal static class Cli
                               $"mic LED {now.MicLedBrightness}, EQ {now.EqPreset}, auto-off idx {now.AutoOffIndex}, OLED {now.OledBrightness}");
             return 0;
         });
+    }
+
+    /// <summary>
+    /// The Shortcuts list: the catalog's rows don't overlap, and key sequences through the ShortcutBlocker reach
+    /// Windows or not as the rows say, with the mask key where it's needed. Nothing is typed and no Windows setting
+    /// is touched.
+    /// </summary>
+    private static int ShortcutTest()
+    {
+        const int Win = 0x5B, RWin = 0x5C, Shift = 0x10, Ctrl = 0x11, Alt = 0x12, D = 0x44, J = 0x4A, W = 0x57, Tab = 0x09, Esc = 0x1B,
+                  F1 = 0x70, F2 = 0x71, F4 = 0x73, F23 = 0x86, Calc = 0xB7, Play = 0xB3;
+        const int A = Input.Hotkey.Alt, C = Input.Hotkey.Ctrl, S = Input.Hotkey.Shift;
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+
+        var catalog = Input.ShortcutCatalog.Windows;
+        var twice = catalog.SelectMany(e => e.Combos.Select(c => (c, e.Id))).GroupBy(x => x.c).Where(g => g.Count() > 1).ToList();
+        Check(twice.Count == 0, "no key combination is in two rows" + (twice.Count == 0 ? "" : $" ({string.Join(", ", twice.Select(g => $"{g.Key} in {string.Join("+", g.Select(x => x.Id))}"))})"));
+        Check(catalog.Select(e => e.Id).Distinct().Count() == catalog.Length, "every row has its own id");
+        Check(catalog.Where(e => e.DefaultOff).Count() == catalog.Count(e => !e.Fixed) - 1 && !catalog.Single(e => e.Id == "alt.tab").DefaultOff,
+            "everything starts out blocked except Alt+Tab");
+
+        Input.ShortcutRules Rules(Func<Input.ShortcutEntry, bool> blocked) =>
+            Input.ShortcutCatalog.Compile(catalog.Select(e => (e, blocked(e))).ToList());
+        var defaults = Rules(e => e.DefaultOff);
+        var startAllowed = Rules(e => e.DefaultOff && e.Id != Input.ShortcutCatalog.Start);
+        var winDAllowed = Rules(e => e.DefaultOff && e.Id != "win.d");
+        var none = Rules(_ => false);
+
+        void Case(string what, Input.ShortcutRules rules, bool explorer, params (int vk, bool up, int mods, string expect)[] keys)
+        {
+            // mods: Alt/Ctrl/Shift held at that moment. expect: "pass" or "block", "mask" = blocked with the mask key
+            // sent first, "pass+mask" = goes through after the mask key.
+            var b = new Input.ShortcutBlocker(rules);
+            var got = keys.Select(k => b.Block(k.vk, k.up, () => k.mods, () => explorer, out bool mask) switch
+            {
+                true => mask ? "mask" : "block",
+                false => mask ? "pass+mask" : "pass",
+            }).ToList();
+            bool good = got.SequenceEqual(keys.Select(k => k.expect));
+            Check(good, what + (good ? "" : $" (got {string.Join(' ', got)})"));
+        }
+        Case("a tap of the Windows key: Start stays closed (mask before Win is let go)", defaults, false, (Win, false, 0, "pass"), (Win, true, 0, "pass+mask"));
+        Case("with Start allowed, a tap opens it", startAllowed, false, (Win, false, 0, "pass"), (Win, true, 0, "pass"));
+        Case("Win+D: D blocked, the mask key sent once, D's repeats and release blocked", defaults, false,
+            (Win, false, 0, "pass"), (D, false, 0, "mask"), (D, false, 0, "block"), (D, true, 0, "block"), (Win, true, 0, "pass"));
+        Case("Win+D allowed while the rest is blocked", winDAllowed, false,
+            (Win, false, 0, "pass"), (D, false, 0, "pass"), (D, true, 0, "pass"), (Win, true, 0, "pass+mask"));
+        Case("an unlisted Win+J falls under \"any other Win+key\"", defaults, false,
+            (Win, false, 0, "pass"), (J, false, 0, "mask"), (J, true, 0, "block"), (Win, true, 0, "pass"));
+        Case("the Copilot key (Win, Shift, F23): Shift goes through, F23 is blocked", defaults, false,
+            (Win, false, 0, "pass"), (Shift, false, 0, "pass"), (F23, false, S, "mask"), (F23, true, S, "block"), (Shift, true, S, "pass"), (Win, true, 0, "pass"));
+        Case("the Office key (Ctrl, Shift, Alt, then Win): Win never reaches Windows", defaults, false,
+            (Ctrl, false, 0, "pass"), (Shift, false, C, "pass"), (Alt, false, C | S, "pass"), (Win, false, 7, "block"),
+            (W, false, 7, "pass"), (W, true, 7, "pass"), (Win, true, 7, "block"), (Alt, true, 7, "pass"), (Shift, true, 6, "pass"), (Ctrl, true, 2, "pass"));
+        Case("the Office key with Win first: masked when Win is let go (Start allowed)", startAllowed, false,
+            (Win, false, 0, "pass"), (Ctrl, false, 0, "pass"), (Alt, false, C, "pass"), (Shift, false, C | A, "pass"), (Win, true, 7, "pass+mask"));
+        Case("Alt+Tab keeps working (its default)", defaults, false,
+            (Alt, false, 0, "pass"), (Tab, false, A, "pass"), (Tab, true, A, "pass"), (Alt, true, A, "pass"));
+        Case("Alt+F4 blocked, with the mask so letting go of Alt opens no menu", defaults, false,
+            (Alt, false, 0, "pass"), (F4, false, A, "mask"), (F4, true, A, "block"), (Alt, true, A, "pass"));
+        Case("Ctrl+Shift+Esc blocked", defaults, false,
+            (Ctrl, false, 0, "pass"), (Shift, false, C, "pass"), (Esc, false, C | S, "block"), (Esc, true, C | S, "block"));
+        Case("W held while walking: its repeats under Win are blocked, its release reaches the game", defaults, false,
+            (W, false, 0, "pass"), (Win, false, 0, "pass"), (W, false, 0, "mask"), (Win, true, 0, "pass"), (W, false, 0, "pass"), (W, true, 0, "pass"));
+        Case("a release missed while Win was held doesn't swallow the next one", defaults, false,
+            (Win, false, 0, "pass"), (D, false, 0, "mask"), (Win, true, 0, "pass"), (D, false, 0, "pass"), (D, true, 0, "pass"));
+        Case("both Windows keys: blocking lasts until both are up", defaults, false,
+            (Win, false, 0, "pass"), (RWin, false, 0, "pass"), (Win, true, 0, "pass"), (D, false, 0, "mask"),
+            (D, true, 0, "block"), (RWin, true, 0, "pass"), (D, false, 0, "pass"), (D, true, 0, "pass"));
+        Case("Ctrl+F1 and Ctrl+F2 aren't Windows' shortcuts: they pass", defaults, false,
+            (Ctrl, false, 0, "pass"), (F1, false, C, "pass"), (F1, true, C, "pass"), (F2, false, C, "pass"), (F2, true, C, "pass"));
+        Case("F1 on the desktop or in File Explorer blocked (it opens Bing)", defaults, true, (F1, false, 0, "block"), (F1, true, 0, "block"));
+        Case("F1 in a game or any other program passes", defaults, false, (F1, false, 0, "pass"), (F1, true, 0, "pass"));
+        Case("Calculator key blocked, Play/Pause passes", defaults, false,
+            (Calc, false, 0, "block"), (Calc, true, 0, "block"), (Play, false, 0, "pass"), (Play, true, 0, "pass"));
+        Case("with every row allowed nothing is blocked", none, true,
+            (Win, false, 0, "pass"), (D, false, 0, "pass"), (D, true, 0, "pass"), (Win, true, 0, "pass"), (Alt, false, 0, "pass"),
+            (F4, false, A, "pass"), (F4, true, A, "pass"), (Alt, true, A, "pass"), (F1, false, 0, "pass"), (F1, true, 0, "pass"));
+        Case("plain typing passes", defaults, false, (D, false, 0, "pass"), (D, true, 0, "pass"), (Shift, false, 0, "pass"),
+            (W, false, S, "pass"), (W, true, S, "pass"), (Shift, true, S, "pass"));
+        return ok ? 0 : 1;
+    }
+
+    /// <summary>--shortcuts-preview FILE [dark|light]: the whole Shortcuts list with its defaults, as a picture.</summary>
+    private static int ShortcutsPreview(List<string> rest)
+    {
+        ApplicationConfiguration.Initialize();
+        UI.Theme.Set(rest.Count > 2 ? rest[2] == "dark" : null);
+        var f = new KeyboardFeatureSettings();
+        var rows = Input.ShortcutCatalog.Windows.Select(e => new Input.ShortcutRow(e, f.Choice(e))).ToList();
+        using var table = new UI.ShortcutTable();
+        table.SetRows(rows);
+        using var bmp = table.RenderAll();
+        bmp.Save(rest[1], System.Drawing.Imaging.ImageFormat.Png);
+        Console.WriteLine($"Wrote {rest[1]} ({rows.Count} rows)");
+        return 0;
     }
 
     /// <summary>
