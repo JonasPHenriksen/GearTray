@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.19.1 (2026-12-12)
+
+- **Settings are never taken from the user folder any more.** When the
+  installed GearTray (admin) had no settings file of its own, it copied
+  `%APPDATA%\GearTray\settings.json`, a file every program of the user can
+  change, and then acted on it, typing its macros with admin rights. That
+  import was only for the move to the Data folder in 0.7.0; without a file
+  GearTray now simply starts with its defaults.
+
 ## 0.19.0 (2026-12-12)
 
 - **FPS for OpenGL and Vulkan games** (Minecraft Java, Stardew Valley), which

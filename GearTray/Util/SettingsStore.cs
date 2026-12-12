@@ -35,7 +35,9 @@ public static class SettingsStore
     {
         try
         {
-            if (!File.Exists(FilePath)) return ImportFromUserFolder<T>() ?? new T();
+            // No file yet: defaults. Settings are never carried over from %APPDATA%\GearTray (see Log.Directory for why
+            // an elevated GearTray must not act on a file every program of the user can change).
+            if (!File.Exists(FilePath)) return new T();
             var settings = JsonSerializer.Deserialize<T>(File.ReadAllText(FilePath), Options) ?? throw new JsonException("the file is empty");
             try { File.Copy(FilePath, BackupPath, overwrite: true); } // the last copy known to be good
             catch (Exception ex) { Log.Warn("Settings backup: " + ex.Message); }
@@ -68,26 +70,6 @@ public static class SettingsStore
         string name = $"settings.unreadable-{DateTime.Now:yyyy-MM-dd-HHmmss}.json";
         try { File.Move(FilePath, Path.Combine(Folder, name)); return name; }
         catch (Exception ex) { Log.Warn("Couldn't set the unreadable settings file aside: " + ex.Message); return "settings.json"; }
-    }
-
-    /// <summary>
-    /// First start with admin rights since 0.7.0: carry over the settings kept in %APPDATA%\GearTray until then.
-    /// They're read into the settings type and written out again, so only GearTray's own settings come along.
-    /// </summary>
-    private static T? ImportFromUserFolder<T>() where T : new()
-    {
-        string old = Path.Combine(Log.UserDirectory, "settings.json");
-        if (string.Equals(Folder, Log.UserDirectory, StringComparison.OrdinalIgnoreCase) || !File.Exists(old)) return default;
-        if (new FileInfo(old).Length > 1_000_000) { Log.Warn($"Not importing {old}: too big for a settings file"); return default; }
-        try
-        {
-            var settings = JsonSerializer.Deserialize<T>(File.ReadAllText(old), Options);
-            if (settings is null) return default;
-            Save(settings);
-            Log.Info($"Settings imported from {old}");
-            return settings;
-        }
-        catch (Exception ex) { Log.Error($"Couldn't import {old}", ex); return default; }
     }
 
     public static void Save<T>(T settings)
