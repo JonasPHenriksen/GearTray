@@ -4,14 +4,20 @@
 
 - **Screen keys for three monitors.** Print Screen, Scroll Lock and Pause are
   screen 1, 2 and 3, numbered left to right as the screens are arranged in
-  Windows. Tap one to show only that screen; hold several together and let go
-  to show exactly those (1-2, 2-3, 1-3 or all three). The order is learned
+  Windows. Press one to show only that screen; hold several together, or tap
+  them one after another, to show exactly those (1-2, 2-3, 1-3 or all
+  three): the switch comes a second after the last key is let go, and keys
+  pressed while a switch is still going run right after it. Every switch
+  waits (up to 10 s) until Windows really shows the screens, since a screen
+  waking up can take seconds. The order is learned
   whenever every screen is on and kept in `Data\screen-order.txt`, so a screen
-  keeps its number while another is unplugged. A set Windows has shown before
-  comes back as Windows remembers it (rotation and main screen included); a
-  new one is made by turning every screen on as in Extend and then the others
-  off, which keeps each screen's resolution, rotation and place and closes the
-  gaps. "Keep this screen?" now asks only when every screen that was on went
+  keeps its number while another is unplugged. All three come back as set up
+  in Windows Settings. Each smaller set is made once per layout by turning
+  every screen on and then the others off, which keeps each screen's
+  resolution, rotation and place, closes the gaps and keeps the main screen
+  (else the largest landscape one); after that Windows brings it back from
+  memory in under a second. Older setups Windows remembered (such as the
+  upright screen lying flat on its own) are not used. "Keep this screen?" now asks only when every screen that was on went
   off. The macro editor's two screen modes became one "Screen key: screen N".
   `--screen-keys` sets the three keys up in place of the older screen macros,
   `--show-screens N…` shows a set from the command line, and
