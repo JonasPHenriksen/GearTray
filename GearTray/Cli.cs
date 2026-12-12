@@ -27,6 +27,9 @@ namespace GearTray;
 ///   --weather PLACE                           look a place up and print its weather now (Open-Meteo)
 ///   --screens                                 connected monitors and whether each is on
 ///   --switch-screen                           show only the next monitor (what a "switch screen" macro does)
+///   --show-screens N [N…]                     show exactly these screens, numbered left to right (what screen keys held together do)
+///   --screen-keys                             set Print Screen / Scroll Lock / Pause up as screen keys 1 / 2 / 3 (while GearTray is stopped)
+///   --screen-keys-test                        offline checks of the screen keys: held keys, numbering, closing gaps
 /// Global: --trace (log every HID report), --out FILE. Several commands can be chained with ";;".
 /// </summary>
 internal static class Cli
@@ -36,7 +39,8 @@ internal static class Cli
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
-         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test"];
+         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
+         "--show-screens", "--screen-keys", "--screen-keys-test"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -125,6 +129,23 @@ internal static class Cli
                 case "--screens":
                     foreach (var m in Displays.List()) Console.WriteLine($"{m.Name}: {(m.Active ? FormattableString.Invariant($"on, {m.Hz:0.##} Hz") : "off")} (output {m.TargetId})");
                     return 0;
+                case "--show-screens":
+                {
+                    var slots = Displays.Numbered();
+                    for (int i = 0; i < slots.Length; i++) Console.WriteLine($"screen {i + 1}: {slots[i]?.Name ?? "(not connected)"}");
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    bool ok = Displays.ShowNumbers(rest.Skip(1).Select(int.Parse).ToArray());
+                    Console.WriteLine($"{(ok ? "Now showing" : "FAILED; showing")} after {sw.ElapsedMilliseconds} ms:");
+                    Thread.Sleep(1500); // settled, and long enough to see
+                    foreach (var m in Displays.List().Where(m => m.Active))
+                        Console.WriteLine(FormattableString.Invariant(
+                            $"  {m.Name,-14} at {m.X},{m.Y} size {m.Width}x{m.Height}{(m.Height > m.Width ? " (upright)" : "")}, {m.Hz:0.##} Hz{(m.X == 0 && m.Y == 0 ? ", main" : "")}"));
+                    return ok ? 0 : 1;
+                }
+                case "--screen-keys":
+                    return ScreenKeysSetup();
+                case "--screen-keys-test":
+                    return ScreenKeysTest();
                 case "--switch-screen":
                 {
                     string? name = Displays.Switch();
@@ -1176,6 +1197,89 @@ internal static class Cli
         Console.WriteLine($"info: {c2 - c1} hook calls after the drop (the first key events go unseen until the watchdog steps in)");
         Console.WriteLine($"{(back ? "PASS" : "FAIL")}: the hook was put back and sees keys again ({hook.HookCalls - c2} calls)");
         return works && back ? 0 : 1;
+    }
+
+    private static readonly (int Vk, int Screen)[] ScreenKeys = [(0x2C, 1), (0x91, 2), (0x13, 3)]; // Print Screen, Scroll Lock, Pause
+
+    /// <summary>
+    /// Print Screen, Scroll Lock and Pause become screen keys 1, 2 and 3, in place of the older screen macros (switch
+    /// to the other screen, show both). Run while GearTray is stopped, so its next start reads it. Changes nothing when
+    /// one of those keys already starts another kind of macro.
+    /// </summary>
+    private static int ScreenKeysSetup()
+    {
+        var s = SettingsStore.Load<AppSettings>();
+        var macros = s.KeyboardFeatures.Macros;
+        bool Plain(Input.Macro m) => !m.Ctrl && !m.Shift && !m.Alt;
+        if (macros.FirstOrDefault(m => Plain(m) && !m.IsScreenAction && ScreenKeys.Any(k => k.Vk == m.TriggerVk)) is { } taken)
+        {
+            Console.WriteLine($"{Input.KeyNames.Name(taken.TriggerVk)} already starts \"{taken.Name}\": nothing changed");
+            return 1;
+        }
+        var old = macros.Where(m => m.IsScreenAction).ToList();
+        foreach (var m in old) macros.Remove(m);
+        foreach (var (vk, screen) in ScreenKeys) macros.Add(new Input.Macro { Name = $"Screen {screen}", TriggerVk = vk, Screen = screen });
+        SettingsStore.Save(s);
+        Console.WriteLine($"Removed: {(old.Count == 0 ? "nothing" : string.Join("; ", old))}");
+        Console.WriteLine($"Saved to {SettingsStore.FilePath}. Macros now: {string.Join("; ", macros)}");
+        return 0;
+    }
+
+    /// <summary>Offline checks: keys held together, screen numbering, and the desktop positions when screens go off.</summary>
+    private static int ScreenKeysTest()
+    {
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+
+        // held together or tapped one after another; shown 1 s after the last key is let go
+        const int W = Input.ScreenChord.Wait;
+        var c = new Input.ScreenChord();
+        c.Down(0x2C, 1, 1000);
+        Check(c.Up(0x2C, 1100) && c.Due(1100 + W - 1) is null && c.Due(1100 + W) is [1], "Print Screen alone: screen 1, a second after letting go");
+        c.Down(0x2C, 1, 5000); c.Down(0x91, 2, 5050);
+        Check(!c.Up(0x2C, 5100), "Print Screen let go while Scroll Lock is still held: nothing yet");
+        Check(c.Up(0x91, 5150) && c.Due(5150 + W) is [1, 2], "then Scroll Lock let go: screens 1-2");
+        c.Down(0x13, 3, 10000); c.Up(0x13, 10080);
+        c.Down(0x2C, 1, 10700); // tapped 0.6 s later
+        Check(c.Due(10080 + W) is null, "a second key tapped within the second: not shown yet");
+        c.Up(0x2C, 10780);
+        Check(c.Due(10780 + W) is [1, 3], "Pause, then Print Screen tapped: screens 1-3");
+        c.Down(0x91, 2, 20000); c.Down(0x91, 2, 20500); c.Down(0x91, 2, 20533); c.Down(0x2C, 1, 20600); c.Down(0x13, 3, 20610);
+        c.Up(0x91, 20700); c.Up(0x2C, 20710); c.Up(0x13, 20720);
+        Check(c.Due(20720 + W) is [1, 2, 3], "all three, Scroll Lock held long enough to repeat: 1-2-3");
+        c.Down(0x2C, 1, 30000); // its release never arrives
+        c.Down(0x13, 3, 34000);
+        Check(c.Up(0x13, 34100) && c.Due(34100 + W) is [3], "a key whose release got lost is forgotten after 2 s");
+        Check(!c.Up(0x2C, 36000) && c.Due(37000) is null, "and its late release does nothing");
+        c.Down(0x91, 2, 40000); c.Up(0x91, 40100);
+        Check(c.Due(40100 + W) is [2] && c.Due(40100 + 2 * W) is null, "shown once, not again");
+        c.Down(0x2C, 1, 50000); c.Up(0x2C, 50100);
+        c.Down(0x13, 3, 50100 + W + 500); c.Up(0x13, 50100 + W + 600);
+        Check(c.Due(50100 + W + 600 + W) is [3], "a key pressed after the second (its switch missed by the timer): a new switch");
+
+        // numbering
+        Displays.Monitor M(string name, bool on, int x, uint id) => new(name, on, default, id, 60, @"\\?\" + name, x, 0, 1000, 1000);
+        var aoc = M("AOC", true, 0, 1); var msi = M("MSI", true, -3440, 2); var asus = M("ASUS", true, 2560, 3);
+        var slots = Displays.Slots([aoc, msi, asus], [], out bool learned);
+        Check(learned && slots.Select(m => m!.Name).SequenceEqual(["MSI", "AOC", "ASUS"]), "all on: numbered left to right by place, and learned");
+        string[] order = slots.Select(m => m!.Id).ToArray();
+        slots = Displays.Slots([aoc with { Active = false }, msi, asus with { Active = false }], order, out learned);
+        Check(!learned && slots.Select(m => m?.Name).SequenceEqual(["MSI", "AOC", "ASUS"]), "some off: the learned order");
+        slots = Displays.Slots([aoc, msi with { Active = false }], order, out learned);
+        Check(!learned && slots.Select(m => m?.Name).SequenceEqual(["MSI", "AOC", null]), "one unplugged: the others keep their numbers");
+        slots = Displays.Slots([aoc, msi], order, out learned);
+        Check(!learned && slots[2] is null, "fewer screens than learned, all on: not learned again");
+        slots = Displays.Slots([aoc with { Active = false }, msi with { Active = false }, M("New", true, 0, 9)], order[..2], out _);
+        Check(slots.Select(m => m?.Name).SequenceEqual(["MSI", "AOC", "New"]), "a screen never seen all on with the others goes last");
+
+        // closing gaps: 1 = MSI 3440 wide at 0,0 (main), 2 = AOC 2560, 3 = ASUS turned 1440x2560
+        var p = Displays.Compact([(0, 0, 3440, 1440), (6000, -560, 1440, 2560)]);
+        Check(p is [(0, 0), (3440, -560)], $"1-3: screen 3 moves left against screen 1 ({string.Join(" ", p)})");
+        p = Displays.Compact([(3440, 0, 2560, 1440), (6000, -560, 1440, 2560)]);
+        Check(p is [(0, 0), (2560, -560)], $"2-3 with the main screen gone: the same-size upright one doesn't become main ({string.Join(" ", p)})");
+        p = Displays.Compact([(-2560, 0, 2560, 1440), (0, 0, 3440, 1440)]);
+        Check(p is [(-2560, 0), (0, 0)], "nothing gone: nothing moves");
+        return ok ? 0 : 1;
     }
 
     /// <summary>

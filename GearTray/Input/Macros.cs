@@ -26,10 +26,15 @@ public sealed class Macro
     public bool SwitchScreen { get; set; }
     /// <summary>Instead of keys or text: show every connected monitor, extended (Win+P → Extend).</summary>
     public bool BothScreens { get; set; }
+    /// <summary>
+    /// Instead of keys or text: a screen key (1 = the leftmost screen). Shows that screen only; screen keys held
+    /// together show those screens together, once the last one is let go.
+    /// </summary>
+    public int Screen { get; set; }
 
     /// <summary>A screen action: runs once per press, not again for every auto-repeat while the key is held.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool IsScreenAction => SwitchScreen || BothScreens;
+    public bool IsScreenAction => SwitchScreen || BothScreens || Screen > 0;
 
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasAction => IsScreenAction || Steps.Count > 0 || !string.IsNullOrEmpty(Text);
@@ -37,13 +42,63 @@ public sealed class Macro
     public string TriggerName =>
         (Ctrl ? "Ctrl+" : "") + (Shift ? "Shift+" : "") + (Alt ? "Alt+" : "") + (TriggerVk == 0 ? "?" : KeyNames.Name(TriggerVk));
 
-    public string Summary => SwitchScreen ? "switches to the other screen"
+    public string Summary => Screen > 0 ? $"screen {Screen} (hold with other screen keys to combine)"
+        : SwitchScreen ? "switches to the other screen"
         : BothScreens ? "shows both screens"
         : !string.IsNullOrEmpty(Text)
         ? $"types “{(Text.Length > 30 ? Text[..30] + "…" : Text)}”"
         : $"{Steps.Count(s => !s.Up)} key presses";
 
     public override string ToString() => $"{(Enabled ? "" : "(off) ")}{TriggerName}  →  {Name}: {Summary}";
+}
+
+/// <summary>
+/// Collects the screen keys pressed for one switch: held together or tapped one after another. Once no screen key
+/// is held and none was pressed for Wait ms, the screens collected are the set to show (Due). A key whose release
+/// never arrived (hook removed meanwhile) is dropped after 2 s without a key-down: a held key repeats much faster.
+/// Called from the hook thread and a timer, hence the lock.
+/// </summary>
+internal sealed class ScreenChord
+{
+    public const int Wait = 1000;
+    private readonly Lock _lock = new();
+    private readonly Dictionary<int, long> _down = []; // vk → time of its last key-down (auto-repeat included)
+    private readonly SortedSet<int> _screens = [];
+    private long _released = long.MinValue / 2;          // when the last screen key was let go
+
+    public void Down(int vk, int screen, long now)
+    {
+        lock (_lock)
+        {
+            foreach (var stale in _down.Where(d => now - d.Value > 2000).Select(d => d.Key).ToList()) _down.Remove(stale);
+            if (_down.Count == 0 && now - _released >= Wait) _screens.Clear(); // a new switch
+            _down[vk] = now;
+            _screens.Add(screen);
+        }
+    }
+
+    /// <summary>True when this was the last screen key held: check Due once Wait ms have passed.</summary>
+    public bool Up(int vk, long now)
+    {
+        lock (_lock)
+        {
+            if (!_down.Remove(vk) || _down.Count > 0) return false;
+            _released = now;
+            return _screens.Count > 0;
+        }
+    }
+
+    /// <summary>The screens to show once nothing was pressed for Wait ms after the last release, else null.</summary>
+    public int[]? Due(long now)
+    {
+        lock (_lock)
+        {
+            if (_down.Count > 0 || _screens.Count == 0 || now - _released < Wait) return null;
+            var screens = _screens.ToArray();
+            _screens.Clear();
+            return screens;
+        }
+    }
 }
 
 /// <summary>Plays macros with SendInput on a background thread. Keys we send are marked so the hook ignores them.</summary>
@@ -66,6 +121,34 @@ public static unsafe class MacroPlayer
     [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint code, uint mapType);
 
     private static int _playing;
+
+    private static int[]? _nextScreens;
+
+    /// <summary>
+    /// Shows exactly these screens (the screen keys pressed). Pressed again while a switch is still going (screens
+    /// can take seconds to wake): the newest choice runs right after it, so the last keys pressed always win.
+    /// </summary>
+    public static void ShowScreens(int[] screens)
+    {
+        Volatile.Write(ref _nextScreens, screens);
+        if (Interlocked.Exchange(ref _playing, 1) == 1) return; // the running switch picks it up
+        new Thread(() =>
+        {
+            try
+            {
+                while (Interlocked.Exchange(ref _nextScreens, null) is { } next)
+                {
+                    try { GearTray.Util.Displays.ShowNumbers(next); }
+                    catch (Exception ex) { GearTray.Util.Log.Error($"Screen switch failed: {ex.Message}"); }
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _playing, 0);
+                if (Volatile.Read(ref _nextScreens) is { } late) ShowScreens(late); // pressed just as it finished
+            }
+        }) { IsBackground = true, Name = "GearTray screen switch" }.Start();
+    }
 
     /// <summary>Starts playing unless a macro is already playing.</summary>
     public static void Play(Macro m)

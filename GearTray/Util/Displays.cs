@@ -1,14 +1,19 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace GearTray.Util;
 
 /// <summary>
 /// Turns monitors on and off through the Windows display configuration API (what Settings → Display and Win+P use).
-/// Switch() shows one connected monitor at a time and moves on to the next one on each call.
+/// ShowNumbers() is what the screen keys use: screens are numbered left to right as they're arranged in Windows,
+/// and any set of them can be shown together. Switch() is the older "one screen at a time, the next on each press".
 /// </summary>
 public static unsafe class Displays
 {
-    public sealed record Monitor(string Name, bool Active, LUID Adapter, uint TargetId, double Hz);
+    /// <param name="Id">Windows' device path for this monitor on this output (stable across restarts).</param>
+    /// <param name="X">Desktop position and size (as shown, so an upright screen is taller than wide), only while it's on.</param>
+    public sealed record Monitor(string Name, bool Active, LUID Adapter, uint TargetId, double Hz,
+                                 string Id = "", int X = 0, int Y = 0, int Width = 0, int Height = 0);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct LUID { public uint Low; public int High; }
@@ -30,6 +35,7 @@ public static unsafe class Displays
     [StructLayout(LayoutKind.Sequential)]
     private struct PathInfo { public PathSource Source; public PathTarget Target; public uint Flags; }
 
+    /// <summary>A source mode's Data: width, height, pixel format, x, y (as ints). Width and height are before rotation.</summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct ModeInfo { public int Type; public uint Id; public LUID Adapter; public fixed byte Data[48]; }
 
@@ -47,7 +53,8 @@ public static unsafe class Displays
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DevicePath;
     }
 
-    private const uint QDC_ALL_PATHS = 1, PATH_ACTIVE = 1, INVALID = 0xFFFFFFFF;
+    private const uint QDC_ALL_PATHS = 1, QDC_ONLY_ACTIVE_PATHS = 2, PATH_ACTIVE = 1, INVALID = 0xFFFFFFFF;
+    private const int MODE_SOURCE = 1;
     private const uint SDC_TOPOLOGY_EXTEND = 0x4, SDC_TOPOLOGY_SUPPLIED = 0x10, SDC_USE_SUPPLIED = 0x20, SDC_APPLY = 0x80, SDC_SAVE = 0x200,
                        SDC_ALLOW_CHANGES = 0x400, SDC_ALLOW_PATH_ORDER_CHANGES = 0x2000;
 
@@ -56,33 +63,57 @@ public static unsafe class Displays
     [DllImport("user32.dll")] private static extern int SetDisplayConfig(uint numPaths, [In] PathInfo[]? paths, uint numModes, [In] ModeInfo[]? modes, uint flags);
     [DllImport("user32.dll")] private static extern int DisplayConfigGetDeviceInfo(ref TargetName info);
 
-    private static PathInfo[] AllPaths()
+    private static (PathInfo[] Paths, ModeInfo[] Modes) Query(uint flags)
     {
         for (int attempt = 0; ; attempt++)
         {
-            int err = GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out uint np, out uint nm);
+            int err = GetDisplayConfigBufferSizes(flags, out uint np, out uint nm);
             if (err != 0) throw new InvalidOperationException($"GetDisplayConfigBufferSizes failed ({err})");
             var paths = new PathInfo[np];
             var modes = new ModeInfo[nm];
-            err = QueryDisplayConfig(QDC_ALL_PATHS, ref np, paths, ref nm, modes, IntPtr.Zero);
-            if (err == 0) return paths[..(int)np];
+            err = QueryDisplayConfig(flags, ref np, paths, ref nm, modes, IntPtr.Zero);
+            if (err == 0) return (paths[..(int)np], modes[..(int)nm]);
             if (err != 122 /* ERROR_INSUFFICIENT_BUFFER: a monitor came or went */ || attempt > 3)
                 throw new InvalidOperationException($"QueryDisplayConfig failed ({err})");
         }
     }
 
-    private static string NameOf(LUID adapter, uint target)
+    private static (string Name, string Id) NameOf(LUID adapter, uint target)
     {
         var n = new TargetName { Type = 2 /* GET_TARGET_NAME */, Size = (uint)Marshal.SizeOf<TargetName>(), Adapter = adapter, Id = target };
-        return DisplayConfigGetDeviceInfo(ref n) == 0 && !string.IsNullOrWhiteSpace(n.FriendlyName) ? n.FriendlyName : $"Screen {target}";
+        bool ok = DisplayConfigGetDeviceInfo(ref n) == 0;
+        return (ok && !string.IsNullOrWhiteSpace(n.FriendlyName) ? n.FriendlyName : $"Screen {target}", ok ? n.DevicePath ?? "" : "");
     }
 
     private static bool Same(LUID a, LUID b) => a.Low == b.Low && a.High == b.High;
+    private static bool Same(Monitor a, Monitor b) => Same(a.Adapter, b.Adapter) && a.TargetId == b.TargetId;
+    private static bool Drives(PathInfo p, Monitor m) => Same(p.Target.Adapter, m.Adapter) && p.Target.Id == m.TargetId;
+    private static bool Upright(PathInfo p) => p.Target.Rotation is 2 or 4; // 90° or 270°
+
+    /// <summary>The desktop rectangle of a path's source (x, y, width, height as shown); null without a source mode.</summary>
+    private static (int X, int Y, int W, int H)? SourceRect(PathInfo p, ModeInfo[] modes)
+    {
+        uint idx = p.Source.ModeIdx;
+        if (idx >= modes.Length || modes[idx].Type != MODE_SOURCE) return null;
+        var m = modes[idx];
+        int* d = (int*)m.Data;
+        return Upright(p) ? (d[3], d[4], d[1], d[0]) : (d[3], d[4], d[0], d[1]);
+    }
+
+    private static void MoveSource(ModeInfo[] modes, uint idx, int x, int y)
+    {
+        fixed (ModeInfo* m = &modes[idx])
+        {
+            int* d = (int*)m->Data;
+            d[3] = x;
+            d[4] = y;
+        }
+    }
 
     /// <summary>Connected monitors in a fixed order (by graphics card output), with whether each is showing the desktop.</summary>
     public static List<Monitor> List()
     {
-        var paths = AllPaths();
+        var (paths, modes) = Query(QDC_ALL_PATHS);
         var list = new List<Monitor>();
         foreach (var p in paths.Where(p => p.Target.Available != 0))
         {
@@ -90,17 +121,146 @@ public static unsafe class Displays
             var on = paths.FirstOrDefault(q => (q.Flags & PATH_ACTIVE) != 0 && Same(q.Target.Adapter, p.Target.Adapter) && q.Target.Id == p.Target.Id);
             bool active = (on.Flags & PATH_ACTIVE) != 0;
             double hz = active && on.Target.RefreshDen != 0 ? (double)on.Target.RefreshNum / on.Target.RefreshDen : 0;
-            list.Add(new Monitor(NameOf(p.Target.Adapter, p.Target.Id), active, p.Target.Adapter, p.Target.Id, hz));
+            var rect = active ? SourceRect(on, modes) : null;
+            var (name, id) = NameOf(p.Target.Adapter, p.Target.Id);
+            list.Add(new Monitor(name, active, p.Target.Adapter, p.Target.Id, hz, id,
+                                 rect?.X ?? 0, rect?.Y ?? 0, rect?.W ?? 0, rect?.H ?? 0));
         }
         return list.OrderBy(m => m.Adapter.High).ThenBy(m => m.Adapter.Low).ThenBy(m => m.TargetId).ToList();
     }
 
+    // ---------- what's remembered: numbering left to right, and the whole layout ----------
+
     /// <summary>
-    /// Raised (on the switching thread) after a switch from the macro: the monitor now showing and the one before.
-    /// The tray asks there whether to keep it and goes back by itself if nobody answers (a monitor that's switched
-    /// off would otherwise leave every screen dark).
+    /// Kept in Data\screen-order.txt: the screens left to right, the whole layout (every screen on), and which
+    /// sets of screens have been made from that layout since it was learned.
     /// </summary>
-    public static event Action<Monitor, Monitor>? Switched;
+    private sealed class Memory
+    {
+        public List<string> Order = [];
+        public string Layout = "";
+        public HashSet<string> Made = [];
+    }
+
+    private static string MemoryFile => Path.Combine(Elevation.DataDir, "screen-order.txt");
+    private static Memory? _memory;
+    private static readonly Lock _memoryLock = new();
+
+    private static Memory Mem()
+    {
+        lock (_memoryLock)
+        {
+            if (_memory is { } m) return m;
+            m = new Memory();
+            try
+            {
+                if (File.Exists(MemoryFile))
+                    foreach (var line in File.ReadAllLines(MemoryFile))
+                    {
+                        int sp = line.IndexOf(' ');
+                        if (sp < 0) continue;
+                        string what = line[..sp], value = line[(sp + 1)..];
+                        if (what == "order") m.Order.Add(value);
+                        else if (what == "layout") m.Layout = value;
+                        else if (what == "made") m.Made.Add(value);
+                    }
+            }
+            catch (Exception ex) { Log.Warn($"Couldn't read the remembered screen order: {ex.Message}"); }
+            return _memory = m;
+        }
+    }
+
+    private static void SaveMem()
+    {
+        var m = Mem();
+        var lines = m.Order.Select(k => "order " + k).Append("layout " + m.Layout).Concat(m.Made.Select(s => "made " + s));
+        try { File.WriteAllLines(MemoryFile, lines); }
+        catch (Exception ex) { Log.Warn($"Couldn't remember the screen order: {ex.Message}"); }
+    }
+
+    private static string Key(Monitor m) => m.Id.Length > 0 ? m.Id : m.Name;
+    private static string SetKey(IEnumerable<Monitor> ms) => string.Join("|", ms.Select(Key).Order());
+    private static string LayoutOf(IEnumerable<Monitor> all) =>
+        string.Join(";", all.OrderBy(Key).Select(m => FormattableString.Invariant($"{Key(m)}@{m.X},{m.Y},{m.Width}x{m.Height}")));
+
+    /// <summary>
+    /// Screen 1, 2, 3… (index 0, 1, 2…), left to right; null where that screen isn't connected now. While every
+    /// connected screen is on (and no fewer than last time), the order is their place on the desktop, and it's
+    /// learned; otherwise the order learned the last time they were all on, so a screen keeps its number while
+    /// another is unplugged. Screens never seen all on together go last.
+    /// </summary>
+    internal static Monitor?[] Slots(List<Monitor> connected, string[] remembered, out bool learned)
+    {
+        learned = connected.Count >= 2 && connected.All(m => m.Active) && connected.Count >= remembered.Length;
+        if (learned) return [.. connected.OrderBy(m => m.X).ThenBy(m => m.Y)];
+        var slots = remembered.Select(k => connected.FirstOrDefault(m => Key(m) == k)).ToList();
+        slots.AddRange(connected.Where(m => !remembered.Contains(Key(m))));
+        return [.. slots];
+    }
+
+    /// <summary>With every screen on: learns their order and the layout (a new layout forgets the sets made from the old one).</summary>
+    private static void Learn(List<Monitor> connected)
+    {
+        var m = Mem();
+        var slots = Slots(connected, [.. m.Order], out bool learned);
+        if (!learned) return;
+        bool changed = false;
+        var keys = slots.Select(s => Key(s!)).ToList();
+        if (!keys.SequenceEqual(m.Order))
+        {
+            m.Order = keys;
+            changed = true;
+            Log.Info("Screen numbers, left to right: " + Describe(slots.OfType<Monitor>()));
+        }
+        string layout = LayoutOf(connected);
+        if (layout != m.Layout)
+        {
+            m.Layout = layout;
+            m.Made.Clear();
+            changed = true;
+            Log.Info("Screen layout learned: " + string.Join(", ", connected.OrderBy(s => s.X).Select(Placed)));
+        }
+        if (changed) SaveMem();
+    }
+
+    private static string Placed(Monitor m) => FormattableString.Invariant($"{m.Name} at {m.X},{m.Y} {m.Width}x{m.Height}");
+
+    /// <summary>The screens by number (index 0 is screen 1); null where that screen isn't connected.</summary>
+    public static Monitor?[] Numbered()
+    {
+        var connected = List();
+        Learn(connected);
+        return Slots(connected, [.. Mem().Order], out _);
+    }
+
+    public static string Describe(IEnumerable<Monitor> monitors) => string.Join(" + ", monitors.Select(m => m.Name));
+
+    // ---------- switching ----------
+
+    /// <summary>
+    /// Raised (on the switching thread) after the screen keys turned off every screen that was on: the screens now
+    /// showing and the ones before. The tray asks there whether to keep them and goes back by itself if nobody answers
+    /// (a monitor that's switched off would otherwise leave every screen dark).
+    /// </summary>
+    public static event Action<IReadOnlyList<Monitor>, IReadOnlyList<Monitor>>? Switched;
+
+    /// <summary>
+    /// Shows exactly these screens (numbered left to right, from 1), all others off. Numbers with no screen connected
+    /// are left out. Returns false when Windows didn't end up showing them or none of the screens is there.
+    /// </summary>
+    public static bool ShowNumbers(IReadOnlyCollection<int> numbers)
+    {
+        var slots = Numbered();
+        Monitor? At(int n) => n >= 1 && n <= slots.Length ? slots[n - 1] : null;
+        var want = numbers.Distinct().Order().Select(At).OfType<Monitor>().ToList();
+        var absent = numbers.Where(n => At(n) is null).ToList();
+        if (absent.Count > 0) Log.Info($"Screen keys: screen {string.Join(" and ", absent)} isn't connected");
+        if (want.Count == 0) return false;
+        var before = slots.OfType<Monitor>().Where(m => m.Active).ToList();
+        if (!ShowSet(want)) return false;
+        if (before.Count > 0 && !before.Any(b => want.Any(w => Same(w, b)))) Switched?.Invoke(want, before);
+        return true;
+    }
 
     /// <summary>Shows only the next connected monitor (after the first one now on). Returns its name, or null if there is nothing to switch to.</summary>
     public static string? Switch()
@@ -110,50 +270,184 @@ public static unsafe class Displays
         int current = monitors.FindIndex(m => m.Active);
         var next = monitors[(current + 1) % monitors.Count];
         if (!Show(next)) return null;
-        if (current >= 0) Switched?.Invoke(next, monitors[current]);
+        if (current >= 0) Switched?.Invoke([next], monitors.Where(m => m.Active).ToList());
         return next.Name;
     }
 
-    /// <summary>
-    /// Shows the desktop on every connected monitor, side by side, as Win+P → Extend does: with the layout,
-    /// resolutions and refresh rates Windows remembers for that. The monitor already on stays on, so no "keep this
-    /// screen?" question is needed. Returns false (and logs why) when Windows refused.
-    /// </summary>
-    public static bool ShowAll()
-    {
-        if (List().Count(m => !m.Active) == 0)
-        {
-            Log.Info("Every screen is on already");
-            return true;
-        }
-        int err = SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
-        if (err != 0) Log.Error($"Showing every screen failed ({err})");
-        else Log.Info("Showing every screen (extended): " + string.Join(", ", List().Where(m => m.Active).Select(m => m.Name)));
-        return err == 0;
-    }
+    /// <summary>Shows the desktop on every connected monitor, as last set up in Windows for all of them.</summary>
+    public static bool ShowAll() => ShowSet(List());
 
     /// <summary>Turns every other monitor off and shows the desktop on this one only.</summary>
-    public static bool Show(Monitor monitor)
-    {
-        var paths = AllPaths();
-        // the path this monitor had when it was last on, else any path that can drive it
-        var candidates = paths.Where(p => Same(p.Target.Adapter, monitor.Adapter) && p.Target.Id == monitor.TargetId).ToList();
-        if (candidates.Count == 0) return false;
-        var path = candidates.FirstOrDefault(p => (p.Flags & PATH_ACTIVE) != 0, candidates[0]);
-        path.Flags = PATH_ACTIVE;
-        path.Source.ModeIdx = INVALID;
-        path.Target.ModeIdx = INVALID;
-        var one = new[] { path };
+    public static bool Show(Monitor monitor) => ShowSet([monitor]);
 
-        // First choice: the resolution and refresh rate Windows remembers for this monitor on its own.
-        int err = SetDisplayConfig(1, one, 0, null, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
-        if (err != 0)
+    private static bool Showing(List<Monitor> now, IReadOnlyList<Monitor> want) =>
+        now.Count(m => m.Active) == want.Count && want.All(w => now.Any(n => n.Active && Same(n, w)));
+
+    /// <summary>
+    /// Windows applies a change a moment after saying yes (a screen waking can take seconds): waits until exactly
+    /// these screens are on.
+    /// </summary>
+    private static bool WaitFor(IReadOnlyList<Monitor> want, int ms = 10_000)
+    {
+        var clock = Stopwatch.StartNew();
+        while (true)
         {
-            Log.Info($"Screen switch: no remembered setup for {monitor.Name} alone ({err}), letting Windows pick the mode");
-            err = SetDisplayConfig(1, one, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE);
+            var now = List();
+            if (Showing(now, want)) return true;
+            if (clock.ElapsedMilliseconds > ms)
+            {
+                Log.Warn($"Screen switch: wanted {Describe(want)}, but {Describe(now.Where(m => m.Active))} showing after {ms / 1000} s");
+                return false;
+            }
+            Thread.Sleep(200);
         }
-        if (err != 0) Log.Error($"Screen switch to {monitor.Name} failed ({err})");
-        else Log.Info($"Screen switched to {monitor.Name}");
-        return err == 0;
+    }
+
+    /// <summary>One active path per screen, each on its own source (screens already on keep theirs); null if one can't be driven.</summary>
+    private static PathInfo[]? PathsFor(IReadOnlyList<Monitor> want, List<Monitor> connected)
+    {
+        var (paths, _) = Query(QDC_ALL_PATHS);
+        var chosen = new List<PathInfo>();
+        foreach (var m in want.OrderByDescending(m => connected.FirstOrDefault(c => Same(c, m))?.Active == true))
+        {
+            var candidates = paths.Where(p => Drives(p, m) && !chosen.Any(c => Same(c.Source.Adapter, p.Source.Adapter) && c.Source.Id == p.Source.Id)).ToList();
+            if (candidates.Count == 0)
+            {
+                Log.Error($"Screen switch: {m.Name} isn't connected (or no output left to drive it)");
+                return null;
+            }
+            var path = candidates.FirstOrDefault(p => (p.Flags & PATH_ACTIVE) != 0, candidates[0]);
+            path.Flags = PATH_ACTIVE;
+            path.Source.ModeIdx = INVALID;
+            path.Target.ModeIdx = INVALID;
+            chosen.Add(path);
+        }
+        return [.. chosen];
+    }
+
+    /// <summary>
+    /// Shows exactly these monitors, and waits until Windows does.
+    /// Every screen: the setup Windows remembers for all of them (what was set up in Settings), else Extend.
+    /// Some of them: once a set was made from the whole layout (see below), Windows remembers it and brings it back
+    /// as it was. Otherwise it's made: every screen on, then the others off, which keeps each screen's resolution,
+    /// rotation and place (gaps closed), and the main screen when it stays on. Made once per set and layout, so a
+    /// setup Windows remembers from before (an upright screen lying flat) doesn't come back.
+    /// </summary>
+    public static bool ShowSet(IReadOnlyList<Monitor> wanted)
+    {
+        var connected = List();
+        var want = connected.Where(c => wanted.Any(w => Same(w, c))).ToList();
+        if (want.Count == 0) return false;
+        string names = Describe(want);
+        if (Showing(connected, want))
+        {
+            Log.Info($"Screens: {names} already showing");
+            return true;
+        }
+        bool all = want.Count == connected.Count;
+        var supplied = PathsFor(want, connected);
+        if (supplied is null) return false;
+
+        if (all || Mem().Made.Contains(SetKey(want)))
+        {
+            int err = SetDisplayConfig((uint)supplied.Length, supplied, 0, null, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
+            if (err == 0 && WaitFor(want))
+            {
+                Log.Info($"Screens now: {names}");
+                if (all) Learn(List());
+                return true;
+            }
+            if (err != 0) Log.Info($"Screen switch: Windows has no setup remembered for {names} ({err})");
+        }
+
+        if (all)
+        {
+            int err = SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+            if (err == 0 && WaitFor(want))
+            {
+                Log.Info($"Screens now: {names} (extended)");
+                Learn(List());
+                return true;
+            }
+            if (err != 0) Log.Warn($"Screen switch: Extend refused ({err})");
+        }
+        else
+        {
+            Log.Info($"Screen switch: making {names} from the whole layout (every screen on, then the others off)");
+            if (ShowSet(connected))
+            {
+                Thread.Sleep(1500); // every screen awake and settled before some go off again
+                int err = KeepOnly(want);
+                if (err == 0 && WaitFor(want))
+                {
+                    Mem().Made.Add(SetKey(want));
+                    SaveMem();
+                    Log.Info($"Screens now: {names}");
+                    return true;
+                }
+                if (err != 0) Log.Warn($"Screen switch: turning the others off failed ({err})");
+            }
+        }
+
+        Log.Warn($"Screen switch: letting Windows pick a setup for {names}");
+        supplied = PathsFor(want, List());
+        int last = supplied is null ? -1 : SetDisplayConfig((uint)supplied.Length, supplied, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE);
+        bool ok = last == 0 && WaitFor(want);
+        if (ok) Log.Info($"Screens now: {names} (as Windows picked)");
+        else Log.Error($"Screen switch to {names} failed ({last})");
+        return ok;
+    }
+
+    /// <summary>Of the screens now on, turns off all but these, keeping their modes; closes the gaps that leaves.</summary>
+    private static int KeepOnly(IReadOnlyList<Monitor> want)
+    {
+        var (paths, modes) = Query(QDC_ONLY_ACTIVE_PATHS);
+        var keep = paths.Where(p => want.Any(w => Drives(p, w))).ToArray();
+        if (keep.Length != want.Count) return -1;
+
+        var rects = keep.Select(p => SourceRect(p, modes)).ToArray();
+        if (rects.Any(r => r is null)) return -2;
+        var placed = Compact([.. rects.Select(r => r!.Value)]);
+
+        var kept = new List<ModeInfo>();
+        uint Take(uint idx)
+        {
+            if (idx >= modes.Length) return INVALID;
+            kept.Add(modes[idx]);
+            return (uint)(kept.Count - 1);
+        }
+        for (int i = 0; i < keep.Length; i++)
+        {
+            keep[i].Source.ModeIdx = Take(keep[i].Source.ModeIdx);
+            keep[i].Target.ModeIdx = Take(keep[i].Target.ModeIdx);
+        }
+        var newModes = kept.ToArray();
+        for (int i = 0; i < keep.Length; i++) MoveSource(newModes, keep[i].Source.ModeIdx, placed[i].X, placed[i].Y);
+
+        return SetDisplayConfig((uint)keep.Length, keep, (uint)newModes.Length, newModes, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE);
+    }
+
+    /// <summary>
+    /// New desktop positions once screens are gone from a side-by-side row: each screen moves left over the gaps, and
+    /// the main screen (the one at 0,0) stays the main one; if it's gone, the largest remaining screen becomes it
+    /// (the wider one when two are the same size, so not one that's turned upright).
+    /// </summary>
+    internal static (int X, int Y)[] Compact((int X, int Y, int W, int H)[] rects)
+    {
+        var pos = rects.Select(r => (r.X, r.Y)).ToArray();
+        if (rects.Length == 0) return pos;
+        var byX = Enumerable.Range(0, rects.Length).OrderBy(i => rects[i].X).ToArray();
+        int right = rects[byX[0]].X + rects[byX[0]].W, shift = 0;
+        foreach (int i in byX.Skip(1))
+        {
+            int x = rects[i].X - shift;
+            if (x > right) { shift += x - right; x = right; }
+            pos[i] = (x, rects[i].Y);
+            right = Math.Max(right, x + rects[i].W);
+        }
+        int main = Array.FindIndex(rects, r => r.X == 0 && r.Y == 0);
+        if (main < 0) main = Enumerable.Range(0, rects.Length).OrderByDescending(i => (long)rects[i].W * rects[i].H).ThenByDescending(i => rects[i].W).First();
+        var (dx, dy) = pos[main];
+        return pos.Select(p => (p.X - dx, p.Y - dy)).ToArray();
     }
 }

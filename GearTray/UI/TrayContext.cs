@@ -357,8 +357,8 @@ public sealed class TrayContext : ApplicationContext
 
     private KeepScreenNotice? _keepScreen;
 
-    /// <summary>The switch-screen key changed the monitor (on the switching thread): ask on the new one whether to keep it.</summary>
-    private void OnScreenSwitched(Displays.Monitor now, Displays.Monitor before)
+    /// <summary>A screen key turned off every screen that was on (on the switching thread): ask on the new ones whether to keep them.</summary>
+    private void OnScreenSwitched(IReadOnlyList<Displays.Monitor> now, IReadOnlyList<Displays.Monitor> before)
     {
         // Input from here on keeps the new screen. The switch itself took a second or two, so the key's own release
         // is already behind us.
@@ -370,12 +370,12 @@ public sealed class TrayContext : ApplicationContext
         }, null);
     }
 
-    private void ShowKeepScreen(Displays.Monitor before, uint since)
+    private void ShowKeepScreen(IReadOnlyList<Displays.Monitor> before, uint since)
     {
         _keepScreen?.Finish(); // pressed again while asking: this switch is the one that counts
-        var notice = new KeepScreenNotice(before.Name, since, () => new Thread(() =>
+        var notice = new KeepScreenNotice(Displays.Describe(before), since, () => new Thread(() =>
         {
-            try { Displays.Show(before); }
+            try { Displays.ShowSet(before); }
             catch (Exception ex) { Log.Error("Switching the screen back failed", ex); }
         }) { IsBackground = true, Name = "GearTray screen switch back" }.Start());
         notice.FormClosed += (_, _) => { if (_keepScreen == notice) _keepScreen = null; };

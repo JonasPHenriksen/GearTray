@@ -9,6 +9,7 @@ internal sealed class MacroEditorForm : Form
     protected override void OnLoad(EventArgs e)
     {
         Theme.Apply(this);
+        _screenHint.ForeColor = Theme.Dim;
         base.OnLoad(e);
     }
 
@@ -20,8 +21,13 @@ internal sealed class MacroEditorForm : Form
     private readonly CheckBox _alt = new() { Text = "Alt", AutoSize = true };
     private readonly RadioButton _modeKeys = new() { Text = "Play recorded key presses", AutoSize = true, Checked = true };
     private readonly RadioButton _modeText = new() { Text = "Type this text", AutoSize = true };
-    private readonly RadioButton _modeScreen = new() { Text = "Switch to the other screen", AutoSize = true };
-    private readonly RadioButton _modeBoth = new() { Text = "Show both screens", AutoSize = true };
+    private readonly RadioButton _modeScreen = new() { Text = "Screen key: screen", AutoSize = true };
+    private readonly NumericUpDown _screen = new() { Minimum = 1, Maximum = 6, Value = 1, Width = 44 };
+    private readonly Label _screenHint = new()
+    {
+        Text = "Screens are numbered left to right. Hold screen keys together to show those screens together.",
+        AutoSize = true,
+    };
     private readonly Button _record = new() { Text = "Record", AutoSize = true };
     private readonly ListBox _steps = new() { Width = 420, Height = 150, IntegralHeight = false };
     private readonly CheckBox _timing = new() { Text = "Keep the recorded timing", AutoSize = true, Checked = true };
@@ -52,7 +58,8 @@ internal sealed class MacroEditorForm : Form
         g.Dock = DockStyle.None;
         Ui.Row(g, "Name", _name);
         Ui.Row(g, "Trigger key", Section.Line(_trigger, _ctrl, _shift, _alt));
-        Ui.Row(g, "Does", Section.Line(_modeKeys, _modeText, _modeScreen, _modeBoth));
+        Ui.Row(g, "Does", Section.Line(_modeKeys, _modeText, _modeScreen, _screen));
+        Ui.Row(g, "", _screenHint);
         Ui.Row(g, "", _record);
         Ui.Row(g, "Key presses", _steps);
         Ui.Row(g, "", _timing);
@@ -71,8 +78,12 @@ internal sealed class MacroEditorForm : Form
         _recorded.AddRange(Result.Steps);
         _timing.Checked = Result.KeepTiming;
         _text.Text = Result.Text ?? "";
-        if (Result.SwitchScreen) _modeScreen.Checked = true;
-        else if (Result.BothScreens) _modeBoth.Checked = true;
+        // the older screen macros (switch to the other screen, show both) open as a screen key
+        if (Result.IsScreenAction)
+        {
+            _modeScreen.Checked = true;
+            _screen.Value = Math.Clamp(Result.Screen, 1, (int)_screen.Maximum);
+        }
         else if (!string.IsNullOrEmpty(Result.Text)) _modeText.Checked = true;
         ShowSteps();
         UpdateMode();
@@ -80,7 +91,7 @@ internal sealed class MacroEditorForm : Form
         _modeKeys.CheckedChanged += (_, _) => UpdateMode();
         _modeText.CheckedChanged += (_, _) => UpdateMode();
         _modeScreen.CheckedChanged += (_, _) => UpdateMode();
-        _modeBoth.CheckedChanged += (_, _) => UpdateMode();
+        _screen.ValueChanged += (_, _) => UpdateMode();
         _record.Click += (_, _) => ToggleRecording();
         ok.Click += (_, _) => Save();
         FormClosing += (_, _) => { if (_recording) StopRecording(); };
@@ -91,8 +102,9 @@ internal sealed class MacroEditorForm : Form
         bool keys = _modeKeys.Checked;
         _record.Enabled = _steps.Enabled = _timing.Enabled = keys;
         _text.Enabled = _modeText.Checked;
-        if (_modeScreen.Checked && (_name.Text is "" or "Macro" or "Both screens")) _name.Text = "Switch screen";
-        if (_modeBoth.Checked && (_name.Text is "" or "Macro" or "Switch screen")) _name.Text = "Both screens";
+        _screen.Enabled = _screenHint.Enabled = _modeScreen.Checked;
+        if (_modeScreen.Checked && (_name.Text is "" or "Macro" or "Both screens" or "Switch screen" || _name.Text.StartsWith("Screen ")))
+            _name.Text = $"Screen {_screen.Value}";
     }
 
     private void ToggleRecording()
@@ -151,8 +163,7 @@ internal sealed class MacroEditorForm : Form
             Steps = _modeKeys.Checked ? [.. _recorded] : [],
             Text = _modeText.Checked ? _text.Text : null,
             KeepTiming = _timing.Checked,
-            SwitchScreen = _modeScreen.Checked,
-            BothScreens = _modeBoth.Checked,
+            Screen = _modeScreen.Checked ? (int)_screen.Value : 0,
         };
         DialogResult = DialogResult.OK;
         Close();

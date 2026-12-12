@@ -186,8 +186,8 @@ public sealed class SettingsForm : Form
             }
             if (tab is InsightsTab insights) await insights.CaptureChartsAsync(dir);
         }
-        // The macro editor, filled in as a screen-switch macro on Pause.
-        var sample = new Input.Macro { Name = "Switch screen", TriggerVk = 0x13, SwitchScreen = true };
+        // The macro editor, filled in as the screen key for screen 3 on Pause.
+        var sample = new Input.Macro { Name = "Screen 3", TriggerVk = 0x13, Screen = 3 };
         using var dlg = new MacroEditorForm(_tray, sample) { StartPosition = FormStartPosition.Manual, Location = new Point(-4000, -4000), ShowInTaskbar = false };
         dlg.Show();
         await Task.Delay(500);

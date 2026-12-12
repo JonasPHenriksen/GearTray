@@ -72,6 +72,8 @@ public sealed unsafe class KeyboardHook : IDisposable
     private volatile Dictionary<int, int> _remaps = [];
     private volatile Macro[] _macros = [];
     private readonly HashSet<int> _swallowUp = [];
+    private readonly ScreenChord _chord = new();
+    private readonly System.Threading.Timer _chordTimer;
     private volatile Action<int, bool>? _recorder;
 
     /// <summary>
@@ -81,7 +83,15 @@ public sealed unsafe class KeyboardHook : IDisposable
     public event Action<int, int, bool, bool>? KeyEvent;
     private volatile bool _wantKeyEvents;
 
-    public KeyboardHook() => _proc = Proc;
+    public KeyboardHook()
+    {
+        _proc = Proc;
+        // a pause after the screen keys: show what was pressed (a later key-up starts the wait again)
+        _chordTimer = new System.Threading.Timer(_ =>
+        {
+            if (_chord.Due(Environment.TickCount64) is { } screens) MacroPlayer.ShowScreens(screens);
+        });
+    }
 
     /// <summary>shortcuts: what to block now (null: nothing).</summary>
     internal void Configure(ShortcutRules? shortcuts, IEnumerable<KeyRemap> remaps, IEnumerable<Macro> macros)
@@ -235,12 +245,23 @@ public sealed unsafe class KeyboardHook : IDisposable
                 if (_wantKeyEvents) KeyEvent?.Invoke(vk, (int)k->scanCode, (k->flags & 0x01) != 0, up);
 
                 // Macros come first: the user's own key wins over a shortcut on the same key.
-                if (up && _swallowUp.Remove(vk)) return 1; // release of a macro trigger
+                if (up && _swallowUp.Remove(vk))
+                {
+                    // release of a macro trigger; the last screen key let go shows the screens held together
+                    if (_chord.Up(vk, Environment.TickCount64)) _chordTimer.Change(ScreenChord.Wait + 20, Timeout.Infinite);
+                    return 1;
+                }
                 if (!up)
                 {
                     foreach (var m in _macros)
                     {
                         if (m.TriggerVk != vk || m.Ctrl != Down(VK_CONTROL) || m.Shift != Down(VK_SHIFT) || m.Alt != Down(VK_MENU)) continue;
+                        if (m.Screen > 0)
+                        {
+                            _swallowUp.Add(vk);
+                            _chord.Down(vk, m.Screen, Environment.TickCount64);
+                            return 1;
+                        }
                         if (m.IsScreenAction && _swallowUp.Contains(vk)) return 1; // held down: switch once, not on every repeat
                         _swallowUp.Add(vk);
                         MacroPlayer.Play(m);
@@ -270,7 +291,11 @@ public sealed unsafe class KeyboardHook : IDisposable
         return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        _chordTimer.Dispose();
+        Stop();
+    }
 }
 
 public static class KeyNames

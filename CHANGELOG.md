@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.18.0 (2026-12-12)
+
+- **Screen keys for three monitors.** Print Screen, Scroll Lock and Pause are
+  screen 1, 2 and 3, numbered left to right as the screens are arranged in
+  Windows. Tap one to show only that screen; hold several together and let go
+  to show exactly those (1-2, 2-3, 1-3 or all three). The order is learned
+  whenever every screen is on and kept in `Data\screen-order.txt`, so a screen
+  keeps its number while another is unplugged. A set Windows has shown before
+  comes back as Windows remembers it (rotation and main screen included); a
+  new one is made by turning every screen on as in Extend and then the others
+  off, which keeps each screen's resolution, rotation and place and closes the
+  gaps. "Keep this screen?" now asks only when every screen that was on went
+  off. The macro editor's two screen modes became one "Screen key: screen N".
+  `--screen-keys` sets the three keys up in place of the older screen macros,
+  `--show-screens N…` shows a set from the command line, and
+  `--screen-keys-test` checks the held keys, numbering and gap closing.
+
 ## 0.17.2 (2026-12-06)
 
 - **No more impossible GPU numbers in the history.** A driver in a strange
