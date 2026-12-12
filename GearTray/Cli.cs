@@ -37,9 +37,9 @@ internal static class Cli
     public static readonly string[] Commands =
         ["--probe", "--list-hid", "--mouse", "--mouse-light", "--kb-light", "--kb-gamemode", "--headset", "--install-startup", "--uninstall-startup",
          "--sample-test", "--audio-test", "--kb-frame-test", "--kb-effect-test", "--kb-polling", "--screen-preview", "--screen-test",
-         "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
+         "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--fps-watch", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
-         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
+         "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
          "--show-screens", "--screen-keys", "--screen-keys-test"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
@@ -117,7 +117,10 @@ internal static class Cli
                 case "--screen-data":
                     return ScreenData(rest.Count > 1 ? int.Parse(rest[1]) : 1);
                 case "--fps-test":
-                    return FpsTest(rest.Count > 1 ? int.Parse(rest[1]) : 5);
+                    return FpsTest(rest.Count > 1 ? int.Parse(rest[1]) : 5, rest.Count > 2 && rest[2] == "kernel");
+                case "--fps-watch":
+                    if (rest.Count > 3) FpsCounter.KernelPresent = ushort.Parse(rest[3]); // try another DxgKrnl event
+                    return FpsWatch(uint.Parse(rest[1]), rest.Count > 2 ? int.Parse(rest[2]) : 20);
                 case "--cpu-temp":
                     return CpuTempTest();
                 case "--xbox":
@@ -162,6 +165,11 @@ internal static class Cli
                     return HistorySample.EndSessionTest();
                 case "--history-gaps-test":
                     return HistorySample.GapsTest();
+                case "--is-game":
+                    // Asks exactly what the running app asks when a window comes to the front (nothing loaded first).
+                    bool isGame = Input.GameDetector.IsGamePath(rest[1], [], []);
+                    Console.WriteLine($"{(isGame ? "game" : "not a game")}: {Input.GameDetector.DisplayName(rest[1])}  {rest[1]}");
+                    return isGame ? 0 : 1;
                 case "--games":
                     foreach (var path in Input.GameDetector.WindowsGames())
                         Console.WriteLine($"{(Input.GameDetector.IsGamePath(path, [], []) ? "game" : "not ")} {Input.GameDetector.DisplayName(path),-34} {path}");
@@ -708,19 +716,57 @@ internal static class Cli
         return CpuTemperature.Status == "ready" ? 0 : 1;
     }
 
-    /// <summary>Present calls per second of every process over N seconds, from the same events the FPS counter uses (admin).</summary>
-    private static int FpsTest(int seconds)
+    /// <summary>
+    /// Present calls per second of every process over N seconds, from the same events the FPS counter uses (admin).
+    /// With "kernel", also every DxgKrnl present-keyword event per second, by process and event ID.
+    /// </summary>
+    private static int FpsTest(int seconds, bool kernel)
     {
-        Console.WriteLine($"Counting DXGI / Direct3D 9 presents for {seconds} s…");
-        var rates = FpsCounter.Survey(seconds);
-        if (rates.Count == 0) Console.WriteLine("No presents seen (needs admin rights; nothing drawing with DirectX?).");
+        Console.WriteLine($"Counting DXGI / Direct3D 9{(kernel ? " and DxgKrnl" : "")} presents for {seconds} s…");
+        var (rates, byId, callbacks) = FpsCounter.Survey(seconds, kernel);
+        if (rates.Count == 0) Console.WriteLine("No DirectX presents seen (needs admin rights; nothing drawing with DirectX?).");
         foreach (var (pid, perSecond) in rates.Take(10))
+            Console.WriteLine($"   {perSecond,7:0.0}/s  {ProcessName(pid)} ({pid})");
+        if (kernel)
         {
-            string name;
-            try { name = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; }
-            catch (ArgumentException) { name = "(exited)"; }
-            Console.WriteLine($"   {perSecond,7:0.0}/s  {name} ({pid})");
+            Console.WriteLine($"DxgKrnl present-keyword events ({callbacks:0} a second in all), by process and event ID:");
+            foreach (var (pid, id, perSecond) in byId.Take(40))
+                Console.WriteLine($"   {perSecond,7:0.0}/s  id {id,4}  {ProcessName(pid)} ({pid})");
         }
+        return 0;
+    }
+
+    private static string ProcessName(uint pid)
+    {
+        try { return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; }
+        catch (ArgumentException) { return "(exited)"; }
+    }
+
+    /// <summary>
+    /// The FPS counter as GearTray runs it, on one process for N seconds (admin): every second Watch, Read, whether
+    /// DxgKrnl is on and how many of its events arrived; then this process's CPU time.
+    /// </summary>
+    private static int FpsWatch(uint pid, int seconds)
+    {
+        using var me = System.Diagnostics.Process.GetCurrentProcess();
+        var cpuStart = me.TotalProcessorTime;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        long kernelBefore = FpsCounter.KernelEvents;
+        for (int i = 0; i < seconds; i++)
+        {
+            FpsCounter.Watch(pid);
+            var (fps, low, avg) = FpsCounter.Read();
+            long k = FpsCounter.KernelEvents;
+            Console.WriteLine($"{i + 1,3} s  fps {fps?.ToString() ?? "–",4}  1% low {low?.ToString() ?? "–",4}  avg {avg?.ToString() ?? "–",4}  DxgKrnl {(FpsCounter.KernelOn ? "on " : "off")} ({k - kernelBefore} events)");
+            kernelBefore = k;
+            Thread.Sleep(1000);
+        }
+        var frames = FpsCounter.SessionFrames();
+        FpsCounter.Stop();
+        me.Refresh();
+        double cpuMs = (me.TotalProcessorTime - cpuStart).TotalMilliseconds;
+        Console.WriteLine($"Session: {frames?.Frames.ToString() ?? "–"} frames, 1% low {frames?.Low.ToString() ?? "–"}, {frames?.Hitches.ToString() ?? "–"} hitches");
+        Console.WriteLine($"CPU: {cpuMs:0} ms in {clock.Elapsed.TotalSeconds:0} s = {cpuMs / clock.Elapsed.TotalMilliseconds * 100 / Environment.ProcessorCount:0.000}% of the whole CPU ({cpuMs / clock.Elapsed.TotalSeconds:0.00} ms a second)");
         return 0;
     }
 

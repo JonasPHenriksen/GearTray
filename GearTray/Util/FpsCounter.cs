@@ -5,22 +5,30 @@ namespace GearTray.Util;
 
 /// <summary>
 /// Frames per second of one process, counted from Windows' own graphics events (ETW): DXGI and Direct3D 9 present
-/// calls, the way PresentMon counts them. Covers DirectX 9–12 games; Vulkan and OpenGL games only show up when the
-/// driver presents through DXGI. Needs admin rights (GearTray runs elevated). The real-time trace session only runs
-/// while a game is watched, and is stopped again afterwards (or replaced at the next start if GearTray crashed).
+/// calls, the way PresentMon counts them. Covers DirectX 9–12 games. OpenGL and Vulkan games don't call those, so
+/// when the watched game has shown no DirectX present for a few seconds, the graphics kernel's (DxgKrnl) present
+/// events are added, filtered to the one event counted, and taken away again for the next game; a DirectX game never
+/// turns them on. Needs admin rights (GearTray runs elevated). The real-time trace session only runs while a game is
+/// watched, and is stopped again afterwards (or replaced at the next start if GearTray crashed).
 /// </summary>
 public static unsafe class FpsCounter
 {
     private const string SessionName = "GearTray FPS";
     private static readonly Guid DxgiProvider = new("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
     private static readonly Guid D3D9Provider = new("783ACA0A-790E-4D7F-8451-AA850511C6B9");
+    private static readonly Guid DxgKrnlProvider = new("802EC45A-1E99-4B83-9920-87C98277BA9D");
     private const ushort DxgiPresentStart = 42, DxgiPresentMpoStart = 55, D3D9PresentStart = 1;
+    // DxgKrnl: the event counted as one frame for OpenGL / Vulkan, under its "Present" keyword (settable for --fps-watch).
+    internal static ushort KernelPresent = 184;
+    private const ulong DxgKrnlPresentKeyword = 0x8000000;
+    private const int KernelAfterMs = 5000; // how long a watched game may show no DirectX present before DxgKrnl is added
 
     // x64 layouts (evntrace.h / evntcons.h)
     private const int PropertiesSize = 120, LoggerNameOffsetField = 116, LogfileSize = 448;
     private const uint WNODE_FLAG_TRACED_GUID = 0x00020000, EVENT_TRACE_REAL_TIME_MODE = 0x100;
     private const uint PROCESS_TRACE_MODE_REAL_TIME = 0x100, PROCESS_TRACE_MODE_EVENT_RECORD = 0x10000000;
-    private const uint EVENT_CONTROL_CODE_ENABLE_PROVIDER = 1, EVENT_TRACE_CONTROL_STOP = 1, ERROR_ALREADY_EXISTS = 183;
+    private const uint EVENT_CONTROL_CODE_DISABLE_PROVIDER = 0, EVENT_CONTROL_CODE_ENABLE_PROVIDER = 1, EVENT_TRACE_CONTROL_STOP = 1, ERROR_ALREADY_EXISTS = 183;
+    private const uint EVENT_FILTER_TYPE_EVENT_ID = 0x80000200, ENABLE_TRACE_PARAMETERS_VERSION_2 = 2;
     private const ulong INVALID_PROCESSTRACE_HANDLE = ulong.MaxValue;
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] private static extern uint StartTraceW(out ulong handle, string name, byte* properties);
@@ -44,6 +52,14 @@ public static unsafe class FpsCounter
     private static readonly long[] Stamps = new long[4096];
     private static int _stampCount;
     private static Dictionary<uint, int>? _survey;
+    private static Dictionary<(uint Pid, ushort Id), int>? _kernelSurvey;
+    // DxgKrnl: whether it's enabled in the session; whether the watched process has made a DirectX present (then only
+    // those count, for good); whether its stamps so far came from DxgKrnl; when it started being watched.
+    private static bool _kernelOn;
+    private static volatile bool _runtimeSeen;
+    private static bool _kernelStamps;
+    private static long _watchSince;
+    private static long _kernelEvents; // DxgKrnl events that reached the callback (diagnostics)
     // For the average: frames and time while the game kept drawing (gaps over a second, like alt-tab, don't count).
     private static long _activeFrames, _activeTicks, _lastStamp;
     // Since the watched process was first seen: frame times in 0.1 ms steps (up to 200 ms; slower ones in the last
@@ -62,6 +78,7 @@ public static unsafe class FpsCounter
             {
                 _pid = 0;
                 if (_session == 0) return;
+                SetKernelLocked(false, why: "no game to watch");
                 if (_idleSince == DateTime.MaxValue) _idleSince = DateTime.UtcNow;
                 else if (DateTime.UtcNow - _idleSince > TimeSpan.FromSeconds(10)) StopLocked();
                 return;
@@ -72,13 +89,57 @@ public static unsafe class FpsCounter
                 lock (StampGate)
                 {
                     _pid = pid;
-                    _stampCount = _drained = _hitches = 0;
-                    _activeFrames = _activeTicks = _lastStamp = 0;
-                    Array.Clear(Histogram);
+                    ResetStampsLocked();
+                    _runtimeSeen = false;
                 }
+                _watchSince = Environment.TickCount64;
             }
             if (_session == 0 && Environment.TickCount64 >= _retryAt) StartLocked();
+            if (_session != 0)
+                SetKernelLocked(!_runtimeSeen && Environment.TickCount64 - _watchSince >= KernelAfterMs,
+                    why: _runtimeSeen ? $"the game (pid {pid}) makes DirectX presents after all, counted from those" : $"another game to watch (pid {pid})");
         }
+    }
+
+    private static void ResetStampsLocked()
+    {
+        _stampCount = _drained = _hitches = 0;
+        _activeFrames = _activeTicks = _lastStamp = 0;
+        _kernelStamps = false;
+        Array.Clear(Histogram);
+    }
+
+    /// <summary>Adds DxgKrnl's present event to the session, or takes it away again (under Gate); why goes in the log when it's taken away.</summary>
+    private static void SetKernelLocked(bool on, bool allEvents = false, string? why = null)
+    {
+        if (on == _kernelOn) return;
+        var g = DxgKrnlProvider;
+        uint rc;
+        if (!on) rc = EnableTraceEx2(_session, &g, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, IntPtr.Zero);
+        else if (allEvents) rc = EnableTraceEx2(_session, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, DxgKrnlPresentKeyword, 0, 0, IntPtr.Zero);
+        else
+        {
+            // Only KernelPresent reaches the session: an event-ID filter, applied where the event is written.
+            byte* ids = stackalloc byte[8];
+            ids[0] = 1;                        // FilterIn
+            *(ushort*)(ids + 2) = 1;           // Count
+            *(ushort*)(ids + 4) = KernelPresent;
+            byte* desc = stackalloc byte[16];  // EVENT_FILTER_DESCRIPTOR
+            *(ulong*)desc = (ulong)ids;
+            *(uint*)(desc + 8) = 6;
+            *(uint*)(desc + 12) = EVENT_FILTER_TYPE_EVENT_ID;
+            byte* parms = stackalloc byte[48]; // ENABLE_TRACE_PARAMETERS
+            new Span<byte>(parms, 48).Clear();
+            *(uint*)parms = ENABLE_TRACE_PARAMETERS_VERSION_2;
+            *(ulong*)(parms + 32) = (ulong)desc;
+            *(uint*)(parms + 40) = 1;
+            rc = EnableTraceEx2(_session, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, DxgKrnlPresentKeyword, 0, 0, (IntPtr)parms);
+        }
+        if (rc != 0) { Log.Warn($"FPS: {(on ? "adding" : "removing")} the graphics kernel's presents failed ({rc})"); if (on) return; }
+        _kernelOn = on;
+        if (allEvents) return;
+        if (on) Log.Info($"FPS: no DirectX presents from the game (pid {_pid}) for {KernelAfterMs / 1000} s, counting the graphics kernel's (OpenGL / Vulkan)");
+        else Log.Info($"FPS: graphics kernel's presents off again: {why ?? "stopped"}");
     }
 
     /// <summary>
@@ -150,21 +211,41 @@ public static unsafe class FpsCounter
         }
     }
 
-    /// <summary>Diagnostics: presents per second of every process, measured for the given time.</summary>
-    public static List<(uint Pid, double PerSecond)> Survey(int seconds)
+    /// <summary>
+    /// Diagnostics: DirectX presents per second of every process, measured for the given time; with kernel, also every
+    /// DxgKrnl "Present" event per second by process and event ID, and all DxgKrnl events that reached the callback.
+    /// </summary>
+    public static (List<(uint Pid, double PerSecond)> Runtime, List<(uint Pid, ushort Id, double PerSecond)> Kernel, double KernelCallbacks)
+        Survey(int seconds, bool kernel = false)
     {
-        lock (StampGate) _survey = [];
-        lock (Gate) if (_session == 0) StartLocked();
+        lock (StampGate) { _survey = []; _kernelSurvey = kernel ? [] : null; }
+        lock (Gate)
+        {
+            if (_session == 0) StartLocked();
+            if (kernel && _session != 0) SetKernelLocked(true, allEvents: true);
+        }
+        long before = Interlocked.Read(ref _kernelEvents);
         Thread.Sleep(TimeSpan.FromSeconds(seconds));
-        List<(uint, double)> result;
+        double callbacks = (Interlocked.Read(ref _kernelEvents) - before) / (double)seconds;
+        List<(uint, double)> runtime;
+        List<(uint, ushort, double)> byId = [];
         lock (StampGate)
         {
-            result = _survey!.Select(kv => (kv.Key, kv.Value / (double)seconds)).OrderByDescending(x => x.Item2).ToList();
+            runtime = _survey!.Select(kv => (kv.Key, kv.Value / (double)seconds)).OrderByDescending(x => x.Item2).ToList();
+            if (_kernelSurvey is not null)
+                byId = _kernelSurvey.Select(kv => (kv.Key.Pid, kv.Key.Id, kv.Value / (double)seconds)).OrderByDescending(x => x.Item3).ToList();
             _survey = null;
+            _kernelSurvey = null;
         }
         Stop();
-        return result;
+        return (runtime, byId, callbacks);
     }
+
+    /// <summary>Diagnostics: DxgKrnl events that reached the callback so far.</summary>
+    public static long KernelEvents => Interlocked.Read(ref _kernelEvents);
+
+    /// <summary>Diagnostics: whether DxgKrnl's presents are in the session right now.</summary>
+    public static bool KernelOn { get { lock (Gate) return _kernelOn; } }
 
     public static void Stop()
     {
@@ -246,6 +327,7 @@ public static unsafe class FpsCounter
             StopSession();
             _session = 0;
         }
+        _kernelOn = false; // went with the session
         bool ended = _thread?.Join(2000) ?? true;
         _thread = null;
         if (_trace != 0 && _trace != INVALID_PROCESSTRACE_HANDLE) CloseTrace(_trace);
@@ -280,11 +362,23 @@ public static unsafe class FpsCounter
     private static void OnEvent(byte* record)
     {
         ushort id = *(ushort*)(record + 40);
-        if (id != DxgiPresentStart && id != DxgiPresentMpoStart && id != D3D9PresentStart) return;
         Guid provider = *(Guid*)(record + 24);
+        uint pid = *(uint*)(record + 12);
+        if (provider == DxgKrnlProvider)
+        {
+            Interlocked.Increment(ref _kernelEvents);
+            lock (StampGate)
+            {
+                if (_kernelSurvey is not null) { _kernelSurvey[(pid, id)] = _kernelSurvey.GetValueOrDefault((pid, id)) + 1; return; }
+                if (id != KernelPresent || pid != _pid || _runtimeSeen || _survey is not null) return;
+                _kernelStamps = true;
+                AddStampLocked(*(long*)(record + 16));
+            }
+            return;
+        }
+        if (id != DxgiPresentStart && id != DxgiPresentMpoStart && id != D3D9PresentStart) return;
         bool present = provider == DxgiProvider ? id != D3D9PresentStart : provider == D3D9Provider && id == D3D9PresentStart;
         if (!present) return;
-        uint pid = *(uint*)(record + 12);
         lock (StampGate)
         {
             if (_survey is not null)
@@ -293,19 +387,28 @@ public static unsafe class FpsCounter
                 return;
             }
             if (pid != _pid) return;
-            long stamp = *(long*)(record + 16);
-            Stamps[_stampCount & (Stamps.Length - 1)] = stamp;
-            _stampCount++;
-            long gap = stamp - _lastStamp;
-            if (_lastStamp != 0 && gap > 0 && gap < Stopwatch.Frequency)
+            if (!_runtimeSeen)
             {
-                _activeTicks += gap;
-                _activeFrames++;
-                long tenths = gap * 10_000 / Stopwatch.Frequency;
-                Histogram[(int)Math.Min(tenths, Histogram.Length - 1)]++;
-                if (tenths > 500) _hitches++;
+                _runtimeSeen = true;                     // DirectX from now on; DxgKrnl goes at the next Watch
+                if (_kernelStamps) ResetStampsLocked();  // don't mix the two kinds of stamps
             }
-            _lastStamp = stamp;
+            AddStampLocked(*(long*)(record + 16));
         }
+    }
+
+    private static void AddStampLocked(long stamp)
+    {
+        Stamps[_stampCount & (Stamps.Length - 1)] = stamp;
+        _stampCount++;
+        long gap = stamp - _lastStamp;
+        if (_lastStamp != 0 && gap > 0 && gap < Stopwatch.Frequency)
+        {
+            _activeTicks += gap;
+            _activeFrames++;
+            long tenths = gap * 10_000 / Stopwatch.Frequency;
+            Histogram[(int)Math.Min(tenths, Histogram.Length - 1)]++;
+            if (tenths > 500) _hitches++;
+        }
+        _lastStamp = stamp;
     }
 }

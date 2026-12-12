@@ -81,7 +81,8 @@ GearTray does those parts itself:
   PC stats (the game's FPS, CPU, GPU load and temperature, video memory, RAM,
   the game and how long it has run) while a game runs. FPS comes from
   Windows' own graphics events (ETW: DXGI and Direct3D 9 presents), as
-  PresentMon does it. Short pop-ups show game mode, program
+  PresentMon does it; for OpenGL and Vulkan games (no DirectX presents after
+  5 s) from the graphics kernel's (DxgKrnl) present events. Short pop-ups show game mode, program
   profile and controller changes. Shifted a pixel each minute against burn-in;
   it steps aside while you turn a knob and gives the screen back when switched
   off.
@@ -243,7 +244,9 @@ whole test run).
 --screen-preview FILE.png            every screen page as a picture (no device needed)
 --screen-data [N]                    what Now playing and PC stats read, N times a second apart
 --screen-speed                       how long a whole and a half picture take to reach the base station
---fps-test SECONDS                   present calls per second of every process (admin)
+--fps-test SECONDS [kernel]          present calls per second of every process (admin); kernel: also DxgKrnl's, by event
+--fps-watch PID SECONDS [ID]         the FPS counter on one process, once a second, then its CPU time (admin)
+--is-game PATH                       whether GearTray takes this exe for a game, asked as the running app asks
 --cpu-temp                           CPU temperature through PawnIO, three readings (admin)
 --xbox                               Xbox controllers: XInput state, battery, ids, firmware
 --xbox-light MODE [0-47]             off|on|blinkfast|blinkslow|fadeslow|fadefast

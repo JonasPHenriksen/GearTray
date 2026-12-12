@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.19.0 (2026-12-12)
+
+- **FPS for OpenGL and Vulkan games** (Minecraft Java, Stardew Valley), which
+  showed "–" before. When the game being watched has made no DirectX present
+  for 5 seconds, the FPS counter also listens to the graphics kernel's
+  (DxgKrnl) Present event, filtered to that one event where Windows writes it,
+  and drops it again for the next game or once the game turns out to use
+  DirectX after all; the two kinds are never mixed. DirectX games never turn it
+  on. The number shows about 8 s after the game starts drawing. The log says
+  when it's switched on and off again, and why (DirectX presents after all,
+  another game, no game). Tested with an
+  OpenGL window on the RTX 5080: 175 counted for 175 drawn, windowed and
+  fullscreen, with no change in its frame rate (174.6 alone, 174.7 counted)
+  and under 2 ms of GearTray's CPU time a second. Tested with a Vulkan window
+  too: with vsync the NVIDIA driver presents it through DXGI, which was
+  already counted (64 and 175 counted for 64 and 175 drawn); without vsync
+  it doesn't, and the graphics kernel's event counts it (175 for 175, frame
+  rate 174.7 alone and 174.8 counted, about 1 ms of CPU time a second).
+  Minecraft Java itself turned out to present through DXGI on this PC (119
+  counted); it showed no FPS because GearTray didn't take it for a game, see
+  below.
+- **Windows' game list is really used now.** Since 0.16.0 the running app never
+  read it: the "read again after a minute" check started from `long.MinValue`,
+  and `now - long.MinValue` overflows to a negative number, so the first read
+  never happened (`--games` read the list itself, so it looked fine). Games
+  found only through that list (Minecraft's Java, a Skyrim modlist, Stardew
+  through SMAPI) were never recognised; Minecraft sessions were logged as
+  "Minecraft Launcher" (which sits in C:\XboxGames) with no FPS. The list is
+  now read at the first check and then whole at most once a minute (an entry
+  changed in place no longer slips through). `--is-game PATH` asks exactly
+  what the running app asks.
+- `--fps-test N kernel` lists every DxgKrnl present event by process and ID;
+  `--fps-watch PID N [ID]` runs the counter on one process and prints its CPU time.
+
 ## 0.18.0 (2026-12-12)
 
 - **Screen keys for three monitors.** Print Screen, Scroll Lock and Pause are

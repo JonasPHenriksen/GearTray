@@ -126,11 +126,12 @@ public sealed class GameDetector : IDisposable
     // Windows' Game Bar keeps every program it has recognised as a game (from its game database, or because the user
     // said so) under HKCU\System\GameConfigStore\Children, each with MatchedExeFullPath. That finds games wherever
     // they're installed: a modded Skyrim in a modlist folder, Stardew Valley started through SMAPI, Minecraft's Java,
-    // Battle.net games in Program Files. Read once and again when the key changes (checked at most once a minute).
+    // Battle.net games in Program Files. Read at the first check and again at most once a minute, whole (an entry
+    // changed in place keeps the number of keys). 120 entries take a few ms, only when a program outside the game
+    // libraries comes to the front.
 
     private static HashSet<string> _windowsGames = new(StringComparer.OrdinalIgnoreCase);
-    private static long _windowsGamesAt = long.MinValue;
-    private static int _windowsGamesKeyCount = -1;
+    private static long? _windowsGamesAt; // null: not read yet (long.MinValue here overflowed "now - at" and it was never read)
     private static readonly object WindowsGamesGate = new();
 
     private static bool WindowsKnowsAsGame(string path)
@@ -139,7 +140,7 @@ public sealed class GameDetector : IDisposable
         lock (WindowsGamesGate)
         {
             long now = Environment.TickCount64;
-            if (now - _windowsGamesAt > 60_000)
+            if (_windowsGamesAt is not long at || now - at > 60_000)
             {
                 _windowsGamesAt = now;
                 try { RefreshWindowsGames(); }
@@ -154,7 +155,6 @@ public sealed class GameDetector : IDisposable
         using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore\Children");
         if (key is null) return;
         var names = key.GetSubKeyNames();
-        if (names.Length == _windowsGamesKeyCount) return; // nothing added or removed since last time
         var games = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in names)
         {
@@ -163,7 +163,6 @@ public sealed class GameDetector : IDisposable
                 games.Add(exe);
         }
         _windowsGames = games;
-        _windowsGamesKeyCount = names.Length;
     }
 
     /// <summary>Diagnostics (--games): the game paths Windows knows.</summary>
@@ -171,7 +170,6 @@ public sealed class GameDetector : IDisposable
     {
         lock (WindowsGamesGate)
         {
-            _windowsGamesKeyCount = -1;
             RefreshWindowsGames();
             _windowsGamesAt = Environment.TickCount64;
             return _windowsGames.Order().ToList();
