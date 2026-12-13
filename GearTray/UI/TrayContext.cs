@@ -164,7 +164,7 @@ public sealed class TrayContext : ApplicationContext
     {
         var h = Settings.History;
         bool screenStats = _screen.Running && Settings.HeadsetScreen.ShowPcStats && gameRunning;
-        bool history = h.Enabled && (h.Performance || (gameRunning && (h.Sessions || h.FrameTimes)));
+        bool history = h.Enabled && (h.Performance || h.BusyPrograms || (gameRunning && (h.Sessions || h.FrameTimes)));
         return new SamplerNeeds(Stats: screenStats || history, Fps: gameRunning && (screenStats || history));
     }
 

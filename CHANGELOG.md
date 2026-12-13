@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.20.0 (2026-12-13)
+
+- **What was busy.** A new history setting, on by default: when the PC is
+  busy without a game (CPU over 20% or GPU over 30% for 2 minutes or more in
+  a row) or a game stutters (3 or more frames over 50 ms within 10 seconds),
+  one "busy" event is written for the whole stretch with the three busiest
+  programs by name and their share of the whole CPU. A busy GPU adds the
+  programs using it, and a stutter adds the game's own share. Nothing is
+  written while the PC is quiet, and only program names are kept (no paths,
+  command lines or window titles). A single busy minute isn't written, a game
+  gets at most 20 stutter events, and sleep ends a stretch. Defender's scans
+  of a minute or longer are written too, as "background" events (the first
+  run looks back 30 days). Insights has a new "What was busy" table with
+  When, What and Busiest columns. This relaxes the 2026-11-27 rule of never
+  naming non-game programs, by the user's choice.
+- Cost, measured: one snapshot of every process (217 here) takes 0.65 ms.
+  That's one a minute on the desktop (0.001% of one CPU thread) and one every
+  10 seconds in a game (0.007%). The per-program GPU reading takes 16 ms of
+  CPU (170 ms the first time) and runs only while the GPU is busy without a
+  game, once a minute. The process list buffer is about 1 MB.
+
 ## 0.19.2 (2026-12-13)
 
 - **Defender's findings in the history.** The hourly upkeep that reads

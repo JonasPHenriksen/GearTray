@@ -91,6 +91,11 @@ internal static class HistorySample
             (now.AddHours(-2.6), "security", @"Restored from Defender's quarantine: Trojan:Win32/Suschil!rfn (severe): D:\Downloads\Some Mod 1.3.2.zip"),
             (now.AddHours(-2.6), "security", @"Defender now skips the file D:\Downloads\Some Mod 1.3.2.zip (for now: it was restored or allowed)"),
             (now.AddHours(-5), "device", "Xbox controller connected"),
+            (now.AddHours(-4).AddMinutes(-42), "background", "Defender's full scan ran for 41 min, started by hand or by a program"),
+            (now.AddHours(-4).AddMinutes(-41), "busy", "Busy without a game for 42 min (CPU 93%, GPU 2%). Busiest: MsMpEng.exe 88%, firefox.exe 2.1%, dwm.exe 0.8%"),
+            (now.AddDays(-1).AddHours(-3), "busy", "RESIDENT EVIL 2  BIOHAZARD RE2 stuttered: 6 frames over 50 ms in 20 s. Busy besides the game: " +
+                                                    "steamwebhelper.exe 4.2%, Discord.exe 1.1%, dwm.exe 0.9% (all others together 7.5%); the game itself 31%"),
+            (now.AddDays(-2).AddHours(-6), "busy", "Busy without a game for 6 min (CPU 24%, GPU 41%). Busiest: steam.exe 18%, steamwebhelper.exe 3.0%. On the GPU: wallpaper64.exe 38%"),
         };
         foreach (var g in events.GroupBy(e => e.Item1.ToString("yyyy-MM")))
             File.WriteAllLines(Path.Combine(dir, $"events-{g.Key}.csv"), [History.EventHeader, .. g.OrderBy(e => e.Item1).Select(e => Csv.Line(e.Item1, e.Item2, e.Item3))]);
@@ -235,11 +240,162 @@ internal static class HistorySample
         return ok ? 0 : 1;
     }
 
+    /// <summary>
+    /// Offline checks of "what was busy": fake readings (a minute passes every quarter second) while a thread of this
+    /// process spins, so this program is the busy one; a fake hitch count and GPU reading. No files are touched.
+    /// </summary>
+    public static int BusyTest()
+    {
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+        var written = new List<(DateTime Time, string Text)>();
+        int hitches = 0;
+        var gpu = new List<(string, double)> { ("fake-gpu.exe", 55) };
+        var watch = new BusyWatch((t, text) => { lock (written) written.Add((t, text)); }, () => hitches, () => gpu);
+        string me = Path.GetFileName(Environment.ProcessPath ?? "GearTray.exe");
+        var stop = false;
+        var spinner = new Thread(() => { while (!Volatile.Read(ref stop)) { } }) { IsBackground = true };
+        spinner.Start();
+        PcStatsInfo Stats(int cpu, int gpuLoad) => new(cpu, 8, 32, gpuLoad, 50, 2, 16);
+        var t0 = new DateTime(2026, 12, 13, 18, 39, 0);
+        try
+        {
+            // Desktop: quiet minute, then 3 busy minutes (CPU 50%), then quiet.
+            void Minutes(DateTime from, int count, int cpu, int gpuLoad)
+            {
+                for (int m = 0; m < count; m++)
+                {
+                    for (int s = 0; s < 60; s++) watch.OnSample(new PcSample(from.AddMinutes(m).AddSeconds(s), Stats(cpu, gpuLoad), null, null, null));
+                    Thread.Sleep(250);
+                }
+            }
+            Minutes(t0, 1, 3, 1);
+            Minutes(t0.AddMinutes(1), 3, 50, 1);
+            Minutes(t0.AddMinutes(4), 2, 3, 1);
+            var busy = written.LastOrDefault();
+            Console.WriteLine("  " + busy.Text);
+            Check(written.Count == 1 && busy.Time == t0.AddMinutes(1), "a 3-minute busy stretch is written once, at its start");
+            Check(busy.Text?.StartsWith("Busy without a game for 3 min (CPU 50%") == true, "it says how long and how busy");
+            Check(busy.Text?.Contains($"Busiest: {me}", StringComparison.OrdinalIgnoreCase) == true, $"the spinning program ({me}) is the busiest");
+
+            // A single busy minute isn't written.
+            written.Clear();
+            Minutes(t0.AddMinutes(10), 1, 60, 1);
+            Minutes(t0.AddMinutes(11), 2, 3, 1);
+            Check(written.Count == 0, "one busy minute alone is not written");
+
+            // A busy GPU: the per-program GPU reading (fake here) is added.
+            written.Clear();
+            Minutes(t0.AddMinutes(20), 3, 5, 60);
+            Thread.Sleep(300); // the GPU reading runs on a pool thread
+            Minutes(t0.AddMinutes(23), 2, 3, 1);
+            Console.WriteLine("  " + written.LastOrDefault().Text);
+            Check(written.Count == 1 && written[0].Text.Contains("On the GPU: fake-gpu.exe 55%"), "a busy GPU names the program using it");
+
+            // Sleep in the middle of a stretch: closed at the gap, not stretched over the night.
+            written.Clear();
+            Minutes(t0.AddMinutes(30), 3, 50, 1);
+            Minutes(t0.AddHours(8), 2, 3, 1);
+            Check(written.Count == 1 && written[0].Text.Contains("for 2 min"), $"a stretch cut by sleep ends there ({(written.Count > 0 ? written[0].Text[..40] : "none")})");
+
+            // A game: this process is the game, so the spinning thread counts as the game itself.
+            written.Clear();
+            var game = new GameSession("Test game", (uint)Environment.ProcessId, 1);
+            var g0 = t0.AddHours(10);
+            void GameSeconds(DateTime from, int count, int hitchEvery)
+            {
+                for (int s = 0; s < count; s++)
+                {
+                    watch.OnSample(new PcSample(from.AddSeconds(s), Stats(30, 95), null, null, game));
+                    if (hitchEvery > 0 && s % hitchEvery == hitchEvery - 1) hitches++; // seen at the next reading
+                    Thread.Sleep(10);
+                }
+            }
+            GameSeconds(g0, 20, 0);            // smooth
+            GameSeconds(g0.AddSeconds(20), 20, 2); // 10 hitches in 20 s
+            GameSeconds(g0.AddSeconds(40), 30, 0); // smooth again
+            Console.WriteLine("  " + written.LastOrDefault().Text);
+            Check(written.Count == 1 && written[0].Text.StartsWith("Test game stuttered: 10 frames over 50 ms in 20 s"), "a stutter burst is one event with its hitch count");
+            Check(written.Count == 1 && written[0].Text.Contains("the game itself") && !written[0].Text.Contains($"{me} "), "the game's own share is apart from the others");
+
+            // 2 hitches in 10 s isn't stutter.
+            written.Clear();
+            GameSeconds(g0.AddSeconds(80), 10, 5);
+            GameSeconds(g0.AddSeconds(90), 20, 0);
+            Check(written.Count == 0, "two hitches in 10 seconds are not written");
+
+            // Finish closes an open stretch (GearTray stopping).
+            written.Clear();
+            watch.Finish();
+            Minutes(t0.AddHours(12), 3, 70, 1);
+            watch.Finish();
+            Check(written.Count == 1, "stopping writes a stretch that is still open");
+        }
+        finally { Volatile.Write(ref stop, true); }
+
+        // The Insights table's two cells, from each kind of text.
+        var c1 = BusyWatch.Columns("Busy without a game for 42 min (CPU 93%, GPU 2%). Busiest: MsMpEng.exe 88%, firefox.exe 2.1%, dwm.exe 0.8%");
+        Check(c1 == ("No game: 42 min, CPU 93%", "MsMpEng.exe 88%, firefox.exe 2.1%, dwm.exe 0.8%"), $"table cells for a busy desktop: {c1}");
+        var c2 = BusyWatch.Columns("Busy without a game for 6 min (CPU 24%, GPU 41%). Busiest: steam.exe 18%. On the GPU: wallpaper64.exe 38%");
+        Check(c2 == ("No game: 6 min, CPU 24%, GPU 41%", "steam.exe 18%; GPU: wallpaper64.exe 38%"), $"table cells for a busy GPU: {c2}");
+        var c3 = BusyWatch.Columns("RE2 stuttered: 6 frames over 50 ms in 20 s. Busy besides the game: Discord.exe 1.1%, dwm.exe 0.9% (all others together 7.5%); the game itself 31%");
+        Check(c3 == ("6 hitches in 20 s: RE2", "game 31%; Discord.exe 1.1%, dwm.exe 0.9%"), $"table cells for a stutter: {c3}");
+        var c4 = BusyWatch.Columns("RE2 stuttered: 4 frames over 50 ms in 10 s. Nothing else was busy (all others together 0.4%); the game itself 12%");
+        Check(c4 == ("4 hitches in 10 s: RE2", "game 12%; nothing else (0.4%)"), $"table cells for a stutter with nothing else busy: {c4}");
+        var c5 = BusyWatch.Columns("Defender's full scan ran for 41 min, started by hand or by a program");
+        Check(c5 == ("Defender's full scan: 41 min", "started by hand or by a program"), $"table cells for a scan: {c5}");
+        var c6 = BusyWatch.Columns("Busy without a game for 1 h 5 min (CPU 30%, GPU 1%). No single program stood out");
+        Check(c6 == ("No game: 1 h 5 min, CPU 30%", "no single program"), $"table cells when no program stood out: {c6}");
+
+        // Defender's scans from this PC's own log (read only).
+        var scans = new List<string>();
+        WindowsProblems.ReadDefenderScans(DateTime.Now.AddDays(-30), (t, k, text) => scans.Add($"{t:yyyy-MM-dd HH:mm} [{k}] {text}"));
+        foreach (var s in scans) Console.WriteLine("  " + s);
+        Console.WriteLine(ok ? "PASS: all busy checks" : "FAIL");
+        return ok ? 0 : 1;
+    }
+
+    /// <summary>What "what was busy" costs: a process snapshot, comparing two, and a per-program GPU reading.</summary>
+    public static int BusyBench()
+    {
+        using var me = Process.GetCurrentProcess();
+        double CpuMs() { me.Refresh(); return me.TotalProcessorTime.TotalMilliseconds; }
+        var first = ProcessSnapshot.Take();
+        for (int i = 0; i < 20; i++) first = ProcessSnapshot.Take(first); // warm-up
+        long alloc0 = GC.GetAllocatedBytesForCurrentThread();
+        double c0 = CpuMs();
+        var sw = Stopwatch.StartNew();
+        const int n = 500;
+        var snap = first;
+        for (int i = 0; i < n; i++) snap = ProcessSnapshot.Take(snap);
+        double wallMs = sw.Elapsed.TotalMilliseconds / n, cpuMs = (CpuMs() - c0) / n;
+        long alloc = (GC.GetAllocatedBytesForCurrentThread() - alloc0) / n;
+        Console.WriteLine(FormattableString.Invariant($"Process snapshot: {snap.Processes.Count} processes, {wallMs:0.000} ms wall, {cpuMs:0.000} ms CPU, {alloc / 1024.0:0} KB allocated each"));
+        sw.Restart();
+        for (int i = 0; i < n; i++) _ = snap.Since(first);
+        Console.WriteLine(FormattableString.Invariant($"Comparing two snapshots: {sw.Elapsed.TotalMilliseconds / n:0.000} ms"));
+        double desktop = (wallMs + sw.Elapsed.TotalMilliseconds / n) / 60_000 * 100, game = (wallMs + sw.Elapsed.TotalMilliseconds / n) / 10_000 * 100;
+        Console.WriteLine(FormattableString.Invariant($"=> desktop (one a minute): {desktop:0.0000}% of one CPU thread; in a game (one every 10 s): {game:0.0000}%"));
+
+        for (int i = 0; i < 3; i++)
+        {
+            double g0 = CpuMs();
+            sw.Restart();
+            var list = GpuPrograms.Sample();
+            double gCpu = CpuMs() - g0;
+            Console.WriteLine(FormattableString.Invariant($"GPU per program #{i + 1}: {sw.ElapsedMilliseconds} ms wall (1000 of it waiting), {gCpu:0} ms CPU; busiest: {string.Join(", ", list.Take(3).Select(x => $"{x.Name} {x.Percent:0.#}%"))}"));
+        }
+        GC.Collect();
+        Console.WriteLine(FormattableString.Invariant($"Process memory now: {me.PrivateMemorySize64 / 1e6:0.0} MB private"));
+        return 0;
+    }
+
     /// <summary>Runs the sampler and recorder as the tray would (desktop, then a pretend game) and reports the cost.</summary>
-    public static int Bench(int seconds)
+    public static int Bench(int seconds, bool busy = true)
     {
         string dir = Path.Combine(Path.GetTempPath(), $"geartray-history-bench-{Environment.ProcessId}");
-        var cfg = new HistorySettings();
+        var cfg = new HistorySettings { BusyPrograms = busy };
+        Console.WriteLine($"What was busy: {(busy ? "on" : "off")}");
         var history = new History(dir, () => cfg, () => [], _ => false);
         GameSession? game = null;
         var sampler = new PcSampler(() => game, playing => new SamplerNeeds(Stats: true, Fps: false));

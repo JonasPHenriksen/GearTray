@@ -25,6 +25,8 @@ internal sealed class InsightsTab : SettingsTab
     private readonly CheckBox _hardwareOn = Check("Hardware list and disk health (once a day)");
     private readonly CheckBox _windowsOn = Check("Problems Windows reports: crashes, shutdowns, hardware and driver errors, Defender alerts (hourly)");
     private readonly CheckBox _framesOn = Check("Every frame's time in games, for finding stutter (about 4 MB per hour of play at 240 FPS)");
+    private readonly CheckBox _busyOn = Check("What was busy: the busiest programs, only while the PC is busy without a game or a game stutters");
+    private readonly TextTable _busyTable = new();
     private readonly Label _cost = new() { AutoSize = true, MaximumSize = new Size(580, 0), Margin = new Padding(3, 4, 3, 4) };
 
     private readonly NumericUpDown _compress = new() { Minimum = 0, Maximum = 365, Width = 60 };
@@ -73,6 +75,14 @@ internal sealed class InsightsTab : SettingsTab
         _problems.EmptyText = "None. Unexpected shutdowns, blue screens, crashes, hardware and driver errors, and threats Defender finds would show here.";
         problems.Span(_problems);
 
+        var busy = AddSection("busy", "What was busy (last 30 days)");
+        _busyTable.Columns([120, 210, 300], "When", "What", "Busiest");
+        _busyTable.EmptyText = "Nothing yet. When the PC is busy without a game for 2 minutes or more, or a game stutters, " +
+                               "the busiest programs show here.";
+        busy.Span(_busyTable);
+        busy.Note("Program names only, and only at these moments; Defender's longer scans are listed too. Shares are of the whole " +
+                  "CPU, as Task Manager shows them: one program using one of 16 threads fully is about 6%. Hitches are frames over 50 ms.");
+
         var pc = AddSection("pc", "This PC");
         _pc.Columns([170, 460]);
         _pc.EmptyText = "The hardware list is made a few minutes after GearTray starts, then once a day.";
@@ -90,9 +100,9 @@ internal sealed class InsightsTab : SettingsTab
 
         var rec = AddSection("recording", "Recording");
         rec.Span(_enabled);
-        foreach (var c in new[] { _perf, _net, _sessionsOn, _batteriesOn, _eventsOn, _hardwareOn, _windowsOn, _framesOn }) rec.Span(c);
-        rec.Note("Never recorded: key presses, mouse or controller input, window titles, which programs you use besides games, " +
-                 "music or video, the screen, sound, serial numbers, network addresses or your weather place.");
+        foreach (var c in new[] { _perf, _net, _sessionsOn, _batteriesOn, _eventsOn, _hardwareOn, _windowsOn, _busyOn, _framesOn }) rec.Span(c);
+        rec.Note("Never recorded: key presses, mouse or controller input, window titles, which programs you use (beyond what was busy, " +
+                 "above), music or video, the screen, sound, serial numbers, network addresses or your weather place.");
         rec.Span(_cost);
         Bind();
 
@@ -117,6 +127,7 @@ internal sealed class InsightsTab : SettingsTab
         _enabled.Checked = h.Enabled;
         _perf.Checked = h.Performance; _net.Checked = h.Network; _sessionsOn.Checked = h.Sessions; _batteriesOn.Checked = h.Batteries;
         _eventsOn.Checked = h.Events; _hardwareOn.Checked = h.Hardware; _windowsOn.Checked = h.WindowsProblems; _framesOn.Checked = h.FrameTimes;
+        _busyOn.Checked = h.BusyPrograms;
         _compress.Value = Math.Clamp(h.CompressAfterDays, 0, 365);
         _keepDetail.Value = Math.Clamp(h.KeepDetailDays, 0, 3650);
         _keepFrames.Value = Math.Clamp(h.KeepFrameTimesDays, 0, 365);
@@ -126,6 +137,7 @@ internal sealed class InsightsTab : SettingsTab
         void On(CheckBox c, Action<bool> set) => c.CheckedChanged += (_, _) => { set(c.Checked); Save(); };
         On(_perf, v => h.Performance = v); On(_net, v => h.Network = v); On(_sessionsOn, v => h.Sessions = v); On(_batteriesOn, v => h.Batteries = v);
         On(_eventsOn, v => h.Events = v); On(_hardwareOn, v => h.Hardware = v); On(_windowsOn, v => h.WindowsProblems = v); On(_framesOn, v => h.FrameTimes = v);
+        On(_busyOn, v => h.BusyPrograms = v);
         _compress.ValueChanged += (_, _) => { h.CompressAfterDays = (int)_compress.Value; Save(); };
         _keepDetail.ValueChanged += (_, _) => { h.KeepDetailDays = (int)_keepDetail.Value; Save(); };
         _keepFrames.ValueChanged += (_, _) => { h.KeepFrameTimesDays = (int)_keepFrames.Value; Save(); };
@@ -135,7 +147,7 @@ internal sealed class InsightsTab : SettingsTab
 
     private void EnableParts()
     {
-        foreach (var c in new[] { _perf, _net, _sessionsOn, _batteriesOn, _eventsOn, _hardwareOn, _windowsOn, _framesOn }) c.Enabled = _enabled.Checked;
+        foreach (var c in new[] { _perf, _net, _sessionsOn, _batteriesOn, _eventsOn, _hardwareOn, _windowsOn, _busyOn, _framesOn }) c.Enabled = _enabled.Checked;
     }
 
     // ---------- loading ----------
@@ -239,6 +251,9 @@ internal sealed class InsightsTab : SettingsTab
         var problems = d.Events.Where(e => e.Time >= now.AddDays(-30) && IsProblem(e)).OrderByDescending(e => e.Time).Take(8).ToList();
         _problems.SetRows(problems.Select(e => new[] { When(e.Time), e.Text }).ToList());
         for (int i = 0; i < problems.Count; i++) if (problems[i].Kind is "shutdown" or "crash" or "hardware" or "security") _problems.Tint(i, 1, InsightColors.Warn);
+
+        var busy = d.Events.Where(e => e.Time >= now.AddDays(-30) && e.Kind is "busy" or "background").OrderByDescending(e => e.Time).Take(10).ToList();
+        _busyTable.SetRows(busy.Select(e => BusyWatch.Columns(e.Text) is var (what, top) ? new[] { When(e.Time), what, top } : []).ToList());
 
         ShowPc(d);
         var changes = d.Events.Where(e => e.Kind == "change").OrderByDescending(e => e.Time).Take(6).ToList();

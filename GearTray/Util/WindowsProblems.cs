@@ -170,6 +170,69 @@ public static class WindowsProblems
         return newest;
     }
 
+    /// <summary>Scans shorter than this aren't written: the daily quick scan takes about 35 seconds.</summary>
+    public static readonly TimeSpan MinScan = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Microsoft Defender's scans of a minute or longer, as "background" events at the time they started: which scan,
+    /// how long, what started it, and whether it was stopped early. Calls write(start, "background", text), oldest first;
+    /// returns the newest time seen (or since).
+    /// </summary>
+    public static DateTime ReadDefenderScans(DateTime since, Action<DateTime, string, string> write)
+    {
+        var started = new Dictionary<string, (DateTime Time, string Trigger)>(StringComparer.OrdinalIgnoreCase);
+        var found = new List<(DateTime Start, string Text)>();
+        var newest = since;
+        string utc = since.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+        var query = new EventLogQuery(DefenderLog, PathType.LogName,
+            $"*[System[TimeCreated[@SystemTime>'{utc}'] and (EventID=1000 or EventID=1001 or EventID=1002)]]");
+        try
+        {
+            using var reader = new EventLogReader(query);
+            for (var e = reader.ReadEvent(); e is not null; e = reader.ReadEvent())
+                using (e)
+                {
+                    if (e.TimeCreated is not DateTime t) continue;
+                    if (t > newest) newest = t;
+                    var d = Data(e);
+                    string id = d.GetValueOrDefault("Scan ID") ?? "";
+                    if (e.Id == 1000) { started[id] = (t, d.GetValueOrDefault("Scan Trigger") ?? ""); continue; }
+                    TimeSpan length;
+                    DateTime start;
+                    string trigger = "";
+                    if (started.TryGetValue(id, out var s)) { start = s.Time; length = t - s.Time; trigger = s.Trigger; }
+                    else
+                    {
+                        // Started before since: the finished scan says how long it took (a stopped one doesn't).
+                        int Num(string k) => int.TryParse(d.GetValueOrDefault(k), out int v) ? v : 0;
+                        length = new TimeSpan(Num("Scan Time Hours"), Num("Scan Time Minutes"), Num("Scan Time Seconds"));
+                        start = t - length;
+                    }
+                    if (length < MinScan) continue;
+                    string scan = (d.GetValueOrDefault("Scan Parameters") ?? "").ToLowerInvariant() switch
+                    {
+                        "full scan" => "full scan",
+                        "quick scan" => "quick scan",
+                        "custom scan" => "scan of chosen files",
+                        var other => other.Length > 0 ? other : "scan",
+                    };
+                    string why = trigger.ToLowerInvariant() switch
+                    {
+                        "" => "",
+                        "on demand" => ", started by hand or by a program",
+                        "scheduled maintenance" or "scheduled" => ", scheduled",
+                        var other => $", started by: {other}",
+                    };
+                    string how = e.Id == 1001 ? "ran for" : "was stopped after";
+                    found.Add((start, $"Defender's {scan} {how} {History.Duration(length)}{why}"));
+                }
+        }
+        catch (EventLogNotFoundException) { return since; }
+        catch (Exception ex) { Log.Warn($"Windows event log (Defender scans): {ex.Message}"); }
+        foreach (var (start, text) in found.OrderBy(f => f.Start)) write(start, "background", text);
+        return newest;
+    }
+
     /// <summary>
     /// Whether a security event is something to look at (a threat, protection off, an exclusion added…) rather than good
     /// news (an exclusion removed).

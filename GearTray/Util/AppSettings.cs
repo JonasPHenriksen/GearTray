@@ -95,6 +95,11 @@ public sealed class HistorySettings
     public bool WindowsProblems { get; set; } = true;
     /// <summary>Every frame's time in games, one file per session (about 3 MB an hour at 240 fps).</summary>
     public bool FrameTimes { get; set; }
+    /// <summary>
+    /// "What was busy": only while the PC is busy without a game, or a game stutters, the three busiest programs by name
+    /// (never paths, command lines or window titles), as "busy" events. Nothing while the PC is quiet.
+    /// </summary>
+    public bool BusyPrograms { get; set; } = true;
 
     /// <summary>Compress finished files older than this many days; 0 = never.</summary>
     public int CompressAfterDays { get; set; } = 7;

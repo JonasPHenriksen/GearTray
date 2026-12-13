@@ -13,8 +13,9 @@ namespace GearTray.Util;
 /// minute becomes one row of averages and maxima), by the tray (batteries, devices, sleep and wake) and by an hourly
 /// upkeep on a low-priority thread (Windows' problem reports, the hardware list and disks once a day, summaries,
 /// compression and cleanup). Rows are kept in memory and written every 30 seconds, so the disk is touched rarely.
-/// Never records key presses, input of any kind, window titles, non-game programs, media, the screen, sound, serial
-/// numbers, network addresses or places.
+/// Never records key presses, input of any kind, window titles, which programs are used, media, the screen, sound,
+/// serial numbers, network addresses or places. Program names appear only in "busy" events (BusyWatch): the busiest
+/// few while the PC is busy without a game or a game stutters.
 /// </summary>
 public sealed class History : IDisposable
 {
@@ -46,6 +47,8 @@ public sealed class History : IDisposable
     private readonly List<float> _frames = [];
     private System.Threading.Timer? _upkeep;
     private int _upkeepBusy;
+    private readonly BusyWatch _busy;
+    private bool _busyOn;
 
     /// <param name="devices">The peripherals, for the hardware list (read on the upkeep thread; only names and details).</param>
     /// <param name="isGame">Whether a program path is a game: only games' crashes are recorded.</param>
@@ -55,7 +58,12 @@ public sealed class History : IDisposable
         _settings = settings;
         _devices = devices;
         _isGame = isGame;
+        _busy = new BusyWatch((time, text) => { lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, "busy", text)); },
+            () => FpsCounter.SessionFrames()?.Hitches);
     }
+
+    /// <summary>The "what was busy" watcher (for the cost measurement).</summary>
+    internal BusyWatch Busy => _busy;
 
     /// <summary>Begin: the README, a "GearTray started" event, and the upkeep (first after 2 minutes, then hourly).</summary>
     public void Start()
@@ -103,6 +111,9 @@ public sealed class History : IDisposable
                 }
             }
         }
+        // Outside _gate: the watcher has its own lock and takes _gate when it writes.
+        if (cfg.BusyPrograms) { _busyOn = true; _busy.OnSample(s); }
+        else if (_busyOn) { _busyOn = false; _busy.Finish(); }
         if (DateTime.UtcNow - _flushedAt > TimeSpan.FromSeconds(30)) Flush();
     }
 
@@ -390,6 +401,7 @@ public sealed class History : IDisposable
     {
         public DateTime? EventsUntil { get; set; }
         public DateTime? SecurityUntil { get; set; }
+        public DateTime? ScansUntil { get; set; }
         public DateTime? LastDaily { get; set; }
         public DateTime? SummarizedUntil { get; set; }
     }
@@ -429,6 +441,14 @@ public sealed class History : IDisposable
             }, _isGame);
             // Defender's findings have their own mark, so the first run after they were added also looks back 30 days.
             state.SecurityUntil = WindowsProblems.ReadDefender(state.SecurityUntil ?? DateTime.Now.AddDays(-30), (time, kind, text) =>
+            {
+                lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
+            });
+        }
+        if (cfg.BusyPrograms)
+        {
+            // Defender's longer scans, part of "what was busy" (they explain a busy CPU with no program to blame).
+            state.ScansUntil = WindowsProblems.ReadDefenderScans(state.ScansUntil ?? DateTime.Now.AddDays(-30), (time, kind, text) =>
             {
                 lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
             });
@@ -895,6 +915,7 @@ public sealed class History : IDisposable
         _stopped = true;
         _upkeep?.Dispose();
         _upkeep = null;
+        if (_busyOn) _busy.Finish();
         lock (_gate)
         {
             EndMinute();
@@ -934,6 +955,10 @@ public sealed class History : IDisposable
                                 and security: what Microsoft Defender found (threat, severity, file) and did about it, files
                                 restored from its quarantine, protection switched off, and files, folders or programs it
                                 was told to skip (exclusions added or removed).
+                                busy: what was busy, only when the PC was busy without a game (CPU over 20% or GPU over 30%
+                                for 2 minutes or more) or a game stuttered (3 or more frames over 50 ms within 10 s): the
+                                three busiest programs by name with their share of the whole CPU (and GPU), and in games
+                                the game's own share. background: Microsoft Defender's scans of a minute or longer.
         batteries-YYYY-MM.csv   Battery level of the mouse, headset, spare battery and controller, when it changes.
         disks.csv               Once a day per disk: size, free space, temperature, NVMe wear and spare, media errors,
                                 power-on hours, unsafe shutdowns.
@@ -944,7 +969,8 @@ public sealed class History : IDisposable
         open.json               Only while GearTray runs (updated every 30 s): if it's still there at the next start,
                                 the run ended unexpectedly; the game session in progress is then kept from it.
 
-        Never recorded: key presses, mouse or controller input, window titles, which (non-game) programs run, music or
-        video, the screen, sound, serial numbers, network addresses, the weather place.
+        Never recorded: key presses, mouse or controller input, window titles, which programs you use (program names
+        appear only in busy events, and only by name), music or video, the screen, sound, serial numbers, network
+        addresses, the weather place.
         """;
 }
