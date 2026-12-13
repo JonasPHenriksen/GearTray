@@ -112,12 +112,45 @@ there describes every column):
   version, memory modules and speed, GPU, driver and PCIe lanes, monitors,
   disks, peripherals and firmware) with what changed, and **disk health**
   (temperature, NVMe wear, spare, media errors, power-on hours).
+- **What was busy**, only at the moments that need explaining: the PC busy
+  without a game (CPU over 20% or GPU over 30% for 2 minutes or more), a game
+  stuttering (3 or more frames over 50 ms within 10 seconds), or the memory
+  nearly full (90% for 2 minutes or more). Each moment gets one line with the
+  three programs responsible, by name only. Also Microsoft Defender's scans of
+  a minute or longer.
+- **Programs that start by themselves** (checked hourly): what's new or gone
+  in the Run keys, startup folders, the logon shell, scheduled tasks, and
+  services and drivers that start automatically. This is how most software,
+  and most malware, keeps itself running. Version and hash changes (a driver
+  or Defender update) don't count as new.
 - Optionally **every frame's time** in games, for finding stutter.
 
 Never recorded: key presses, mouse or controller input, window titles, which
-programs are used besides games, music or video, the screen, sound, serial
-numbers, network addresses or the weather place. Each part can be switched off
-on the tab, and so can the whole history.
+programs you use or for how long (program names appear only in the "what was
+busy" lines above), music or video, the screen, sound, serial numbers, network
+addresses or the weather place. Each part can be switched off on the tab, and
+so can the whole history.
+
+### What the history still can't tell
+
+Left out on purpose, for cost or privacy (decided 2026-12-13):
+
+- **Which program used the network.** Upload and download are recorded for the
+  whole PC only, so an upload with no program to blame is the biggest
+  remaining blind spot for malware. Attributing traffic per program needs
+  Windows' kernel network tracing (ETW) running all the time, which is too
+  heavy for a tray app.
+- **Which program used the disk.** Same reason: per-program disk I/O needs the
+  same tracing, and the disk counters say nothing about who.
+- **Stutter that isn't caused by load**, like a driver holding up the system
+  (DPC/interrupt latency) or shader compilation inside the game. The stutter
+  line then says "nothing else was busy". That's a useful clue, but not an
+  answer. Measuring driver latency also needs kernel tracing.
+- **Other places programs can start from**: browser extensions, Office
+  add-ins, WMI event subscriptions, shell extensions, AppInit DLLs and image
+  hijacks. They're rarer and slower to read; Defender watches most of them.
+- **How long each program is used.** Never: that's activity tracking, not
+  diagnostics.
 
 It costs well under a millisecond a second: one shared reading feeds both the
 base-station screen and the history, the network adapters are listed only when
@@ -261,7 +294,10 @@ whole test run).
 --weather PLACE                      look a place up and print its weather now (Open-Meteo)
 --screenshot DIR [--history HDIR]    render each settings tab to a PNG (the Insights tab from the history in HDIR)
 --history-sample DIR                 write a made-up history (with this PC's real hardware list) for previews
---history-bench SECONDS              what recording the history costs: each reading's parts, CPU use, file sizes
+--history-bench SECONDS [nobusy]     what recording the history costs: each reading's parts, CPU use, file sizes
+--busy-test                          offline checks of "what was busy", memory nearly full and the startup list's rules
+--busy-bench                         what a process snapshot and a per-program GPU reading cost
+--startup-check                      the programs that start by themselves on this PC (run elevated), and a check of the diff
 --hardware                           the hardware list, disk health and the last 30 days of Windows' problem reports
 --endsession-test                    a pretend game session, then Windows' shutdown messages: is everything saved?
 ```

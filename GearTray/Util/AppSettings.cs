@@ -100,6 +100,8 @@ public sealed class HistorySettings
     /// (never paths, command lines or window titles), as "busy" events. Nothing while the PC is quiet.
     /// </summary>
     public bool BusyPrograms { get; set; } = true;
+    /// <summary>New and removed programs that start by themselves (Run keys, startup folders, tasks, services, drivers), hourly.</summary>
+    public bool Startup { get; set; } = true;
 
     /// <summary>Compress finished files older than this many days; 0 = never.</summary>
     public int CompressAfterDays { get; set; } = 7;

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.20.1 (2026-12-13)
+
+- **Memory nearly full** is part of "what was busy". When RAM use averages 90%
+  or more for 2 minutes or more, one event gives how long, the peak, and the
+  three programs holding the most memory at the peak, as Task Manager counts
+  it. It comes from the same process snapshot, so it costs nothing extra. On
+  this PC (64 GB, never above 19.8 GB in use) it's a safety net.
+- **Programs that start by themselves.** A new history setting, on by
+  default, checked hourly: the Run and RunOnce keys of the machine and every
+  account, startup folders, the logon shell, enabled scheduled tasks, and
+  services and drivers that start automatically. New and removed entries
+  become "startup" events, listed in a new table under "This PC". The first
+  check writes only the counts (here 194 tasks, 143 drivers, 74 services, 8 Run
+  key entries, 2 logon settings). Entries keep the program's path but not its
+  arguments, except for script hosts such as powershell.exe or rundll32.exe,
+  where the arguments are what runs. The user's folder is shown as
+  %USERPROFILE%. Version numbers, hashes and GUIDs are ignored when comparing,
+  so driver and Defender updates don't show as new. A part that can't be read
+  keeps its old list. More than 30 changes at once are counted rather than
+  listed. Cost: 29 ms an hour on the lowest-priority thread.
+- README: the history section now covers "what was busy" and the startup
+  check, and has a "What the history still can't tell" list (per-program
+  network and disk, driver latency, rarer startup places) with the reasons.
+
 ## 0.20.0 (2026-12-13)
 
 - **What was busy.** A new history setting, on by default: when the PC is

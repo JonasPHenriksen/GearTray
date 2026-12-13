@@ -445,6 +445,14 @@ public sealed class History : IDisposable
                 lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
             });
         }
+        if (cfg.Startup)
+        {
+            // New programs that start by themselves, against the list in startup.json (the first run only lists them).
+            StartupPrograms.Check(Path.Combine(Directory, "startup.json"), (time, kind, text) =>
+            {
+                lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
+            });
+        }
         if (cfg.BusyPrograms)
         {
             // Defender's longer scans, part of "what was busy" (they explain a busy CPU with no program to blame).
@@ -958,7 +966,12 @@ public sealed class History : IDisposable
                                 busy: what was busy, only when the PC was busy without a game (CPU over 20% or GPU over 30%
                                 for 2 minutes or more) or a game stuttered (3 or more frames over 50 ms within 10 s): the
                                 three busiest programs by name with their share of the whole CPU (and GPU), and in games
-                                the game's own share. background: Microsoft Defender's scans of a minute or longer.
+                                the game's own share; and memory nearly full (90% or more for 2 minutes or more) with
+                                the three programs holding the most at its peak. background: Microsoft Defender's scans
+                                of a minute or longer. startup (checked hourly): a program that now starts by itself, or
+                                no longer does: Run keys, startup folders, the logon shell, enabled scheduled tasks,
+                                services and drivers that start automatically; the program's path (with arguments only
+                                for script hosts like powershell.exe or rundll32.exe). The first check lists only counts.
         batteries-YYYY-MM.csv   Battery level of the mouse, headset, spare battery and controller, when it changes.
         disks.csv               Once a day per disk: size, free space, temperature, NVMe wear and spare, media errors,
                                 power-on hours, unsafe shutdowns.
@@ -966,6 +979,7 @@ public sealed class History : IDisposable
                                 and driver, monitors, disks, Windows build, peripherals and firmware). Changes go to events.
         frametimes/             Only if switched on: one file per game session, every frame's time in ms.
         state.json              GearTray's own bookkeeping.
+        startup.json            The programs that started by themselves at the last check (to see what's new).
         open.json               Only while GearTray runs (updated every 30 s): if it's still there at the next start,
                                 the run ended unexpectedly; the game session in progress is then kept from it.
 

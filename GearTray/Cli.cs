@@ -40,7 +40,7 @@ internal static class Cli
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--fps-watch", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
-         "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench"];
+         "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -165,6 +165,8 @@ internal static class Cli
                     return HistorySample.BusyTest();
                 case "--busy-bench":
                     return HistorySample.BusyBench();
+                case "--startup-check":
+                    return HistorySample.StartupCheck();
                 case "--endsession-test":
                     return HistorySample.EndSessionTest();
                 case "--history-gaps-test":

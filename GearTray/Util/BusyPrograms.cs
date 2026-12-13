@@ -5,8 +5,8 @@ using GearTray.Input;
 namespace GearTray.Util;
 
 /// <summary>
-/// Every running program's CPU time at one moment, from one NtQuerySystemInformation call (what Task Manager reads):
-/// program names only (MsMpEng.exe), never paths, command lines or window titles. About a millisecond.
+/// Every running program's CPU time and memory at one moment, from one NtQuerySystemInformation call (what Task
+/// Manager reads): program names only (MsMpEng.exe), never paths, command lines or window titles. About a millisecond.
 /// </summary>
 public sealed unsafe class ProcessSnapshot
 {
@@ -20,13 +20,16 @@ public sealed unsafe class ProcessSnapshot
 
     /// <summary>When it was taken (Stopwatch ticks).</summary>
     public long Stamp { get; private init; }
-    /// <summary>Per process (id and start time, so a reused id is another process): its name and CPU time (100 ns).</summary>
-    public Dictionary<(uint Pid, long Created), (string Name, long Cpu)> Processes { get; private init; } = [];
+    /// <summary>
+    /// Per process (id and start time, so a reused id is another process): its name, CPU time (100 ns) and memory
+    /// (private working set in bytes: Task Manager's Memory column).
+    /// </summary>
+    public Dictionary<(uint Pid, long Created), (string Name, long Cpu, long Memory)> Processes { get; private init; } = [];
 
     /// <summary>Takes a snapshot; names are reused from the previous one, so a minute's snapshot makes few new strings.</summary>
     public static ProcessSnapshot Take(ProcessSnapshot? previous = null)
     {
-        var list = new Dictionary<(uint, long), (string, long)>(previous?.Processes.Count ?? 400);
+        var list = new Dictionary<(uint, long), (string, long, long)>(previous?.Processes.Count ?? 400);
         lock (BufferGate)
         {
             if (_buffer == null) { _bufferSize = 1 << 20; _buffer = NativeMemory.Alloc((nuint)_bufferSize); }
@@ -39,8 +42,8 @@ public sealed unsafe class ProcessSnapshot
             }
             long stamp = Stopwatch.GetTimestamp();
             if (status < 0) return new ProcessSnapshot { Stamp = stamp, Processes = list };
-            // SYSTEM_PROCESS_INFORMATION (x64): NextEntryOffset 0, CreateTime 32, UserTime 40, KernelTime 48,
-            // ImageName (UNICODE_STRING: Length 56, Buffer 64), UniqueProcessId 80.
+            // SYSTEM_PROCESS_INFORMATION (x64): NextEntryOffset 0, WorkingSetPrivateSize 8, CreateTime 32, UserTime 40,
+            // KernelTime 48, ImageName (UNICODE_STRING: Length 56, Buffer 64), UniqueProcessId 80.
             byte* p = (byte*)_buffer;
             while (true)
             {
@@ -58,7 +61,7 @@ public sealed unsafe class ProcessSnapshot
                         char* chars = *(char**)(p + 64);
                         name = bytes > 0 && chars != null ? new string(chars, 0, bytes / 2) : pid == 4 ? "System" : $"process {pid}";
                     }
-                    list[(pid, created)] = (name, cpu);
+                    list[(pid, created)] = (name, cpu, *(long*)(p + 8));
                 }
                 if (next == 0) break;
                 p += next;
@@ -76,7 +79,7 @@ public sealed unsafe class ProcessSnapshot
     {
         var byName = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         long game = 0;
-        foreach (var (key, (name, cpu)) in Processes)
+        foreach (var (key, (name, cpu, _)) in Processes)
         {
             long used = from.Processes.TryGetValue(key, out var before) ? cpu - before.Cpu : cpu;
             if (used <= 0) continue;
@@ -86,6 +89,11 @@ public sealed unsafe class ProcessSnapshot
         long wall = (long)((Stamp - from.Stamp) * (1e7 / Stopwatch.Frequency));
         return (byName, game, wall);
     }
+
+    /// <summary>The programs holding the most memory (several processes of one program added up), most first.</summary>
+    public List<(string Name, long Bytes)> TopMemory(int count) =>
+        Processes.Values.GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(g => (g.Key, g.Sum(p => p.Memory))).OrderByDescending(x => x.Item2).Take(count).ToList();
 }
 
 /// <summary>
@@ -149,7 +157,8 @@ public static unsafe class GpuPrograms
 /// "What was busy": when the PC is busy without a game (CPU or GPU on average over DesktopCpu/DesktopGpu % for two
 /// minutes or more in a row) or a game stutters (HitchesPerWindow or more frames over 50 ms within 10 seconds), it
 /// writes one "busy" event for the whole stretch with the three busiest programs by name and their share of the CPU
-/// (and of the GPU when that was the busy part). Nothing is written while the PC is quiet. The cost is one process
+/// (and of the GPU when that was the busy part). Memory nearly full (FullRam % for MinFull or longer) is one event
+/// too, with the three programs holding the most at its peak. Nothing is written while the PC is quiet. The cost is one process
 /// snapshot a minute on the desktop and one every 10 seconds in a game that FPS can be counted for (about a
 /// millisecond each), plus a one-second GPU reading per minute only while the GPU is busy without a game.
 /// Fed from the sampler's thread once a second; Finish (any thread) closes what's open.
@@ -176,6 +185,20 @@ public sealed class BusyWatch
     // The busy stretch so far (null: none open).
     private Stretch? _stretch;
     private int _gameEvents;
+
+    // Memory nearly full: RAM in use on average over a window at or above FullRam %, for MinFull or longer. It carries
+    // on across a game starting or ending (only sleep or stopping ends it) and names the programs at its peak.
+    public const double FullRam = 90;
+    public static readonly TimeSpan MinFull = TimeSpan.FromMinutes(2);
+    private double _ramSum, _ramTotal;
+    private MemoryStretch? _memory;
+
+    private sealed class MemoryStretch
+    {
+        public DateTime From, To;
+        public double Peak, TotalGb;
+        public List<(string Name, long Bytes)> Top = [];
+    }
 
     private sealed class Stretch
     {
@@ -211,6 +234,7 @@ public sealed class BusyWatch
             {
                 // Desktop ↔ game, another game, or the PC slept: close what's open and start measuring afresh.
                 CloseStretch();
+                if (gap) CloseMemory();
                 if (inGame && s.Game!.Pid != _game?.Pid) _gameEvents = 0;
                 _inGame = inGame;
                 _game = s.Game;
@@ -227,6 +251,7 @@ public sealed class BusyWatch
             {
                 _cpuSum += st.Cpu;
                 _gpuSum += st.Gpu ?? 0;
+                if (st.RamTotalGb > 0) { _ramSum += 100 * st.RamUsedGb / st.RamTotalGb; _ramTotal = st.RamTotalGb; }
                 _samples++;
             }
         }
@@ -243,6 +268,7 @@ public sealed class BusyWatch
                 EndWindow(now, _lastSample, final: true);
             }
             CloseStretch();
+            CloseMemory();
             _inGame = null;
             _game = null;
             _at = null;
@@ -261,7 +287,7 @@ public sealed class BusyWatch
     private void StartWindow(DateTime t, ProcessSnapshot snap)
     {
         _windowStart = _inGame == true ? t : Minute(t);
-        _cpuSum = _gpuSum = 0;
+        _cpuSum = _gpuSum = _ramSum = 0;
         _samples = 0;
         _hitchesAtStart = _inGame == true ? _hitches() : null;
         _at = snap;
@@ -271,6 +297,14 @@ public sealed class BusyWatch
     {
         if (_at is null) return;
         double cpu = _samples > 0 ? _cpuSum / _samples : 0, gpu = _samples > 0 ? _gpuSum / _samples : 0;
+        double ram = _samples > 0 ? _ramSum / _samples : 0;
+        if (ram >= FullRam)
+        {
+            var m = _memory ??= new MemoryStretch { From = _windowStart };
+            m.To = end;
+            if (ram > m.Peak) { m.Peak = ram; m.TotalGb = _ramTotal; m.Top = now.TopMemory(3); }
+        }
+        else if (!final) CloseMemory();
         int hitches = 0;
         bool busy;
         if (_inGame == true)
@@ -312,6 +346,16 @@ public sealed class BusyWatch
         }
     }
 
+    private void CloseMemory()
+    {
+        var m = _memory;
+        _memory = null;
+        if (m is null || m.To - m.From < MinFull) return;
+        string top = string.Join(", ", m.Top.Select(t => $"{t.Name} {t.Bytes / (double)(1L << 30):0.0} GB"));
+        _write(m.From, $"Memory nearly full for {History.Duration(m.To - m.From)} (up to {m.Peak:0}% of {m.TotalGb:0} GB). " +
+                       (top.Length > 0 ? "Most memory: " + top : "No program list"));
+    }
+
     private void CloseStretch()
     {
         var st = _stretch;
@@ -351,6 +395,8 @@ public sealed class BusyWatch
     private static readonly System.Text.RegularExpressions.Regex GameText = new(
         @"^(?<game>.+) stuttered: (?<n>\d+) frames over 50 ms in (?<len>.+?)\. (?:Busy besides the game: (?<top>.+) \(all others together (?<others>[\d.]+%)\)" +
         @"|Nothing else was busy \(all others together (?<others>[\d.]+%)\)); the game itself (?<self>[\d.]+%)$");
+    private static readonly System.Text.RegularExpressions.Regex MemoryText = new(
+        @"^Memory nearly full for (?<len>.+?) \(up to (?<pct>\d+)% of (?<total>\d+) GB\)\. (?:Most memory: (?<top>.+)|No program list)$");
     private static readonly System.Text.RegularExpressions.Regex ScanText = new(
         @"^Defender's (?<scan>.+?) (?<how>ran for|was stopped after) (?<len>.+?)(?:, (?<why>.+))?$");
 
@@ -372,6 +418,8 @@ public sealed class BusyWatch
                          (g.Groups["top"].Success ? $"{g.Groups["top"].Value}" : $"nothing else ({g.Groups["others"].Value})");
             return (what, top);
         }
+        if (MemoryText.Match(text) is { Success: true } mem)
+            return ($"Memory full: {mem.Groups["len"].Value}, up to {mem.Groups["pct"].Value}%", mem.Groups["top"].Success ? mem.Groups["top"].Value : "");
         if (ScanText.Match(text) is { Success: true } s)
         {
             string stopped = s.Groups["how"].Value == "ran for" ? "" : " (stopped)";

@@ -96,6 +96,10 @@ internal static class HistorySample
             (now.AddDays(-1).AddHours(-3), "busy", "RESIDENT EVIL 2  BIOHAZARD RE2 stuttered: 6 frames over 50 ms in 20 s. Busy besides the game: " +
                                                     "steamwebhelper.exe 4.2%, Discord.exe 1.1%, dwm.exe 0.9% (all others together 7.5%); the game itself 31%"),
             (now.AddDays(-2).AddHours(-6), "busy", "Busy without a game for 6 min (CPU 24%, GPU 41%). Busiest: steam.exe 18%, steamwebhelper.exe 3.0%. On the GPU: wallpaper64.exe 38%"),
+            (now.AddDays(-3).AddHours(-2), "busy", "Memory nearly full for 14 min (up to 93% of 64 GB). Most memory: SkyrimSE.exe 21.4 GB, firefox.exe 9.8 GB, ModOrganizer.exe 3.1 GB"),
+            (now.AddDays(-6), "startup", "Programs that start by themselves, listed for the first time: 143 drivers, 74 services, 188 scheduled tasks, 7 Run key entries, 2 logon settings. New ones are noted from now on"),
+            (now.AddDays(-1).AddHours(-5), "startup", @"Starts by itself now: the scheduled task \Opera scheduled Autoupdate 1765432100: %USERPROFILE%\AppData\Local\Programs\Opera\opera_autoupdate.exe"),
+            (now.AddHours(-7), "startup", @"Starts by itself now: the Run key entry Updater (you): powershell.exe -w hidden -enc SQBFAFgA…"),
         };
         foreach (var g in events.GroupBy(e => e.Item1.ToString("yyyy-MM")))
             File.WriteAllLines(Path.Combine(dir, $"events-{g.Key}.csv"), [History.EventHeader, .. g.OrderBy(e => e.Item1).Select(e => Csv.Line(e.Item1, e.Item2, e.Item3))]);
@@ -330,6 +334,29 @@ internal static class HistorySample
             Minutes(t0.AddHours(12), 3, 70, 1);
             watch.Finish();
             Check(written.Count == 1, "stopping writes a stretch that is still open");
+
+            // Memory nearly full: 30 of 32 GB for 3 minutes, with a quiet CPU.
+            written.Clear();
+            void MemoryMinutes(DateTime from, int count, double usedGb)
+            {
+                for (int m = 0; m < count; m++)
+                {
+                    for (int s = 0; s < 60; s++)
+                        watch.OnSample(new PcSample(from.AddMinutes(m).AddSeconds(s), new PcStatsInfo(3, usedGb, 32, 1, 50, 2, 16), null, null, null));
+                    Thread.Sleep(50);
+                }
+            }
+            var m0 = t0.AddHours(14);
+            MemoryMinutes(m0, 1, 8);
+            MemoryMinutes(m0.AddMinutes(1), 3, 30);
+            MemoryMinutes(m0.AddMinutes(4), 2, 8);
+            Console.WriteLine("  " + written.LastOrDefault().Text);
+            Check(written.Count == 1 && written[0].Time == m0.AddMinutes(1) && written[0].Text.StartsWith("Memory nearly full for 3 min (up to 94% of 32 GB). Most memory: "),
+                "3 minutes of nearly full memory are one event naming the programs");
+            written.Clear();
+            MemoryMinutes(m0.AddMinutes(10), 1, 30);
+            MemoryMinutes(m0.AddMinutes(11), 2, 8);
+            Check(written.Count == 0, "one minute of nearly full memory is not written");
         }
         finally { Volatile.Write(ref stop, true); }
 
@@ -346,12 +373,90 @@ internal static class HistorySample
         Check(c5 == ("Defender's full scan: 41 min", "started by hand or by a program"), $"table cells for a scan: {c5}");
         var c6 = BusyWatch.Columns("Busy without a game for 1 h 5 min (CPU 30%, GPU 1%). No single program stood out");
         Check(c6 == ("No game: 1 h 5 min, CPU 30%", "no single program"), $"table cells when no program stood out: {c6}");
+        var c7 = BusyWatch.Columns("Memory nearly full for 14 min (up to 93% of 64 GB). Most memory: SkyrimSE.exe 21.4 GB, firefox.exe 9.8 GB");
+        Check(c7 == ("Memory full: 14 min, up to 93%", "SkyrimSE.exe 21.4 GB, firefox.exe 9.8 GB"), $"table cells for full memory: {c7}");
+
+        // Programs that start by themselves: what's kept of a command, and what counts as new.
+        Check(StartupPrograms.Program("\"C:\\Program Files\\Steam\\steam.exe\" -silent") == @"C:\Program Files\Steam\steam.exe", "a quoted program loses its arguments");
+        Check(StartupPrograms.Program(@"C:\Windows\system32\svchost.exe -k netsvcs -p") == @"C:\Windows\system32\svchost.exe", "an unquoted program loses its arguments");
+        Check(StartupPrograms.Program(@"\SystemRoot\System32\drivers\PawnIO.sys") == @"\SystemRoot\System32\drivers\PawnIO.sys", "a driver's path is kept");
+        Check(StartupPrograms.Program(@"rundll32.exe C:\x\evil.dll,Start") == @"rundll32.exe C:\x\evil.dll,Start", "a script host keeps what it runs");
+        Check(StartupPrograms.Program(@"""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"" -w hidden -enc AAA") == @"""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"" -w hidden -enc AAA",
+            "powershell keeps its arguments");
+        var before = new List<StartupPrograms.Entry>
+        {
+            new("driver", "nvlddmkm", @"\SystemRoot\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_0a1b2c3d4e5f6a7b\nvlddmkm.sys"),
+            new("service", "WinDefend", @"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.25100.9-0\MsMpEng.exe"),
+            new("scheduled task", @"\Updater1", @"C:\u\up.exe"),
+        };
+        var after = new List<StartupPrograms.Entry>
+        {
+            new("driver", "nvlddmkm", @"\SystemRoot\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_9f8e7d6c5b4a3f2e\nvlddmkm.sys"),
+            new("service", "WinDefend", @"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26100.4-0\MsMpEng.exe"),
+            new("scheduled task", @"\Updater1", @"C:\u\up.exe"),
+            new("scheduled task", @"\Updater2", @"C:\u\up.exe"),
+            new("Run key entry", "Helper (you)", @"%USERPROFILE%\AppData\Roaming\helper.exe"),
+        };
+        var newOnes = StartupPrograms.Extra(after, before);
+        Check(newOnes.Select(e => e.Name).SequenceEqual(["\\Updater2", "Helper (you)"]), $"a driver or Defender update isn't new; a second updater and a Run entry are ({string.Join(", ", newOnes.Select(e => e.Name))})");
+        Check(StartupPrograms.Extra(before, after).Count == 0, "nothing is gone");
 
         // Defender's scans from this PC's own log (read only).
         var scans = new List<string>();
         WindowsProblems.ReadDefenderScans(DateTime.Now.AddDays(-30), (t, k, text) => scans.Add($"{t:yyyy-MM-dd HH:mm} [{k}] {text}"));
         foreach (var s in scans) Console.WriteLine("  " + s);
         Console.WriteLine(ok ? "PASS: all busy checks" : "FAIL");
+        return ok ? 0 : 1;
+    }
+
+    /// <summary>
+    /// The startup check on this PC (run it elevated, as GearTray runs): how long reading the list takes, the counts,
+    /// a few entries of each part, then Check against a scratch file three times: the first lists counts, the second
+    /// finds nothing new, the third finds an entry taken out of the file as new and a made-up one as gone.
+    /// </summary>
+    public static int StartupCheck()
+    {
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+        StartupPrograms.Read(); // warm-up
+        var sw = Stopwatch.StartNew();
+        using var me = Process.GetCurrentProcess();
+        var cpu0 = me.TotalProcessorTime;
+        const int n = 5;
+        Dictionary<string, List<StartupPrograms.Entry>?> parts = [];
+        for (int i = 0; i < n; i++) parts = StartupPrograms.Read();
+        me.Refresh();
+        Console.WriteLine(FormattableString.Invariant($"Reading the list: {sw.Elapsed.TotalMilliseconds / n:0} ms, {(me.TotalProcessorTime - cpu0).TotalMilliseconds / n:0} ms CPU (hourly, lowest priority)"));
+        foreach (var (part, entries) in parts)
+        {
+            Console.WriteLine($"{part}: {(entries is null ? "can't be read (not elevated?)" : $"{entries.Count} entries")}");
+            foreach (var e in entries?.Take(4) ?? []) Console.WriteLine($"    {e.Kind} | {e.Name} | {e.Program}");
+        }
+        string file = Path.Combine(Path.GetTempPath(), $"geartray-startup-{Environment.ProcessId}.json");
+        try
+        {
+            var lines = new List<string>();
+            StartupPrograms.Check(file, (t, k, text) => lines.Add(text));
+            Console.WriteLine("  " + string.Join(" / ", lines));
+            Check(lines.Count == 1 && lines[0].StartsWith("Programs that start by themselves, listed for the first time"), "the first check only lists counts");
+            lines.Clear();
+            StartupPrograms.Check(file, (t, k, text) => lines.Add(text));
+            Check(lines.Count == 0, $"a second check right after finds nothing new ({string.Join(" / ", lines)})");
+            // Take one real entry out of the saved list and put a made-up one in.
+            var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!;
+            var services = json["Parts"]!["services"]!.AsArray();
+            string takenOut = services[0]!["Name"]!.GetValue<string>();
+            services.RemoveAt(0);
+            services.Add(new System.Text.Json.Nodes.JsonObject { ["Kind"] = "service", ["Name"] = "MadeUpService", ["Program"] = @"C:\made\up.exe" });
+            File.WriteAllText(file, json.ToJsonString());
+            lines.Clear();
+            StartupPrograms.Check(file, (t, k, text) => lines.Add(text));
+            foreach (var l in lines) Console.WriteLine("  " + l);
+            Check(lines.Count == 2 && lines[0].StartsWith($"Starts by itself now: the ") && lines[0].Contains($" {takenOut}: ")
+                  && lines[1] == "No longer starts by itself: the service MadeUpService", "a new entry and a gone one are noted");
+        }
+        finally { try { File.Delete(file); } catch (Exception) { } }
+        Console.WriteLine(ok ? "PASS: all startup checks" : "FAIL");
         return ok ? 0 : 1;
     }
 
