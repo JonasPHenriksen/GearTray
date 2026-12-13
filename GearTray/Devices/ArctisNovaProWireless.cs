@@ -119,8 +119,11 @@ public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
         catch (TimeoutException) { return null; }
     }
 
-    /// <summary>For the base-station screen: is the headset on, the dial's volume and the headset's battery (two queries).</summary>
-    public (bool Online, int? Volume, BatteryInfo? Battery) ReadLive()
+    /// <summary>
+    /// For the base-station screen: is the headset on, the dial's volume, the headset's battery and the spare battery
+    /// charging in the base station (two queries; the spare comes with the status).
+    /// </summary>
+    public (bool Online, int? Volume, BatteryInfo? Battery, int? Spare) ReadLive()
     {
         var s = Query(0xB0);
         var status = s is null ? null : ParseStatus(s);
@@ -128,7 +131,7 @@ public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
         var battery = online && status!.BatteryPercent is int p ? new BatteryInfo(p, status.Charging) : null;
         var a = Query(0x20);
         int? volume = a is null ? null : (int)Math.Round((56 - Math.Min(a[3], (byte)56)) * 100 / 56.0);
-        return (online, volume, battery);
+        return (online, volume, battery, status?.SpareBatteryPercent);
     }
 
     /// <summary>Status only (one query): battery, spare battery, noise mode, connection.</summary>

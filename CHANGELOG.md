@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.19.2 (2026-12-13)
+
+- **Defender's findings in the history.** The hourly upkeep that reads
+  Windows' problem reports now also reads Microsoft Defender's own log and
+  records "security" events: a threat found (name, severity, the file) and
+  what Defender did about it (one line, not "found" and "quarantined"), a
+  clean-up that failed, a file restored from quarantine, real-time protection
+  or scanning switched off, tamper protection stopping a change, and
+  exclusions (files, folders and programs Defender doesn't scan) added or
+  removed, one line per change made at once, programs first. Its many other
+  setting changes are skipped. The first run looks back 30 days. Insights
+  shows them under "Problems Windows reported" in the warning colour and
+  counts them in the Problems tile ("1 Defender alert, +2"); an exclusion
+  being removed is listed in the file but isn't counted as a problem. GearTray
+  doesn't scan anything itself. Cost: 45 ms once for 30 days of the log, then
+  about 6 ms an hour on the lowest-priority thread.
+- **The spare battery on the base-station screen.** While the headset is off,
+  the home page's bottom row shows a battery lying down and the spare
+  battery's level (12.5% steps, as the base station reports it) after "off".
+  It comes with the status the screen already reads every 3 seconds, so no
+  extra query. No charging bolt: the base station doesn't say whether the
+  spare is charging. The user picked the lying battery over an upright one,
+  which looked too much like the mouse.
+- **The log no longer names other programs.** "Base station screen: kept on"
+  named the program keeping the display on (firefox.exe, parsecd.exe); it now
+  says only that a program does, as GearTray doesn't record which programs are
+  used besides games.
+- **Insights tables show a cut-off cell's whole text** (a file path at the end
+  of a long line) when the mouse is over it.
+- **No more network spikes after a wake.** The first reading after almost
+  every wake counted the network adapter's whole total since Windows started
+  as one second's traffic (on 2026-12-02, 148 GB in 16 seconds, half of that
+  day's "298 GB"). Each adapter's counters are now followed on their own: one
+  that drops out of the list and comes back, or whose counter goes back,
+  starts counting again from its next reading. Readings faster than the
+  links allow (1.5 × their speed, never below 10 Gbit/s) count as no reading.
+  `--history-repair` now also blanks old rows that are faster than the link,
+  or that moved more than 100 MB in the two minutes after a wake, and works
+  those days' daily.csv totals out again (19 rows on this PC).
+
 ## 0.19.1 (2026-12-12)
 
 - **Settings are never taken from the user folder any more.** When the

@@ -9,11 +9,12 @@ public enum ServerState { NotSet, Checking, On, Off }
 /// What the home page shows besides the time and date. Volume is the base station's dial (0–100). With a weather
 /// place set (WeatherSet), the weather goes at the end of the bottom row: Weather, or "…" until the first answer.
 /// HeadsetBattery and MouseBattery are null while not known; the mouse is then left out. MouseStale: the mouse has
-/// been asleep for over an hour, so its last reading is too old to show (a dash instead).
+/// been asleep for over an hour, so its last reading is too old to show (a dash instead). SpareBattery: the spare
+/// headset battery in the base station (in 12.5% steps), shown while the headset is off.
 /// </summary>
 public sealed record HomeData(bool HeadsetOn, int? Volume, double? DownMBps, double? UpMBps,
     ServerState Server = ServerState.NotSet, bool WeatherSet = false, WeatherNow? Weather = null,
-    BatteryInfo? HeadsetBattery = null, BatteryInfo? MouseBattery = null, bool MouseStale = false);
+    BatteryInfo? HeadsetBattery = null, BatteryInfo? MouseBattery = null, bool MouseStale = false, int? SpareBattery = null);
 
 public sealed partial class BaseStationScreen
 {
@@ -156,6 +157,19 @@ public sealed partial class BaseStationScreen
         "#.....#",
         ".#####.",
     ];
+    // The spare battery, lying down (upright it looked too much like the mouse).
+    private static readonly string[] SparePixels =
+    [
+        "...........",
+        "...........",
+        "##########.",
+        "#........#.",
+        "#........##",
+        "#........##",
+        "#........##",
+        "#........#.",
+        "##########.",
+    ];
     private static readonly string[] BoltPixels =
     [
         "...##",
@@ -173,15 +187,20 @@ public sealed partial class BaseStationScreen
 
     /// <summary>
     /// The bottom row, spread over the width with equal gaps: a speaker and the volume, a headset and its battery level
-    /// (or "off", then without the volume), a mouse and its battery level (left out while not known), each with a
-    /// lightning bolt while charging, and the weather when a place is set. No "%" signs, so it all fits.
+    /// (or "off", then without the volume but with the spare battery's level instead), a mouse and its battery level
+    /// (left out while not known), each with a lightning bolt while charging, and the weather when a place is set. No
+    /// "%" signs, so it all fits.
     /// </summary>
     private static void BottomRow(Graphics g, Font text, float baseline, HomeData h)
     {
         List<Part> Parts(bool shortTemperature, bool bolts)
         {
             var parts = new List<Part>();
-            if (!h.HeadsetOn) parts.Add(IconText(g, text, baseline, HeadsetPixels, "off"));
+            if (!h.HeadsetOn)
+            {
+                parts.Add(IconText(g, text, baseline, HeadsetPixels, "off"));
+                if (h.SpareBattery is int spare) parts.Add(IconText(g, text, baseline, SparePixels, spare.ToString()));
+            }
             else
             {
                 parts.Add(IconText(g, text, baseline, SpeakerPixels, h.Volume?.ToString() ?? "–"));

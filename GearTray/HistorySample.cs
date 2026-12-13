@@ -87,6 +87,9 @@ internal static class HistorySample
             (now.AddDays(-4).AddHours(-6), "hardware", "Corrected hardware error: Component: PCI Express Root Port; Error Source: Advanced Error Reporting (PCI Express)"),
             (now.AddDays(-2).AddHours(-4), "crash", "eldenring.exe crashed in ntdll.dll (code c0000005)"),
             (now.AddDays(-1).AddHours(-1), "driver", "The display driver stopped responding and recovered"),
+            (now.AddHours(-3), "security", @"Defender quarantined Trojan:Win32/Suschil!rfn (severe): D:\Downloads\Some Mod 1.3.2.zip"),
+            (now.AddHours(-2.6), "security", @"Restored from Defender's quarantine: Trojan:Win32/Suschil!rfn (severe): D:\Downloads\Some Mod 1.3.2.zip"),
+            (now.AddHours(-2.6), "security", @"Defender now skips the file D:\Downloads\Some Mod 1.3.2.zip (for now: it was restored or allowed)"),
             (now.AddHours(-5), "device", "Xbox controller connected"),
         };
         foreach (var g in events.GroupBy(e => e.Item1.ToString("yyyy-MM")))

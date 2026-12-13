@@ -60,7 +60,7 @@ public sealed partial class BaseStationScreen : IDisposable
     private DateTime _lastSentAt;
     private volatile bool _forceSend;
 
-    private sealed record LiveHeadset(bool Online, int? Volume, BatteryInfo? Battery);
+    private sealed record LiveHeadset(bool Online, int? Volume, BatteryInfo? Battery, int? Spare);
 
     // The server pinged for the home page, once a second in the background along with the other readings. It turns
     // Off only after two missed answers in a row, so a single lost packet doesn't flash it.
@@ -206,8 +206,8 @@ public sealed partial class BaseStationScreen : IDisposable
                 h.DrainEvents();
                 if (liveDue || h.LastKnobUse > _liveReadAt)
                 {
-                    var (online, volume, battery) = h.ReadLive();
-                    _live = new LiveHeadset(online, volume, battery);
+                    var (online, volume, battery, spare) = h.ReadLive();
+                    _live = new LiveHeadset(online, volume, battery, spare);
                     _liveReadAt = DateTime.UtcNow;
                     _nextLiveRead = _liveReadAt.AddSeconds(3);
                 }
@@ -281,7 +281,8 @@ public sealed partial class BaseStationScreen : IDisposable
         var server = string.IsNullOrWhiteSpace(d.PingHost) ? ServerState.NotSet
             : !_pingKnown ? ServerState.Checking : _pingOn ? ServerState.On : ServerState.Off;
         return new HomeData(live?.Online ?? false, live?.Volume, _net.Down, _net.Up, server,
-            WeatherSet: _weatherPlace is not null, Weather: _weather, HeadsetBattery: live?.Battery, MouseBattery: d.MouseBattery, MouseStale: d.MouseStale);
+            WeatherSet: _weatherPlace is not null, Weather: _weather, HeadsetBattery: live?.Battery, MouseBattery: d.MouseBattery, MouseStale: d.MouseStale,
+            SpareBattery: live?.Spare);
     }
 
     /// <summary>Called once a second: starts a background request for the weather when one is due.</summary>

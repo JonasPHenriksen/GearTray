@@ -253,7 +253,8 @@ public sealed class TrayContext : ApplicationContext
         if (keptOnBy != _screenKeptOnBy)
         {
             _screenKeptOnBy = keptOnBy;
-            if (keptOnBy.Length > 0 && keptOnBy != "(checking)") Log.Info($"Base station screen: kept on, display in use by {keptOnBy}");
+            // Not which program: GearTray doesn't record which programs are used besides games.
+            if (keptOnBy.Length > 0 && keptOnBy != "(checking)") Log.Info("Base station screen: kept on, a program keeps the display on");
         }
         if (idle != _screenBlank)
         {

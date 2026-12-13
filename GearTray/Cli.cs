@@ -209,7 +209,9 @@ internal static class Cli
                         Console.WriteLine("GearTray is running: exit it first (it writes to the same files)");
                         return 1;
                     }
-                    var report = History.RepairGpu(dir);
+                    double link = NetworkSpeed.CurrentLinkMbs();
+                    Console.WriteLine($"Network link now: {link * 8:0} Mbit/s; network readings over {NetSane.MaxMbs(link):0} MB/s count as garbage");
+                    var report = History.Repair(dir, link);
                     Console.WriteLine(report.Count == 0 ? "Nothing to repair" : string.Join(Environment.NewLine, report));
                     return 0;
                 }
@@ -230,14 +232,40 @@ internal static class Cli
                         File.WriteAllText(Path.Combine(dir, "daily.csv"), History.DailyHeader + "\n" +
                             "2026-11-30,3.22,26,1,5.5,75,16.1,77,61.8,171.3,3.69,0.06\n" +
                             "2026-12-01,0.05,0,0,5,,98091.1,8388369,637.9,,0,0\n");
-                        var report = History.RepairGpu(dir);
+                        // The network glitch, as on 2026-12-02 (2.5 Gbit/s link): a wake at 18:43:46, a 16-second minute at
+                        // 9,282 MB/s, then nothing; a wake late in a minute with the spike in the next one; a real download
+                        // (not after a wake) and a little real traffic after a wake, which stay.
+                        string netHead = "time,seconds,game,cpu,down_mbs,up_mbs";
+                        File.WriteAllText(Path.Combine(dir, "perf-2026-12-02.csv"), netHead + "\n" +
+                            "2026-12-02 18:12:00,60,,16,117.2,6.4\n" +          // real: a big download at full speed
+                            "2026-12-02 18:30:00,46,,3,0.2,0\n" +
+                            "2026-12-02 18:43:00,16,,12.5,9282,489.5\n" +       // wake glitch, also faster than the link
+                            "2026-12-02 18:44:00,60,,2.9,0.3,0\n" +
+                            "2026-12-02 19:17:00,2,,1,0,0\n" +                  // wake at 19:17:59 …
+                            "2026-12-02 19:18:00,60,,3,70.8,2.1\n" +            // … its spike in the next minute
+                            "2026-12-02 19:19:00,60,,3,0.4,0\n" +
+                            "2026-12-02 20:00:00,55,,2,0.8,0\n");               // wake at 20:00:05: a little real traffic
+                        File.WriteAllText(Path.Combine(dir, "events-2026-12.csv"), History.EventHeader + "\n" +
+                            "2026-12-02 18:43:46,power,wake\n2026-12-02 19:17:59,power,wake\n2026-12-02 20:00:05,power,wake\n");
+                        File.AppendAllText(Path.Combine(dir, "daily.csv"), "2026-12-02,1.22,0,0,9,,6.7,40,23.7,,297.97,15.69\n");
+
+                        var report = History.Repair(dir, 2500 / 8.0);
                         var perf = File.ReadAllLines(Path.Combine(dir, "perf-2026-12-01.csv"));
                         var daily = File.ReadAllLines(Path.Combine(dir, "daily.csv"));
                         Check(perf[2] == "2026-12-01 16:35:00,60,,5,,,,,,", $"the garbage minute is blanked, the rest kept ({perf[2]})");
                         Check(perf[1].EndsWith("36.5,") && perf[3].EndsWith("26,"), "the good minutes are untouched");
                         Check(daily[1].StartsWith("2026-11-30,3.22"), "other days' rows are untouched");
                         Check(daily[2] == "2026-12-01,0.05,0,0,5,,4.2,37,31.2,,0,0", $"the day's row is worked out again ({daily[2]})");
-                        Check(History.RepairGpu(dir).Count == 0, "a second run finds nothing");
+                        var net = File.ReadAllLines(Path.Combine(dir, "perf-2026-12-02.csv"));
+                        Check(net[3] == "2026-12-02 18:43:00,16,,12.5,,", $"the wake spike is blanked ({net[3]})");
+                        Check(net[6] == "2026-12-02 19:18:00,60,,3,,", $"a spike in the minute after a wake is blanked ({net[6]})");
+                        Check(net[1].EndsWith(",117.2,6.4") && net[4].EndsWith(",0.3,0") && net[8].EndsWith(",0.8,0"),
+                            "a real download and real traffic after a wake are kept");
+                        string day2 = daily.Single(l => l.StartsWith("2026-12-02,"));
+                        Check(day2.EndsWith(",7.13,0.38"), $"the day's network total is worked out again ({day2})");
+                        Check(History.Repair(dir, 2500 / 8.0).Count == 0, "a second run finds nothing");
+                        Check(NetSane.Mbs(9282, 2500 / 8.0) == false && NetSane.Mbs(300, 2500 / 8.0) && NetSane.Mbs(1100, 0),
+                            "the live check turns away 9,282 MB/s on a 2.5 Gbit/s link, keeps 300 MB/s, and allows 10 Gbit/s when the link is unknown");
                         Console.WriteLine(string.Join(Environment.NewLine, report.Select(r => "  " + r)));
                     }
                     finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
@@ -329,6 +357,14 @@ internal static class Cli
                     WindowsProblems.Read(DateTime.Now.AddDays(-30), (t, kind, text) => { n++; Console.WriteLine($"{t:yyyy-MM-dd HH:mm} [{kind}] {text}"); },
                         path => Input.GameDetector.IsGamePath(path, [], []));
                     Console.WriteLine($"(Windows event log, 30 days: {n} entries, {sw.ElapsedMilliseconds} ms)");
+                    sw.Restart();
+                    n = 0;
+                    WindowsProblems.ReadDefender(DateTime.Now.AddDays(-30), (t, kind, text) =>
+                        { n++; Console.WriteLine($"{t:yyyy-MM-dd HH:mm:ss} [{kind}{(WindowsProblems.IsSecurityAlert(text) ? "" : ", fine")}] {text}"); });
+                    Console.WriteLine($"(Defender's log, 30 days: {n} entries, {sw.ElapsedMilliseconds} ms)");
+                    sw.Restart();
+                    WindowsProblems.ReadDefender(DateTime.Now.AddHours(-1), (_, _, _) => { });
+                    Console.WriteLine($"(Defender's log, the last hour as the hourly upkeep reads it: {sw.ElapsedMilliseconds} ms)");
                     return 0;
                 }
             }
@@ -621,6 +657,15 @@ internal static class Cli
             ("Now: mouse asleep (last level, no bolt)", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, false) }, homeTime)),
             ("Now: asleep for over an hour (dash)", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, false), MouseStale = true }, homeTime)),
         ], stem + "-mouse-asleep.png");
+        // 0.19.2: the spare battery's level while the headset is off.
+        var off = home with { HeadsetOn = false, SpareBattery = 25 };
+        SaveGrid(
+        [
+            ("Headset off, spare at 25", Effects.BaseStationScreen.RenderHome(off, homeTime)),
+            ("Headset on (no spare shown)", Effects.BaseStationScreen.RenderHome(home with { SpareBattery = 25 }, homeTime)),
+            ("Widest: 100s, -28 °C", Effects.BaseStationScreen.RenderHome(widest with { HeadsetOn = false, SpareBattery = 100, MouseBattery = new(100, true), Weather = new(-27.6, 73, true) }, lateTime)),
+            ("Spare not known (as before)", Effects.BaseStationScreen.RenderHome(off with { SpareBattery = null }, homeTime)),
+        ], stem + "-home-spare.png");
         using (var icons = Effects.BaseStationScreen.WeatherIconSheet()) icons.Save(stem + "-weather-icons.png");
         return 0;
     }

@@ -8,6 +8,7 @@ namespace GearTray.Util;
 /// updates, and boot/shutdown times. A filtered query (only these sources and ids, only after the moment), run on the
 /// history's hourly upkeep. Only crashes of games (and GearTray) are kept, with the program and module names, never
 /// paths or command lines; other programs' crashes are skipped, as GearTray doesn't record which programs are used.
+/// ReadDefender does the same for Microsoft Defender's own log (what it found and did, with the file).
 /// </summary>
 public static class WindowsProblems
 {
@@ -102,6 +103,167 @@ public static class WindowsProblems
         }
         return null;
     }
+
+    // ---------- Microsoft Defender ----------
+
+    private const string DefenderLog = "Microsoft-Windows-Windows Defender/Operational";
+    private const string DefenderFilter = "EventID=1116 or EventID=1117 or EventID=1118 or EventID=1119 or EventID=1009" +
+                                          " or EventID=5001 or EventID=5010 or EventID=5012 or EventID=5013 or EventID=5007";
+    private const string ExclusionKey = @"HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\";
+    private const string NoLongerSkips = "Defender no longer skips";
+
+    /// <summary>
+    /// What Microsoft Defender found and did, from its own log, as "security" events: a threat found (its name, severity
+    /// and file) and what was done about it, a clean-up that failed, a file restored from quarantine, protection being
+    /// switched off, tamper protection stopping a change, and exclusions (files, folders and programs Defender doesn't
+    /// scan) being added or removed, one line per change at once. Defender's many other setting changes are skipped.
+    /// Calls write(time, "security", text), oldest first; returns the newest time seen (or since).
+    /// </summary>
+    public static DateTime ReadDefender(DateTime since, Action<DateTime, string, string> write)
+    {
+        var found = new List<(DateTime Time, string Text, string? DetectionId)>();
+        var acted = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // detections something was done about
+        var exclusions = new Dictionary<(DateTime Second, bool Added), List<(string Label, string Item)>>();
+        var newest = since;
+        string utc = since.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+        var query = new EventLogQuery(DefenderLog, PathType.LogName, $"*[System[TimeCreated[@SystemTime>'{utc}'] and ({DefenderFilter})]]");
+        try
+        {
+            using var reader = new EventLogReader(query);
+            for (var e = reader.ReadEvent(); e is not null; e = reader.ReadEvent())
+                using (e)
+                {
+                    if (e.TimeCreated is not DateTime t) continue;
+                    if (t > newest) newest = t;
+                    if (e.Id == 5007)
+                    {
+                        // Positional: Product Name, Product Version, Old Value, New Value. Only exclusions are kept.
+                        string old = e.Properties.Count > 2 ? e.Properties[2].Value?.ToString() ?? "" : "";
+                        string now = e.Properties.Count > 3 ? e.Properties[3].Value?.ToString() ?? "" : "";
+                        bool added = now.StartsWith(ExclusionKey, StringComparison.OrdinalIgnoreCase);
+                        if (!added && !old.StartsWith(ExclusionKey, StringComparison.OrdinalIgnoreCase)) continue;
+                        var second = new DateTime(t.Ticks - t.Ticks % TimeSpan.TicksPerSecond, t.Kind);
+                        if (!exclusions.TryGetValue((second, added), out var items)) exclusions[(second, added)] = items = [];
+                        items.Add(Exclusion(added ? now : old));
+                        continue;
+                    }
+                    var d = Data(e);
+                    string? id = d.GetValueOrDefault("Detection ID");
+                    if ((e.Id is 1117 or 1118 or 1119) && id is not null) acted.Add(id);
+                    if (DescribeDefender(e.Id, d) is string text) found.Add((t, text, e.Id == 1116 ? id : null));
+                }
+        }
+        catch (EventLogNotFoundException) { return since; } // no Defender log on this PC
+        catch (Exception ex) { Log.Warn($"Windows event log (Defender): {ex.Message}"); }
+
+        foreach (var ((second, added), items) in exclusions)
+        {
+            // Programs first: a program skipped by Defender is the riskiest kind of exclusion.
+            var ordered = items.OrderBy(i => i.Label.StartsWith("the program", StringComparison.Ordinal) ? 0 : 1).ToList();
+            string text = $"{(added ? "Defender now skips" : NoLongerSkips)} {ordered[0].Label} {ordered[0].Item}";
+            if (ordered.Count > 1) text += $" and {ordered.Count - 1} more: " + string.Join("; ", ordered.Skip(1).Select(i => i.Item));
+            found.Add((second, Cut(text, 600), null));
+        }
+        // A threat found and then dealt with shows once, as what was done about it.
+        foreach (var (time, text, _) in found.Where(f => f.DetectionId is null || !acted.Contains(f.DetectionId)).OrderBy(f => f.Time))
+            write(time, "security", text);
+        return newest;
+    }
+
+    /// <summary>
+    /// Whether a security event is something to look at (a threat, protection off, an exclusion added…) rather than good
+    /// news (an exclusion removed).
+    /// </summary>
+    public static bool IsSecurityAlert(string text) => !text.StartsWith(NoLongerSkips, StringComparison.Ordinal);
+
+    private static string? DescribeDefender(int id, Dictionary<string, string> d)
+    {
+        string threat = d.GetValueOrDefault("Threat Name") is { Length: > 0 } n ? n : "a threat";
+        string severity = d.GetValueOrDefault("Severity Name") is { Length: > 0 } s ? $" ({s.ToLowerInvariant()})" : "";
+        string path = DefenderPath(d.GetValueOrDefault("Path"));
+        string where = path.Length > 0 ? ": " + path : "";
+        string process = d.GetValueOrDefault("Process Name") is { Length: > 0 } p && !p.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+            ? $" (used by {p})" : "";
+        switch (id)
+        {
+            case 1116:
+                return Cut($"Defender found {threat}{severity}{where}{process}", 600);
+            case 1117:
+            {
+                string action = d.GetValueOrDefault("Action Name") ?? "";
+                string did = action.ToLowerInvariant() switch
+                {
+                    "quarantine" => "quarantined",
+                    "remove" => "removed",
+                    "clean" => "cleaned",
+                    "block" => "blocked",
+                    "allow" => "found and allowed",
+                    "" => "dealt with",
+                    _ => $"found ({action})",
+                };
+                return Cut($"Defender {did} {threat}{severity}{where}{process}", 600);
+            }
+            case 1118 or 1119:
+            {
+                string error = d.GetValueOrDefault("Error Description")?.Trim() is { Length: > 0 } err ? $" ({err.TrimEnd('.')})" : "";
+                return Cut($"Defender found {threat}{severity} and couldn't deal with it{error}{where}{process}", 600);
+            }
+            case 1009:
+                return Cut($"Restored from Defender's quarantine: {threat}{severity}{where}", 600);
+            case 5001:
+                return "Defender's real-time protection was turned off";
+            case 5010:
+                return "Defender's scanning for malware and other unwanted software was turned off";
+            case 5012:
+                return "Defender's scanning for viruses was turned off";
+            case 5013:
+            {
+                string what = d.Where(kv => !kv.Key.StartsWith("Product", StringComparison.Ordinal) && kv.Value.Length > 0).Select(kv => kv.Value).FirstOrDefault() ?? "";
+                return Cut("Tamper protection stopped a change to Defender's settings" + (what.Length > 0 ? ": " + what : ""), 600);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>"…\Exclusions\Paths\C:\x = 0x0" → ("the file or folder", "C:\x"); programs, file types and addresses likewise.</summary>
+    private static (string Label, string Item) Exclusion(string value)
+    {
+        string rest = value[ExclusionKey.Length..];
+        int eq = rest.LastIndexOf(" = ", StringComparison.Ordinal);
+        if (eq >= 0) rest = rest[..eq];
+        int slash = rest.IndexOf('\\');
+        string kind = slash < 0 ? rest : rest[..slash], item = slash < 0 ? "" : rest[(slash + 1)..];
+        if (item.StartsWith(@"\\?\", StringComparison.Ordinal)) item = item[4..];
+        return kind.ToLowerInvariant() switch
+        {
+            "paths" => ("the file or folder", item),
+            "temporarypaths" => ("the file", item + " (for now: it was restored or allowed)"),
+            "processes" => ("the program", item),
+            "extensions" => ("the file type", item),
+            "ipaddresses" => ("the address", item),
+            _ => ($"the {kind}", item),
+        };
+    }
+
+    /// <summary>Defender's "file:_C:\x; containerfile:_C:\y" as "C:\x; C:\y".</summary>
+    private static string DefenderPath(string? path) =>
+        string.IsNullOrWhiteSpace(path) ? "" : System.Text.RegularExpressions.Regex.Replace(path.Trim(), @"\b[A-Za-z]+:_", "");
+
+    /// <summary>The event's named data fields (Defender names every field; reading them by name survives new versions).</summary>
+    private static Dictionary<string, string> Data(EventRecord e)
+    {
+        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var root = System.Xml.Linq.XElement.Parse(e.ToXml());
+            foreach (var el in root.Descendants().Where(x => x.Name.LocalName == "Data"))
+                if (el.Attribute("Name")?.Value is string name) d[name] = el.Value;
+        }
+        catch (Exception) { }
+        return d;
+    }
+
+    private static string Cut(string s, int max) => s.Length > max ? s[..max] + "…" : s;
 
     /// <summary>Which part reported a WHEA error ("Component: PCI Express Root Port; Error Source: …").</summary>
     private static string WheaDetail(EventRecord e)

@@ -172,6 +172,7 @@ internal sealed class TextTable : Control
     private int[] _widths = [];
     private List<string[]> _rows = [];
     private readonly Dictionary<(int Row, int Col), Color> _colors = [];
+    private readonly ToolTip _tip = new();
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public string EmptyText { get; set; } = "Nothing recorded yet.";
     private const int RowHeight = 21;
 
@@ -179,6 +180,32 @@ internal sealed class TextTable : Control
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         Margin = new Padding(3, 4, 3, 4);
+    }
+
+    /// <summary>A cell cut short ("…") shows its whole text when the mouse is over it (a file path at its end, say).</summary>
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        string? tip = null;
+        int r = (e.Y - (_headers.Length > 0 ? RowHeight : 0)) / RowHeight;
+        if (e.Y >= (_headers.Length > 0 ? RowHeight : 0) && r < _rows.Count)
+        {
+            int x = 0;
+            for (int c = 0; c < _widths.Length && c < _rows[r].Length; x += _widths[c], c++)
+            {
+                if (e.X < x || e.X >= x + _widths[c]) continue;
+                string text = _rows[r][c];
+                if (TextRenderer.MeasureText(text, Font, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width > _widths[c] - 6) tip = text;
+                break;
+            }
+        }
+        if (_tip.GetToolTip(this) != (tip ?? "")) _tip.SetToolTip(this, tip);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _tip.Dispose();
+        base.Dispose(disposing);
     }
 
     /// <summary>Columns (no headers: a plain two-column list) and their widths.</summary>

@@ -389,6 +389,7 @@ public sealed class History : IDisposable
     private sealed class State
     {
         public DateTime? EventsUntil { get; set; }
+        public DateTime? SecurityUntil { get; set; }
         public DateTime? LastDaily { get; set; }
         public DateTime? SummarizedUntil { get; set; }
     }
@@ -426,6 +427,11 @@ public sealed class History : IDisposable
             {
                 lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
             }, _isGame);
+            // Defender's findings have their own mark, so the first run after they were added also looks back 30 days.
+            state.SecurityUntil = WindowsProblems.ReadDefender(state.SecurityUntil ?? DateTime.Now.AddDays(-30), (time, kind, text) =>
+            {
+                lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
+            });
         }
 
         var today = DateTime.Today;
@@ -499,21 +505,41 @@ public sealed class History : IDisposable
             d.DownGb, d.UpGb);
 
     /// <summary>
-    /// --history-repair, while GearTray isn't running: GPU values no graphics card can have (a driver answering with
-    /// garbage, recorded before GearTray checked for that) are blanked in the perf files, as if there had been no
-    /// reading, and those days' daily.csv rows are worked out again. Compressed (.gz) files are left as they are.
-    /// Returns one line per change.
+    /// A row that moved more than this many MB in the first two minutes after a wake is a pre-0.19.2 network glitch:
+    /// the first reading after a wake usually counted the network adapter's whole total since Windows started (on this
+    /// PC 15 to 9,282 MB/s in the wake's minute, and next to nothing the minute after), while the real traffic of those
+    /// minutes was a few MB at most.
     /// </summary>
-    public static List<string> RepairGpu(string dir)
+    private const double WakeSpikeMb = 100;
+
+    /// <summary>
+    /// --history-repair, while GearTray isn't running: readings recorded before GearTray checked for them are blanked
+    /// in the perf files, as if there had been no reading, and those days' daily.csv rows are worked out again. That is
+    /// GPU values no graphics card can have (a driver answering with garbage), network speeds faster than the links
+    /// allow (linkMbs: this PC's adapters now, in MB/s), and the network spike in the first minutes after a wake (see
+    /// WakeSpikeMb). Compressed (.gz) files are left as they are. Returns one line per change.
+    /// </summary>
+    public static List<string> Repair(string dir, double linkMbs)
     {
         var report = new List<string>();
         var changedDays = new List<DateTime>();
-        foreach (var file in System.IO.Directory.GetFiles(dir, "perf-*.csv").Order())
+        var files = System.IO.Directory.GetFiles(dir, "perf-*.csv").Order().ToList();
+        var firstDay = files.Select(f => DateTime.TryParseExact(Path.GetFileNameWithoutExtension(f)[5..], "yyyy-MM-dd", CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out var d) ? d : DateTime.Today).DefaultIfEmpty(DateTime.Today).Min();
+        // The minutes right after each wake: the one it happened in and the next (a wake late in a minute shows in the next).
+        var wakeMinutes = ReadEvents(dir, firstDay)
+            .Where(e => e.Kind == "power" && e.Text == "wake")
+            .Select(e => new DateTime(e.Time.Year, e.Time.Month, e.Time.Day, e.Time.Hour, e.Time.Minute, 0))
+            .ToList();
+        bool AfterWake(DateTime t) => wakeMinutes.Any(w => t >= w && t < w.AddMinutes(2));
+
+        foreach (var file in files)
         {
             var lines = File.ReadAllLines(file, Encoding.UTF8);
             if (lines.Length < 2) continue;
             var header = Csv.Split(lines[0]);
             var checks = header.Select(GpuSane.ForColumn).ToArray();
+            int secCol = Array.IndexOf(header, "seconds"), downCol = Array.IndexOf(header, "down_mbs"), upCol = Array.IndexOf(header, "up_mbs");
             bool changed = false;
             for (int i = 1; i < lines.Length; i++)
             {
@@ -526,6 +552,21 @@ public sealed class History : IDisposable
                     if (checks[c] is not { } ok || !double.TryParse(cells[c], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || ok(v)) continue;
                     bad.Add($"{header[c]} {cells[c]}");
                     cells[c] = "";
+                }
+                if (downCol >= 0 && upCol >= 0 && Math.Max(downCol, upCol) < cells.Length)
+                {
+                    double? Num(int c) => c >= 0 && c < cells.Length && double.TryParse(cells[c], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : null;
+                    double down = Num(downCol) ?? 0, up = Num(upCol) ?? 0, secs = Num(secCol) ?? 1;
+                    string? why = null;
+                    if (!NetSane.Mbs(down, linkMbs) || !NetSane.Mbs(up, linkMbs)) why = "faster than the network link";
+                    else if ((down * secs > WakeSpikeMb || up * secs > WakeSpikeMb)
+                             && DateTime.TryParse(cells[0], CultureInfo.InvariantCulture, DateTimeStyles.None, out var t) && AfterWake(t))
+                        why = "the spike after a wake";
+                    if (why is not null)
+                    {
+                        bad.Add($"down_mbs {cells[downCol]}, up_mbs {cells[upCol]} ({why})");
+                        cells[downCol] = cells[upCol] = "";
+                    }
                 }
                 if (bad.Count == 0) continue;
                 lines[i] = Csv.Line([.. cells]);
@@ -889,7 +930,10 @@ public sealed class History : IDisposable
         events-YYYY-MM.csv      Things that happened: gear (GearTray start/stop), power (sleep, wake, displays, Windows
                                 start/shut down), device (connected/disconnected), game (start/end), change (in the
                                 hardware list, like a new driver or BIOS), and Windows' own reports: shutdown
-                                (unexpected), crash (games and GearTray only), hardware (WHEA errors), driver, disk, update.
+                                (unexpected), crash (games and GearTray only), hardware (WHEA errors), driver, disk, update,
+                                and security: what Microsoft Defender found (threat, severity, file) and did about it, files
+                                restored from its quarantine, protection switched off, and files, folders or programs it
+                                was told to skip (exclusions added or removed).
         batteries-YYYY-MM.csv   Battery level of the mouse, headset, spare battery and controller, when it changes.
         disks.csv               Once a day per disk: size, free space, temperature, NVMe wear and spare, media errors,
                                 power-on hours, unsafe shutdowns.

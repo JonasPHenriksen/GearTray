@@ -23,7 +23,7 @@ internal sealed class InsightsTab : SettingsTab
     private readonly CheckBox _batteriesOn = Check("Battery levels (when they change)");
     private readonly CheckBox _eventsOn = Check("Devices connecting, sleep and wake, displays on and off");
     private readonly CheckBox _hardwareOn = Check("Hardware list and disk health (once a day)");
-    private readonly CheckBox _windowsOn = Check("Problems Windows reports: crashes, unexpected shutdowns, hardware and driver errors (hourly)");
+    private readonly CheckBox _windowsOn = Check("Problems Windows reports: crashes, shutdowns, hardware and driver errors, Defender alerts (hourly)");
     private readonly CheckBox _framesOn = Check("Every frame's time in games, for finding stutter (about 4 MB per hour of play at 240 FPS)");
     private readonly Label _cost = new() { AutoSize = true, MaximumSize = new Size(580, 0), Margin = new Padding(3, 4, 3, 4) };
 
@@ -45,8 +45,8 @@ internal sealed class InsightsTab : SettingsTab
         var week = AddSection("week", "Last 7 days");
         var tiles = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
         tiles.Controls.AddRange([_tGaming, _tFps, _tCpu, _tGpu, _tProblems]);
-        foreach (var t in new[] { _tGaming, _tFps, _tCpu, _tGpu }) t.Width = 120;
-        _tProblems.Width = 160;
+        foreach (var t in new[] { _tGaming, _tFps, _tCpu, _tGpu }) t.Width = 112;
+        _tProblems.Width = 192;
         week.Span(tiles);
 
         var temps = AddSection("temps", "Temperatures");
@@ -70,7 +70,7 @@ internal sealed class InsightsTab : SettingsTab
 
         var problems = AddSection("problems", "Problems Windows reported (last 30 days)");
         _problems.Columns([120, 510], "When", "What");
-        _problems.EmptyText = "None. Unexpected shutdowns, blue screens, crashes, hardware and driver errors would show here.";
+        _problems.EmptyText = "None. Unexpected shutdowns, blue screens, crashes, hardware and driver errors, and threats Defender finds would show here.";
         problems.Span(_problems);
 
         var pc = AddSection("pc", "This PC");
@@ -214,11 +214,18 @@ internal sealed class InsightsTab : SettingsTab
         var days = d.Daily.Where(x => x.Date >= weekAgo.Date).ToList();
         Hottest(_tCpu, days.Select(x => x.CpuTempMax).Max(), 90);
         Hottest(_tGpu, days.Select(x => x.GpuTempMax).Max(), 83);
-        var bad = d.Events.Where(e => e.Time >= weekAgo && IsProblem(e.Kind)).ToList();
+        var bad = d.Events.Where(e => e.Time >= weekAgo && IsProblem(e)).ToList();
         _tProblems.Value = bad.Count.ToString();
         _tProblems.ValueColor = bad.Count > 0 ? InsightColors.Warn : InsightColors.Good;
-        int crashes = bad.Count(e => e.Kind == "crash"), shutdowns = bad.Count(e => e.Kind == "shutdown"), other = bad.Count - crashes - shutdowns;
+        int security = bad.Count(e => e.Kind == "security"), crashes = bad.Count(e => e.Kind == "crash"), shutdowns = bad.Count(e => e.Kind == "shutdown");
+        int other = bad.Count - security - crashes - shutdowns;
         var what = new List<string>();
+        if (security > 0)
+        {
+            // Defender first, the rest only as a count: the tile has room for one kind spelled out.
+            what.Add(security == 1 ? "1 Defender alert" : $"{security} Defender alerts");
+            (other, crashes, shutdowns) = (bad.Count - security, 0, 0);
+        }
         if (crashes > 0) what.Add(crashes == 1 ? "1 crash" : $"{crashes} crashes");
         if (shutdowns > 0) what.Add(shutdowns == 1 ? "1 shutdown" : $"{shutdowns} shutdowns");
         if (other > 0) what.Add(what.Count == 0 ? $"{other} other" : $"+{other}");
@@ -229,9 +236,9 @@ internal sealed class InsightsTab : SettingsTab
         ShowSessions(d);
         ShowBatteries(d, now);
 
-        var problems = d.Events.Where(e => e.Time >= now.AddDays(-30) && IsProblem(e.Kind)).OrderByDescending(e => e.Time).Take(8).ToList();
+        var problems = d.Events.Where(e => e.Time >= now.AddDays(-30) && IsProblem(e)).OrderByDescending(e => e.Time).Take(8).ToList();
         _problems.SetRows(problems.Select(e => new[] { When(e.Time), e.Text }).ToList());
-        for (int i = 0; i < problems.Count; i++) if (problems[i].Kind is "shutdown" or "crash" or "hardware") _problems.Tint(i, 1, InsightColors.Warn);
+        for (int i = 0; i < problems.Count; i++) if (problems[i].Kind is "shutdown" or "crash" or "hardware" or "security") _problems.Tint(i, 1, InsightColors.Warn);
 
         ShowPc(d);
         var changes = d.Events.Where(e => e.Kind == "change").OrderByDescending(e => e.Time).Take(6).ToList();
@@ -248,7 +255,9 @@ internal sealed class InsightsTab : SettingsTab
         t.Sub = c is null ? "" : c >= hot ? "running hot" : "fine";
     }
 
-    private static bool IsProblem(string kind) => kind is "crash" or "shutdown" or "hardware" or "driver" or "disk";
+    /// <summary>What counts as a problem: Windows' error reports, and Defender's alerts (not an exclusion being removed).</summary>
+    private static bool IsProblem(History.EventRow e) =>
+        e.Kind is "crash" or "shutdown" or "hardware" or "driver" or "disk" || (e.Kind == "security" && WindowsProblems.IsSecurityAlert(e.Text));
 
     private void ShowChart(Snapshot d, DateTime now)
     {
