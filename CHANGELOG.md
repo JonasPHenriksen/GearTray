@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.21.0 (2026-12-14)
+
+- **Notifications when something looks wrong.** A new Notifications section
+  on the Insights tab, on by default, with five kinds that can each be
+  switched off:
+  - Defender: a threat it didn't deal with, protection turned off, tamper
+    protection stopping a change, or something new excluded from its scans.
+    Threats it quarantined itself and your own restores are left out, since
+    Defender shows its own notification for those.
+  - A new program set to start by itself: Windows' own programs are left out,
+    but script hosts (powershell.exe, rundll32.exe…) and new kernel drivers
+    outside the driver store are included.
+  - A game crash, an unclean shutdown, hardware, driver and disk errors, and
+    (new, checked daily) a disk's media-error count going up.
+  - Busy without a game: the GPU for 10 minutes, the CPU for 30 (not while
+    Defender, Windows Update or the search index is the busiest), uploading
+    1 MB/s or more for 10 minutes, or memory nearly full.
+  - Running hot: the CPU at 95 °C or the GPU at 85 °C for 2 minutes.
+
+  Each kind comes from its part of the recording. The hourly ones arrive as
+  one notification, nothing older than a day notifies, and live ones come at
+  most once an hour each. While a game runs they wait until it ends. Clicking
+  one opens Insights. There's a "Show a test notification" button. The log
+  keeps only the title, since the text can name programs.
+- "What was busy" also records uploading without a game (1 MB/s for 10
+  minutes or more: how much was sent and the busiest program on the CPU
+  meanwhile, as a hint) and running hot (CPU 95 °C or GPU 85 °C for 2 minutes
+  or more, with the game if one was running).
+- The startup check counts manual services and disabled tasks too, because
+  Windows switches some of its own between on and off (BITS and the Update
+  Orchestrator's task showed up as "new" after a reboot). The list was built
+  again quietly: 404 drivers, 266 services, 242 tasks. It now takes 35 ms an
+  hour.
+
 ## 0.20.1 (2026-12-13)
 
 - **Memory nearly full** is part of "what was busy". When RAM use averages 90%

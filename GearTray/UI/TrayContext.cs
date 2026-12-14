@@ -90,10 +90,12 @@ public sealed class TrayContext : ApplicationContext
         _icon = new NotifyIcon { Text = "GearTray", ContextMenuStrip = _menu, Visible = true };
         UpdateIcon();
         _icon.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowSettings(); };
+        _icon.BalloonTipClicked += (_, _) => { if (_alertTitle is not null && _icon.BalloonTipTitle == _alertTitle) ShowSettings(null, "insights"); };
+        History.AlertRaised += (title, text) => _ui.Post(_ => ShowAlert(title, text), null);
         _menu.Opening += (_, e) => { BuildMenu(); e.Cancel = false; };
         Log.Info("startup: tray icon created");
 
-        _statusTimer.Tick += (_, _) => RefreshStatus();
+        _statusTimer.Tick += (_, _) => { RefreshStatus(); ShowHeldAlerts(); };
         _statusTimer.Start();
         _rescanTimer.Tick += (_, _) => { _rescanTimer.Stop(); _ = RescanAsync(); };
         _idleTimer.Tick += (_, _) => CheckIdle();
@@ -147,6 +149,41 @@ public sealed class TrayContext : ApplicationContext
             _icon.ShowBalloonTip(15_000, "GearTray is running without admin rights", Elevation.WithoutAdminNote +
                 " Choose \"Restart with admin rights\" in the tray menu.", ToolTipIcon.Warning);
     }
+
+    // ---------- notifications ----------
+
+    private string? _alertTitle;
+    private readonly List<(string Title, string Text)> _heldAlerts = [];
+
+    /// <summary>
+    /// Something looks wrong (from the history): a notification that opens Insights when clicked. While a game runs it
+    /// waits until the game has ended. Only the title is logged (the text can name programs).
+    /// </summary>
+    private void ShowAlert(string title, string text, bool evenInGame = false)
+    {
+        if (!evenInGame && _games?.RunningGame() is not null)
+        {
+            _heldAlerts.Add((title, text));
+            Log.Info($"Notification held until the game ends: {title}");
+            return;
+        }
+        _alertTitle = title.Length <= 63 ? title : title[..62] + "…";
+        _icon.ShowBalloonTip(15_000, _alertTitle, text.Length <= 250 ? text : text[..249] + "…", ToolTipIcon.Warning);
+        Log.Info($"Notification: {title}");
+    }
+
+    /// <summary>After a game: what waited, as one notification.</summary>
+    private void ShowHeldAlerts()
+    {
+        if (_heldAlerts.Count == 0 || _games?.RunningGame() is not null) return;
+        var held = _heldAlerts.ToList();
+        _heldAlerts.Clear();
+        if (held.Count == 1) ShowAlert(held[0].Title, held[0].Text);
+        else ShowAlert($"{held.Count} things happened while you played", string.Join("\n", held.Select(h => h.Title)));
+    }
+
+    /// <summary>The Insights tab's test button: shows one now, even in a game.</summary>
+    public void TestAlert() => ShowAlert("GearTray notifications work", "This is how GearTray tells you when something looks wrong. Click it to open Insights.", evenInGame: true);
 
     // ---------- history ----------
 
@@ -948,6 +985,7 @@ public sealed class TrayContext : ApplicationContext
         if (_form is { IsDisposed: false })
         {
             if (_form.WindowState == FormWindowState.Minimized) _form.WindowState = FormWindowState.Normal;
+            if (tabKey is not null) _form.SelectTab(tabKey);
             _form.Activate();
             return;
         }

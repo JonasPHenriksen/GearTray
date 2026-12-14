@@ -61,6 +61,12 @@ public sealed class SettingsForm : Form
     /// <summary>The key of the tab on show.</summary>
     public string? SelectedTabKey => _all.FirstOrDefault(t => t.Page == _tabs.SelectedTab)?.Key;
 
+    /// <summary>Show a tab by its key (if it's shown at all).</summary>
+    public void SelectTab(string key)
+    {
+        if (_all.FirstOrDefault(t => t.Key == key)?.Page is { } page && _tabs.TabPages.Contains(page)) _tabs.SelectedTab = page;
+    }
+
     protected override void OnLoad(EventArgs e)
     {
         Theme.Apply(this);

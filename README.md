@@ -120,9 +120,22 @@ there describes every column):
   a minute or longer.
 - **Programs that start by themselves** (checked hourly): what's new or gone
   in the Run keys, startup folders, the logon shell, scheduled tasks, and
-  services and drivers that start automatically. This is how most software,
-  and most malware, keeps itself running. Version and hash changes (a driver
-  or Defender update) don't count as new.
+  services and drivers that aren't disabled. This is how most software, and
+  most malware, keeps itself running. Version and hash changes (a driver or
+  Defender update) don't count as new.
+- **Uploading without a game** (1 MB/s for 10 minutes or more) and **running
+  hot** (CPU 95 °C or GPU 85 °C for 2 minutes or more).
+
+**Notifications** (switchable per kind) say when something looks wrong:
+- a Defender threat it didn't deal with, its protection off, or a new exclusion
+- a new program starting by itself (not Windows' own)
+- a game crash, an unclean shutdown, hardware, driver or disk errors, or a
+  disk's error count going up
+- the GPU busy without a game for 10 minutes or the CPU for 30, a long upload,
+  or memory nearly full
+- the CPU or GPU running hot
+
+They wait while a game runs, and clicking one opens Insights.
 - Optionally **every frame's time** in games, for finding stutter.
 
 Never recorded: key presses, mouse or controller input, window titles, which
@@ -137,7 +150,8 @@ Left out on purpose, for cost or privacy (decided 2026-12-13):
 
 - **Which program used the network.** Upload and download are recorded for the
   whole PC only, so an upload with no program to blame is the biggest
-  remaining blind spot for malware. Attributing traffic per program needs
+  remaining blind spot for malware. A long upload is noted and notified, with
+  the busiest program on the CPU as a hint, but not who sent it. Attributing traffic per program needs
   Windows' kernel network tracing (ETW) running all the time, which is too
   heavy for a tray app.
 - **Which program used the disk.** Same reason: per-program disk I/O needs the

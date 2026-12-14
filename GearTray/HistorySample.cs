@@ -280,7 +280,9 @@ internal static class HistorySample
             Console.WriteLine("  " + busy.Text);
             Check(written.Count == 1 && busy.Time == t0.AddMinutes(1), "a 3-minute busy stretch is written once, at its start");
             Check(busy.Text?.StartsWith("Busy without a game for 3 min (CPU 50%") == true, "it says how long and how busy");
-            Check(busy.Text?.Contains($"Busiest: {me}", StringComparison.OrdinalIgnoreCase) == true, $"the spinning program ({me}) is the busiest");
+            // Among the busiest, not necessarily first: a compiler still finishing a build can tie with it.
+            Check(busy.Text is string bt && bt.IndexOf("Busiest: ", StringComparison.Ordinal) is int bi and >= 0 && bt[bi..].Contains($"{me} ", StringComparison.OrdinalIgnoreCase),
+                $"the spinning program ({me}) is among the busiest");
 
             // A single busy minute isn't written.
             written.Clear();
@@ -359,6 +361,78 @@ internal static class HistorySample
             Check(written.Count == 0, "one minute of nearly full memory is not written");
         }
         finally { Volatile.Write(ref stop, true); }
+
+        // Notifications from the watcher: heat, a busy GPU and CPU, an upload, full memory.
+        var alerts = new List<(string Category, string Title, string Text)>();
+        var events = new List<string>();
+        var live = new BusyWatch((t, text) => { lock (events) events.Add(text); }, () => 0, () => [("fake-gpu.exe", 70)],
+            (c, title, text) => { lock (alerts) alerts.Add((c, title, text)); });
+        var spin2 = false;
+        var spinner2 = new Thread(() => { while (!Volatile.Read(ref spin2)) { } }) { IsBackground = true };
+        spinner2.Start();
+        try
+        {
+            var a0 = new DateTime(2026, 12, 14, 10, 0, 0);
+            void Feed(DateTime from, int minutes, int cpu, int gpu, int cpuTemp, int gpuTemp, double usedGb, double? up)
+            {
+                for (int m = 0; m < minutes; m++)
+                {
+                    for (int s = 0; s < 60; s++)
+                        live.OnSample(new PcSample(from.AddMinutes(m).AddSeconds(s), new PcStatsInfo(cpu, usedGb, 32, gpu, gpuTemp, 2, 16, CpuTemp: cpuTemp), null, up, null));
+                    Thread.Sleep(60);
+                }
+            }
+            Feed(a0, 1, 3, 1, 60, 50, 8, 0);
+            Feed(a0.AddMinutes(1), 3, 3, 1, 96, 50, 8, 0);   // CPU hot for 3 minutes
+            Feed(a0.AddMinutes(4), 1, 3, 1, 70, 50, 8, 0);
+            Check(alerts.Count(a => a.Title == "CPU running hot") == 1, $"CPU at 96 °C for 3 minutes: one notification ({alerts.Count})");
+            Check(events.Any(e => e == "CPU at 95 °C or more for 3 min (up to 96 °C)"), $"and one event when it cools down ({string.Join(" / ", events)})");
+            alerts.Clear(); events.Clear();
+            Feed(a0.AddMinutes(10), 11, 5, 60, 60, 70, 8, 0); // GPU busy for 11 minutes
+            Feed(a0.AddMinutes(21), 2, 3, 1, 60, 50, 8, 0);
+            var gpuAlert = alerts.FirstOrDefault(a => a.Title == "GPU busy without a game");
+            Console.WriteLine("  " + gpuAlert.Text);
+            Check(alerts.Count(a => a.Title == "GPU busy without a game") == 1 && gpuAlert.Text.Contains("fake-gpu.exe 70%"), "the GPU busy for 10 minutes: one notification naming the program");
+            alerts.Clear(); events.Clear();
+            Feed(a0.AddMinutes(30), 31, 40, 1, 60, 50, 8, 0); // CPU busy for 31 minutes (this program spinning)
+            Feed(a0.AddMinutes(61), 2, 3, 1, 60, 50, 8, 0);
+            var cpuAlert = alerts.FirstOrDefault(a => a.Title == "CPU busy without a game");
+            Console.WriteLine("  " + cpuAlert.Text);
+            Check(alerts.Count(a => a.Title == "CPU busy without a game") == 1 && cpuAlert.Text.Contains(me, StringComparison.OrdinalIgnoreCase), "the CPU busy for 30 minutes: one notification naming the program");
+            alerts.Clear(); events.Clear();
+            Feed(a0.AddMinutes(70), 11, 3, 1, 60, 50, 8, 2.0); // uploading 2 MB/s for 11 minutes
+            Feed(a0.AddMinutes(81), 2, 3, 1, 60, 50, 8, 0);
+            Console.WriteLine("  " + alerts.FirstOrDefault(a => a.Title == "Uploading without a game").Text);
+            Console.WriteLine("  " + events.FirstOrDefault(e => e.StartsWith("Uploading")));
+            Check(alerts.Count(a => a.Title == "Uploading without a game") == 1, "uploading for 10 minutes: one notification");
+            Check(events.Any(e => e.StartsWith("Uploading without a game for 11 min (1.3 GB sent, up to 2.0 MB/s)")), "and one event with how much was sent");
+            alerts.Clear(); events.Clear();
+            Feed(a0.AddMinutes(90), 3, 3, 1, 60, 50, 30, 0); // memory nearly full for 3 minutes
+            Feed(a0.AddMinutes(93), 2, 3, 1, 60, 50, 8, 0);
+            Check(alerts.Count(a => a.Title == "Memory nearly full") == 1, "memory nearly full for 2 minutes: one notification");
+            Check(alerts.All(a => a.Category == "busy"), "they are all 'busy' notifications");
+        }
+        finally { Volatile.Write(ref spin2, true); }
+        Check(BusyWatch.Columns("CPU at 95 °C or more for 40 min (up to 96 °C)") == ("CPU hot: 40 min, up to 96 °C", ""), "table cells for heat");
+        Check(BusyWatch.Columns("GPU at 85 °C or more for 3 min (up to 87 °C), in Skyrim Special Edition") == ("GPU hot: 3 min, up to 87 °C", "Skyrim Special Edition"), "table cells for heat in a game");
+        Check(BusyWatch.Columns("Uploading without a game for 11 min (1.3 GB sent, up to 2.0 MB/s). Busiest on the CPU meanwhile: OneDrive.exe 3%")
+              == ("Upload: 11 min, 1.3 GB", "CPU meanwhile: OneDrive.exe 3%"), "table cells for an upload");
+
+        // Which events become notifications.
+        Check(History.SecurityTitle(@"Defender quarantined Trojan:Win32/X (severe): C:\x.zip") is null, "a threat Defender dealt with: no notification (Defender shows its own)");
+        Check(History.SecurityTitle(@"Defender found Trojan:Win32/X (severe) and couldn't deal with it: C:\x.exe") == "Microsoft Defender found a threat", "a threat it couldn't deal with: notified");
+        Check(History.SecurityTitle(@"Defender now skips the program C:\x\miner.exe") == "Something was excluded from Defender's scans", "a new exclusion: notified");
+        Check(History.SecurityTitle(@"Defender now skips the file C:\x.zip (for now: it was restored or allowed)") is null, "your own restore: no notification");
+        Check(History.SecurityTitle("Defender's real-time protection was turned off") == "Defender's protection was turned off", "protection off: notified");
+        Check(History.ProblemTitle("crash") == "A game crashed" && History.ProblemTitle("update") is null, "crashes notify, updates don't");
+        Check(!StartupPrograms.IsNotable(new("scheduled task", @"\Microsoft\Windows\UpdateOrchestrator\Schedule Work", @"%systemroot%\system32\usoclient.exe")), "a Windows task: no notification");
+        Check(!StartupPrograms.IsNotable(new("service", "BITS", @"%SystemRoot%\System32\svchost.exe hosting %SystemRoot%\System32\qmgr.dll")), "a Windows service: no notification");
+        Check(StartupPrograms.IsNotable(new("service", "Evil", @"%SystemRoot%\System32\svchost.exe hosting C:\ProgramData\evil.dll")), "a shared service host running a DLL from elsewhere: notified");
+        Check(StartupPrograms.IsNotable(new("Run key entry", "Updater (you)", @"powershell.exe -w hidden -enc AAA")), "powershell starting by itself: notified");
+        Check(StartupPrograms.IsNotable(new("Run key entry", "Discord (you)", @"%USERPROFILE%\AppData\Local\Discord\Update.exe")), "a program from your folder: notified");
+        Check(StartupPrograms.IsNotable(new("driver", "vgk", @"\SystemRoot\System32\drivers\vgk.sys")), "a new kernel driver (anti-cheat, say): notified");
+        Check(!StartupPrograms.IsNotable(new("driver", "usbxhci2", @"\SystemRoot\System32\DriverStore\FileRepository\x.inf_amd64_0123456789abcdef\x.sys")),
+            "a device's driver from the driver store: no notification");
 
         // The Insights table's two cells, from each kind of text.
         var c1 = BusyWatch.Columns("Busy without a game for 42 min (CPU 93%, GPU 2%). Busiest: MsMpEng.exe 88%, firefox.exe 2.1%, dwm.exe 0.8%");
@@ -444,7 +518,7 @@ internal static class HistorySample
             Check(lines.Count == 0, $"a second check right after finds nothing new ({string.Join(" / ", lines)})");
             // Take one real entry out of the saved list and put a made-up one in.
             var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!;
-            var services = json["Parts"]!["services"]!.AsArray();
+            var services = json["Parts"]!["services2"]!.AsArray();
             string takenOut = services[0]!["Name"]!.GetValue<string>();
             services.RemoveAt(0);
             services.Add(new System.Text.Json.Nodes.JsonObject { ["Kind"] = "service", ["Name"] = "MadeUpService", ["Program"] = @"C:\made\up.exe" });

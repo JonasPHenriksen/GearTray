@@ -8,7 +8,8 @@ namespace GearTray.Util;
 
 /// <summary>
 /// The programs set to start by themselves: Run and RunOnce keys (the machine's and every account's), startup folders,
-/// the logon shell, enabled scheduled tasks, and services and drivers that start automatically. That is how most
+/// the logon shell, scheduled tasks (disabled ones too: Windows switches its own on and off) and services and drivers
+/// that aren't disabled (manual ones too: Windows moves some between manual and automatic). That is how most
 /// software (and most malware) keeps itself running. The history's hourly upkeep compares the list with the last one
 /// (kept in startup.json) and writes "startup" events for what is new or gone. Each entry is its place and name and
 /// the program's path, never its arguments, except for script hosts (powershell.exe, rundll32.exe…) where the
@@ -32,7 +33,8 @@ public static class StartupPrograms
     /// Reads the list now, compares it with the one in file and saves the new one; calls write(now, "startup", text) for
     /// each change. The first time it writes a single line with the counts.
     /// </summary>
-    public static void Check(string file, Action<DateTime, string, string> write)
+    /// <param name="onAdded">Also called with each new entry and its event text (for notifications).</param>
+    public static void Check(string file, Action<DateTime, string, string> write, Action<Entry, string>? onAdded = null)
     {
         Saved? old = null;
         try { if (File.Exists(file)) old = JsonSerializer.Deserialize<Saved>(File.ReadAllText(file)); }
@@ -58,7 +60,12 @@ public static class StartupPrograms
         }
         else
         {
-            foreach (var e in added.Take(MaxListed)) write(time, "startup", Cut($"Starts by itself now: the {e.Kind} {e.Name}: {e.Program}"));
+            foreach (var e in added.Take(MaxListed))
+            {
+                string text = Cut($"Starts by itself now: the {e.Kind} {e.Name}: {e.Program}");
+                write(time, "startup", text);
+                onAdded?.Invoke(e, text);
+            }
             if (added.Count > MaxListed) write(time, "startup", $"…and {added.Count - MaxListed} more new ones that start by themselves (a big install or update?)");
             foreach (var e in removed.Take(MaxListed)) write(time, "startup", Cut($"No longer starts by itself: the {e.Kind} {e.Name}"));
             if (removed.Count > MaxListed) write(time, "startup", $"…and {removed.Count - MaxListed} more no longer start by themselves");
@@ -118,10 +125,11 @@ public static class StartupPrograms
             }
             catch (Exception ex) { parts[name] = null; Log.Warn($"Startup programs ({name}): {ex.Message}"); }
         }
+        // A part's name changes when what it covers does: its next list is then a quiet first one, not a flood of "new".
         Part("run", RunKeys);
         Part("folders", StartupFolders);
-        Part("tasks", Tasks);
-        Part("services", Services);
+        Part("tasks2", Tasks);
+        Part("services2", Services);
         return parts;
     }
 
@@ -195,7 +203,6 @@ public static class StartupPrograms
             try { x = XElement.Load(file); }
             catch (Exception) { continue; }
             XNamespace ns = x.Name.Namespace;
-            if (string.Equals((string?)x.Element(ns + "Settings")?.Element(ns + "Enabled"), "false", StringComparison.OrdinalIgnoreCase)) continue;
             string name = Clean(file[root.Length..]);
             var actions = x.Element(ns + "Actions");
             var programs = new List<string>();
@@ -221,7 +228,7 @@ public static class StartupPrograms
         foreach (string name in all.GetSubKeyNames())
         {
             using var k = all.OpenSubKey(name);
-            if (k?.GetValue("Start") is not int start || start > 2) continue; // boot, system or automatic start only
+            if (k?.GetValue("Start") is not int start || start > 3) continue; // not disabled
             if (k.GetValue("Type") is not int type || (type & 0x80) != 0) continue; // per-user copies come and go with each sign-in
             string image = k.GetValue("ImagePath", "", RegistryValueOptions.DoNotExpandEnvironmentNames) as string ?? "";
             using var p = k.OpenSubKey("Parameters");
@@ -240,6 +247,32 @@ public static class StartupPrograms
         "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe", "bash.exe", "wsl.exe", "python.exe", "pythonw.exe",
         "node.exe", "java.exe", "javaw.exe",
     };
+
+    /// <summary>
+    /// Worth a notification: anything but Windows' own programs (a script host counts even from the Windows folder, and
+    /// so does its Temp folder), any change to the logon shell, and any new kernel driver except a device's driver from
+    /// the driver store. Windows' own programs come and go with its updates.
+    /// </summary>
+    public static bool IsNotable(Entry e)
+    {
+        if (e.Kind == "logon setting") return true;
+        // A new kernel driver always, unless it's a device's driver from Windows' driver store (new hardware).
+        if (e.Kind == "driver") return !e.Program.Contains(@"\DriverStore\", StringComparison.OrdinalIgnoreCase);
+        // A task can run several programs ("; "), a shared service host runs a DLL (" hosting "): any of them counts.
+        return e.Program.Split([" hosting ", "; "], StringSplitOptions.RemoveEmptyEntries).Any(NotWindows);
+
+        static bool NotWindows(string part)
+        {
+            string p = part.Trim();
+            if (p.StartsWith("COM handler", StringComparison.Ordinal)) return false;
+            string first = p.StartsWith('"') ? p[1..(p.IndexOf('"', 1) is int q and > 0 ? q : p.Length)] : p.Split(' ')[0];
+            if (Hosts.Contains(Path.GetFileName(first))) return true;
+            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            bool inWindows = new[] { "%SystemRoot%", "%windir%", @"\SystemRoot", @"System32\", @"\??\" + windows, windows }
+                .Any(w => p.TrimStart('"').StartsWith(w, StringComparison.OrdinalIgnoreCase));
+            return !inWindows || p.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase);
+        }
+    }
 
     /// <summary>A command's program (without its arguments), unless it's a script host: then the whole command.</summary>
     public static string Program(string command)

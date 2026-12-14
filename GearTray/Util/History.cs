@@ -59,7 +59,95 @@ public sealed class History : IDisposable
         _devices = devices;
         _isGame = isGame;
         _busy = new BusyWatch((time, text) => { lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, "busy", text)); },
-            () => FpsCounter.SessionFrames()?.Hitches);
+            () => FpsCounter.SessionFrames()?.Hitches, alert: (category, title, text) => Alert(category, title, text));
+    }
+
+    // ---------- notifications ----------
+
+    /// <summary>Something looks wrong (title, text): raised on any thread; the tray shows it as a notification.</summary>
+    public event Action<string, string>? AlertRaised;
+
+    private readonly object _alertGate = new();
+    private readonly Dictionary<string, DateTime> _alertedAt = [];
+    private List<(string Category, string Title, string Text)>? _alertBatch;
+
+    private static bool On(HistorySettings cfg, string category) => category switch
+    {
+        "security" => cfg.NotifySecurity,
+        "startup" => cfg.NotifyStartup,
+        "problems" => cfg.NotifyProblems,
+        "busy" => cfg.NotifyBusy,
+        "hot" => cfg.NotifyHot,
+        _ => false,
+    };
+
+    /// <summary>
+    /// A notification, if its kind is switched on: none for things over a day old (the first look back 30 days), the
+    /// live ones (busy, hot) at most once an hour per title, and the hourly upkeep's ones gathered into one.
+    /// </summary>
+    private void Alert(string category, string title, string text, DateTime? happened = null)
+    {
+        var cfg = _settings();
+        if (!cfg.Enabled || !cfg.Notify || !On(cfg, category)) return;
+        if (happened is DateTime t && DateTime.Now - t > TimeSpan.FromHours(24)) return;
+        lock (_alertGate)
+        {
+            if (category is "busy" or "hot")
+            {
+                if (_alertedAt.TryGetValue(title, out var last) && DateTime.Now - last < TimeSpan.FromHours(1)) return;
+                _alertedAt[title] = DateTime.Now;
+            }
+            if (_alertBatch is not null) { _alertBatch.Add((category, title, text)); return; }
+        }
+        AlertRaised?.Invoke(title, text);
+    }
+
+    /// <summary>The upkeep's notifications as one: a single one as it is, several as a count and their first lines.</summary>
+    private void FlushAlerts()
+    {
+        List<(string Category, string Title, string Text)> batch;
+        lock (_alertGate)
+        {
+            batch = _alertBatch ?? [];
+            _alertBatch = null;
+        }
+        if (batch.Count == 0) return;
+        if (batch.Count == 1) { AlertRaised?.Invoke(batch[0].Title, batch[0].Text); return; }
+        var kinds = batch.Select(b => b.Category).Distinct().ToList();
+        string title = kinds.Count > 1 ? $"{batch.Count} things to look at" : kinds[0] switch
+        {
+            "security" => $"Microsoft Defender: {batch.Count} alerts",
+            "startup" => $"{batch.Count} new programs start by themselves",
+            "problems" => $"Windows reported {batch.Count} problems",
+            _ => $"{batch.Count} things to look at",
+        };
+        AlertRaised?.Invoke(title, string.Join("\n", batch.Select(b => kinds.Count > 1 ? $"{b.Title}: {b.Text}" : b.Text)));
+    }
+
+    /// <summary>What Windows reported, as a notification title, or null for kinds that aren't problems.</summary>
+    internal static string? ProblemTitle(string kind) => kind switch
+    {
+        "crash" => "A game crashed",
+        "shutdown" => "Windows wasn't shut down cleanly",
+        "hardware" => "Hardware error",
+        "driver" => "Graphics driver problem",
+        "disk" => "Disk error",
+        _ => null,
+    };
+
+    /// <summary>
+    /// A Defender event as a notification title, or null when it needs none: what Defender dealt with itself (it shows
+    /// its own notification), what you did (restoring a file), and an exclusion being removed.
+    /// </summary>
+    internal static string? SecurityTitle(string text)
+    {
+        if (!WindowsProblems.IsSecurityAlert(text)) return null;
+        if (text.StartsWith("Restored from", StringComparison.Ordinal) || text.Contains("(for now: it was restored or allowed)", StringComparison.Ordinal)) return null;
+        if (System.Text.RegularExpressions.Regex.IsMatch(text, @"^Defender (quarantined|removed|cleaned|blocked) ")) return null;
+        if (text.StartsWith("Defender now skips", StringComparison.Ordinal)) return "Something was excluded from Defender's scans";
+        if (text.StartsWith("Tamper protection", StringComparison.Ordinal)) return "Tamper protection stopped a change";
+        if (text.Contains("turned off", StringComparison.Ordinal)) return "Defender's protection was turned off";
+        return "Microsoft Defender found a threat";
     }
 
     /// <summary>The "what was busy" watcher (for the cost measurement).</summary>
@@ -112,7 +200,8 @@ public sealed class History : IDisposable
             }
         }
         // Outside _gate: the watcher has its own lock and takes _gate when it writes.
-        if (cfg.BusyPrograms) { _busyOn = true; _busy.OnSample(s); }
+        // Uploads are watched only while the network is being recorded.
+        if (cfg.BusyPrograms) { _busyOn = true; _busy.OnSample(cfg.Network ? s : s with { Up = null }); }
         else if (_busyOn) { _busyOn = false; _busy.Finish(); }
         if (DateTime.UtcNow - _flushedAt > TimeSpan.FromSeconds(30)) Flush();
     }
@@ -415,9 +504,15 @@ public sealed class History : IDisposable
         var done = new TaskCompletionSource();
         var t = new Thread(() =>
         {
+            lock (_alertGate) _alertBatch = []; // what the upkeep finds becomes one notification at its end
             try { DoUpkeep(force); }
             catch (Exception ex) { Log.Warn("History upkeep: " + ex.Message); }
-            finally { Volatile.Write(ref _upkeepBusy, 0); done.SetResult(); }
+            finally
+            {
+                try { FlushAlerts(); } catch (Exception ex) { Log.Warn("History notifications: " + ex.Message); }
+                Volatile.Write(ref _upkeepBusy, 0);
+                done.SetResult();
+            }
         }) { IsBackground = true, Priority = ThreadPriority.Lowest, Name = "GearTray history upkeep" };
         t.Start();
         return done.Task;
@@ -438,11 +533,13 @@ public sealed class History : IDisposable
             state.EventsUntil = WindowsProblems.Read(since, (time, kind, text) =>
             {
                 lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
+                if (ProblemTitle(kind) is string title) Alert("problems", title, text, time);
             }, _isGame);
             // Defender's findings have their own mark, so the first run after they were added also looks back 30 days.
             state.SecurityUntil = WindowsProblems.ReadDefender(state.SecurityUntil ?? DateTime.Now.AddDays(-30), (time, kind, text) =>
             {
                 lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
+                if (SecurityTitle(text) is string title) Alert("security", title, text, time);
             });
         }
         if (cfg.Startup)
@@ -451,6 +548,10 @@ public sealed class History : IDisposable
             StartupPrograms.Check(Path.Combine(Directory, "startup.json"), (time, kind, text) =>
             {
                 lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
+            }, (entry, text) =>
+            {
+                if (StartupPrograms.IsNotable(entry))
+                    Alert("startup", "A new program starts by itself", text.Replace("Starts by itself now: the ", "", StringComparison.Ordinal));
             });
         }
         if (cfg.BusyPrograms)
@@ -507,9 +608,21 @@ public sealed class History : IDisposable
     private void DiskRows()
     {
         var today = DateTime.Today;
+        List<Dictionary<string, string>> before = [];
+        try { before = ReadLatestDisks(Directory); } catch (Exception) { }
         foreach (var d in DiskHealth.Read())
+        {
             Add("disks.csv", DiskHeader, Csv.Line(today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), d.Name, d.Model, Math.Round(d.SizeGb),
                 d.FreeGb is double f ? Math.Round(f, 1) : null, d.Drives, d.TempC, d.WearPct, d.SparePct, d.MediaErrors, d.PowerOnHours, d.UnsafeShutdowns));
+            // Media errors going up (data the disk couldn't read back) is the early sign of a failing disk.
+            var last = before.FirstOrDefault(r => r.Str("disk") == d.Name && r.Str("model") == d.Model);
+            if (last is not null && long.TryParse(last.Str("media_errors"), out long was) && d.MediaErrors is long now && now > was)
+            {
+                string text = $"{d.Name} ({d.Model}, {d.Drives}): media errors went from {was} to {now}. Keep a backup of what matters on it";
+                Event("disk", text);
+                Alert("problems", "Disk errors went up", text);
+            }
+        }
     }
 
     /// <summary>A daily.csv row for every finished day that has rows and no summary yet.</summary>
@@ -967,10 +1080,12 @@ public sealed class History : IDisposable
                                 for 2 minutes or more) or a game stuttered (3 or more frames over 50 ms within 10 s): the
                                 three busiest programs by name with their share of the whole CPU (and GPU), and in games
                                 the game's own share; and memory nearly full (90% or more for 2 minutes or more) with
-                                the three programs holding the most at its peak. background: Microsoft Defender's scans
+                                the three programs holding the most at its peak; uploading without a game (1 MB/s for
+                                10 minutes or more: how much, and the busiest program on the CPU meanwhile); and the CPU
+                                at 95 °C or the GPU at 85 °C for 2 minutes or more. background: Microsoft Defender's scans
                                 of a minute or longer. startup (checked hourly): a program that now starts by itself, or
-                                no longer does: Run keys, startup folders, the logon shell, enabled scheduled tasks,
-                                services and drivers that start automatically; the program's path (with arguments only
+                                no longer does: Run keys, startup folders, the logon shell, scheduled tasks, services
+                                and drivers that aren't disabled; the program's path (with arguments only
                                 for script hosts like powershell.exe or rundll32.exe). The first check lists only counts.
         batteries-YYYY-MM.csv   Battery level of the mouse, headset, spare battery and controller, when it changes.
         disks.csv               Once a day per disk: size, free space, temperature, NVMe wear and spare, media errors,

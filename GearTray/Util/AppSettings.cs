@@ -103,6 +103,19 @@ public sealed class HistorySettings
     /// <summary>New and removed programs that start by themselves (Run keys, startup folders, tasks, services, drivers), hourly.</summary>
     public bool Startup { get; set; } = true;
 
+    /// <summary>Windows notifications when the history notices something wrong (each kind needs its part recorded).</summary>
+    public bool Notify { get; set; } = true;
+    /// <summary>Defender: a threat it didn't deal with, protection off, tamper protection, a new exclusion.</summary>
+    public bool NotifySecurity { get; set; } = true;
+    /// <summary>A new program that starts by itself, Windows' own left out.</summary>
+    public bool NotifyStartup { get; set; } = true;
+    /// <summary>Game crashes, unexpected shutdowns, hardware, driver and disk errors.</summary>
+    public bool NotifyProblems { get; set; } = true;
+    /// <summary>Busy without a game for long (GPU 10 min, CPU 30 min), uploading for 10 min, memory nearly full.</summary>
+    public bool NotifyBusy { get; set; } = true;
+    /// <summary>CPU at 95 °C or GPU at 85 °C for 2 minutes.</summary>
+    public bool NotifyHot { get; set; } = true;
+
     /// <summary>Compress finished files older than this many days; 0 = never.</summary>
     public int CompressAfterDays { get; set; } = 7;
     /// <summary>Delete the per-second and per-minute rows after this many days; 0 = keep them. Summaries stay.</summary>

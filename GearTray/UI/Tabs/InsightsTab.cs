@@ -29,6 +29,12 @@ internal sealed class InsightsTab : SettingsTab
     private readonly TextTable _busyTable = new();
     private readonly CheckBox _startupOn = Check("New programs that start by themselves: Run keys, startup folders, tasks, services, drivers (hourly)");
     private readonly TextTable _startupTable = new();
+    private readonly CheckBox _notifyOn = new() { Text = "Notify me when something looks wrong", AutoSize = true };
+    private readonly CheckBox _nSecurity = Check("Defender: a threat it didn't deal with, its protection turned off, or something excluded from its scans");
+    private readonly CheckBox _nStartup = Check("A new program set to start by itself (Windows' own left out)");
+    private readonly CheckBox _nProblems = Check("A game crashed, Windows wasn't shut down cleanly, hardware, driver or disk errors");
+    private readonly CheckBox _nBusy = Check("Busy without a game: GPU for 10 min, CPU for 30 min, uploading for 10 min, memory nearly full");
+    private readonly CheckBox _nHot = Check("Running hot: the CPU at 95 °C or the GPU at 85 °C for 2 minutes");
     private readonly Label _cost = new() { AutoSize = true, MaximumSize = new Size(580, 0), Margin = new Padding(3, 4, 3, 4) };
 
     private readonly NumericUpDown _compress = new() { Minimum = 0, Maximum = 365, Width = 60 };
@@ -109,6 +115,14 @@ internal sealed class InsightsTab : SettingsTab
         rec.Note("Never recorded: key presses, mouse or controller input, window titles, which programs you use (beyond what was busy, " +
                  "above), music or video, the screen, sound, serial numbers, network addresses or your weather place.");
         rec.Span(_cost);
+
+        var notify = AddSection("notifications", "Notifications");
+        notify.Span(_notifyOn);
+        foreach (var c in new[] { _nSecurity, _nStartup, _nProblems, _nBusy, _nHot }) notify.Span(c);
+        notify.Note("Each comes from its part of the recording above, so it needs that part switched on. Windows' reports, Defender and " +
+                    "new programs are checked hourly; the rest as it happens. While you play, they wait until the game has ended. " +
+                    "Click one to open this tab.");
+        notify.Span(Ui.Button("Show a test notification", (_, _) => Tray.TestAlert()));
         Bind();
 
         var storage = AddSection("storage", "Storage and cleanup");
@@ -133,6 +147,8 @@ internal sealed class InsightsTab : SettingsTab
         _perf.Checked = h.Performance; _net.Checked = h.Network; _sessionsOn.Checked = h.Sessions; _batteriesOn.Checked = h.Batteries;
         _eventsOn.Checked = h.Events; _hardwareOn.Checked = h.Hardware; _windowsOn.Checked = h.WindowsProblems; _framesOn.Checked = h.FrameTimes;
         _busyOn.Checked = h.BusyPrograms; _startupOn.Checked = h.Startup;
+        _notifyOn.Checked = h.Notify; _nSecurity.Checked = h.NotifySecurity; _nStartup.Checked = h.NotifyStartup;
+        _nProblems.Checked = h.NotifyProblems; _nBusy.Checked = h.NotifyBusy; _nHot.Checked = h.NotifyHot;
         _compress.Value = Math.Clamp(h.CompressAfterDays, 0, 365);
         _keepDetail.Value = Math.Clamp(h.KeepDetailDays, 0, 3650);
         _keepFrames.Value = Math.Clamp(h.KeepFrameTimesDays, 0, 365);
@@ -143,6 +159,9 @@ internal sealed class InsightsTab : SettingsTab
         On(_perf, v => h.Performance = v); On(_net, v => h.Network = v); On(_sessionsOn, v => h.Sessions = v); On(_batteriesOn, v => h.Batteries = v);
         On(_eventsOn, v => h.Events = v); On(_hardwareOn, v => h.Hardware = v); On(_windowsOn, v => h.WindowsProblems = v); On(_framesOn, v => h.FrameTimes = v);
         On(_busyOn, v => h.BusyPrograms = v); On(_startupOn, v => h.Startup = v);
+        _notifyOn.CheckedChanged += (_, _) => { h.Notify = _notifyOn.Checked; Save(); EnableParts(); };
+        On(_nSecurity, v => h.NotifySecurity = v); On(_nStartup, v => h.NotifyStartup = v); On(_nProblems, v => h.NotifyProblems = v);
+        On(_nBusy, v => h.NotifyBusy = v); On(_nHot, v => h.NotifyHot = v);
         _compress.ValueChanged += (_, _) => { h.CompressAfterDays = (int)_compress.Value; Save(); };
         _keepDetail.ValueChanged += (_, _) => { h.KeepDetailDays = (int)_keepDetail.Value; Save(); };
         _keepFrames.ValueChanged += (_, _) => { h.KeepFrameTimesDays = (int)_keepFrames.Value; Save(); };
@@ -153,6 +172,8 @@ internal sealed class InsightsTab : SettingsTab
     private void EnableParts()
     {
         foreach (var c in new[] { _perf, _net, _sessionsOn, _batteriesOn, _eventsOn, _hardwareOn, _windowsOn, _busyOn, _startupOn, _framesOn }) c.Enabled = _enabled.Checked;
+        _notifyOn.Enabled = _enabled.Checked;
+        foreach (var c in new[] { _nSecurity, _nStartup, _nProblems, _nBusy, _nHot }) c.Enabled = _enabled.Checked && _notifyOn.Checked;
     }
 
     // ---------- loading ----------
