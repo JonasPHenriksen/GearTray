@@ -56,6 +56,19 @@ public sealed class SettingsForm : Form
         _tabs.SelectedIndexChanged += (_, _) => SwitchTab();
         Shown += async (_, _) => { await ReloadAll(); SwitchTab(); };
         FormClosing += (_, _) => _active?.Deactivated();
+        FormClosed += (_, _) =>
+        {
+            // The tray outlives this window: let go of its events, so the closed window can be freed.
+            foreach (var tab in _all)
+            {
+                try { tab.Closed(); }
+                catch (Exception ex) { Log.Error($"Closing the {tab.Title} tab", ex); }
+            }
+            // Hidden tabs aren't part of the window, so closing it doesn't dispose them.
+            foreach (var tab in _all)
+                if (!_tabs.TabPages.Contains(tab.Page)) tab.Page.Dispose();
+            _tray.SaveSettingsIfPending(); // a change still waiting (a slider just moved) is written now
+        };
     }
 
     /// <summary>The key of the tab on show.</summary>

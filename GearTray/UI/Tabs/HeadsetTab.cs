@@ -156,7 +156,7 @@ internal sealed class HeadsetTab : SettingsTab
             Tray.SaveSettings();
             _offIdleMinutes.Enabled = _offIdle.Checked && _dashboard.Checked;
         };
-        _offIdleMinutes.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.OffWhenIdleMinutes = (int)_offIdleMinutes.Value; Tray.SaveSettings(); };
+        _offIdleMinutes.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.OffWhenIdleMinutes = (int)_offIdleMinutes.Value; Tray.SaveSettingsSoon(); };
         var screenSettings = Tray.Settings.HeadsetScreen;
         _dashboard.Checked = screenSettings.Dashboard;
         _screenMedia.Checked = screenSettings.ShowNowPlaying;
@@ -166,11 +166,11 @@ internal sealed class HeadsetTab : SettingsTab
         _secHome.Value = Math.Clamp(screenSettings.ClockSeconds, 2, 300);
         _secMedia.Value = Math.Clamp(screenSettings.NowPlayingSeconds, 2, 300);
         _secStats.Value = Math.Clamp(screenSettings.PcStatsSeconds, 2, 300);
-        _secHome.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.ClockSeconds = (int)_secHome.Value; Tray.SaveSettings(); };
-        _secMedia.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.NowPlayingSeconds = (int)_secMedia.Value; Tray.SaveSettings(); };
-        _secStats.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.PcStatsSeconds = (int)_secStats.Value; Tray.SaveSettings(); };
+        _secHome.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.ClockSeconds = (int)_secHome.Value; Tray.SaveSettingsSoon(); };
+        _secMedia.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.NowPlayingSeconds = (int)_secMedia.Value; Tray.SaveSettingsSoon(); };
+        _secStats.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.PcStatsSeconds = (int)_secStats.Value; Tray.SaveSettingsSoon(); };
         _pingHost.Text = screenSettings.PingHost;
-        _pingHost.TextChanged += (_, _) => { Tray.Settings.HeadsetScreen.PingHost = _pingHost.Text.Trim(); Tray.SaveSettings(); };
+        _pingHost.TextChanged += (_, _) => { Tray.Settings.HeadsetScreen.PingHost = _pingHost.Text.Trim(); Tray.SaveSettingsSoon(); };
         const string weatherHint = "a town or city; leave empty for none";
         _weatherPlace.Text = screenSettings.WeatherPlace;
         _weatherFound.Text = screenSettings.WeatherLatitude is not null ? screenSettings.WeatherFound

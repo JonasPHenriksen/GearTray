@@ -108,5 +108,27 @@ public static class Csv
         row.TryGetValue(column, out var s) && DateTime.TryParseExact(s, TimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var t) ? t
         : row.TryGetValue(column, out s) && DateTime.TryParseExact(s, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out t) ? t : null;
 
-    public static void Append(string path, string text) => File.AppendAllText(path, text, Utf8);
+    /// <summary>Files already checked for a cut-off last line in this run.</summary>
+    private static readonly HashSet<string> Checked = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Adds text at the end of a file. The first time in a run, a file that ends mid-line (a power cut while it was
+    /// written) gets a line break first, so the half line doesn't swallow the next row.
+    /// </summary>
+    public static void Append(string path, string text)
+    {
+        bool check;
+        lock (Checked) check = !Checked.Contains(path);
+        using var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+        bool cut = false;
+        if (check && fs.Length > 0)
+        {
+            fs.Seek(-1, SeekOrigin.End);
+            cut = fs.ReadByte() != '\n';
+        }
+        fs.Seek(0, SeekOrigin.End);
+        var bytes = Utf8.GetBytes(cut ? "\n" + text : text);
+        fs.Write(bytes);
+        if (check) lock (Checked) Checked.Add(path);
+    }
 }

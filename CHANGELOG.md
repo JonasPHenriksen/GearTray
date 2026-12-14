@@ -1,5 +1,111 @@
 # Changelog
 
+## 0.21.1 (2026-12-14)
+
+A round of fixes from a full review of the code.
+
+- **FPS goes blank when a game stops drawing.** Minimised or paused, a game
+  kept its last FPS on the base station and in the history. The trace's time
+  stamps came as clock time, not as the counter GearTray compares them with,
+  so "nothing for 3 s" never fired. They now stay counter ticks.
+- **Screen keys hold up better.** When a set of screens is made by turning
+  every screen on and then the others off, GearTray now waits until the wanted
+  screens stay on and tries up to three times before giving up: a screen that
+  had just woken could drop off for a moment, and that made one switch fail on
+  14 December. The last resort no longer hands Windows a screen that isn't
+  there. "Keep this screen?" is asked by what is really showing, also after a
+  switch that failed halfway, and a switch back that fails turns every screen
+  on.
+- **Clicking a notification opens Insights.** It never did: the click was
+  checked against the tray icon's balloon title, which showing a notification
+  doesn't set.
+- **Typing isn't blocked after Win+L.** A Windows key let go on the lock screen
+  never reached GearTray, so with the Shortcuts list on, ordinary keys were
+  taken for Win+key and blocked until the Windows key was tapped again. GearTray
+  now asks Windows whether the Windows key is really down.
+- **Keyboard hook.** Keys sent by programs without admin rights no longer start
+  key or text macros, aren't remapped and aren't recorded into a macro (screen
+  keys and shortcut blocking still apply), so such a program can't type with
+  GearTray's admin rights. An error inside the hook passes the key on instead
+  of ending GearTray. The watchdog writes to the log from another thread, not
+  from the hook's own, and says what it knows ("it had stopped being called")
+  instead of always blaming a slow answer.
+- **Macros.** A screen key pressed while a macro plays (or a macro while a slow
+  screen switch runs) is no longer lost. A macro on Ctrl, Shift or Alt + key
+  waits (up to half a second) until those are let go, so Ctrl+F5 playing "a"
+  no longer gives Ctrl+A. Sending Pause no longer sends Ctrl.
+- **Windows' shortcut settings.** A `windows-shortcuts.json` that can't be read
+  is left alone, with Windows' settings as they are, instead of having the
+  values GearTray already changed saved over the originals.
+- **FPS counter, further.** A trace stopped from outside is noticed and started
+  again. The DirectX providers are enabled for their present events only (the
+  old way if Windows refuses the filter). A trace left running by a GearTray
+  that crashed is stopped at the next start. A failed DxgKrnl add is tried
+  again once a minute, not every second with a warning each time.
+- **Sensors.** The PawnIO handle isn't left open when the module file can't be
+  read. The first CPU reading after start is a real one, not 0 %. NVML's
+  functions are looked up before it is started.
+- **Devices.** A keyboard that Windows lists but that doesn't answer no longer
+  causes rescan after rescan. A keyboard opened again after its connection died
+  gets its look back. The Razer keyboard's fallbacks also catch the error the
+  HID layer really throws. A program profile's headset EQ is no longer saved in
+  the base station on every switch; an active profile's mouse profile and EQ
+  are put back when GearTray exits; and the log no longer names the program
+  that came to the front when a profile ends.
+- **Keyboard effects.** A frame equal to the last one isn't sent again (except
+  every 2 s), so a quiet audio meter or a still picture doesn't keep the device
+  thread busy. A stop that timed out can no longer leave two effect threads
+  running.
+- **Base-station screen.** A late update while GearTray exits can't crash it.
+  "Keep the screen on while a video plays" has a real 5 s limit on powercfg
+  and tries again 10 minutes after a failure instead of never. A media player
+  that doesn't answer is asked again only after 15 s, with its last title kept
+  meanwhile. A failed weather request for the old place no longer delays the
+  new place.
+- **History.** The compress and keep-for rules also apply to files written
+  since GearTray started. Compressing is safe against a crash or power cut
+  (written beside the old file, flushed to the disk, then swapped), and only
+  one clean-up runs at a time. A file's age comes from the date in its name, so
+  a repair doesn't make old files new. The event readers' marks are saved
+  before the daily part, and each daily step runs on its own. No false "stopped
+  unexpectedly" after switching the history on mid-run. A line cut short by a
+  power cut no longer swallows the next row. Defender's file paths are written
+  without the download address and with the user's folder as `%USERPROFILE%`,
+  and an address excluded from its scans without the address. No second set of
+  disk rows for one day. The day's summary includes its last minute. Busy, hot
+  and memory notifications aren't held back while the hourly upkeep runs.
+- **Settings window.** A closed window is let go of straight away. Sliders,
+  number boxes and the server name are saved once the changes pause, not on
+  every step. The "Start GearTray when I sign in" box no longer runs schtasks on
+  the window's thread. On exit the window closes before the keyboard hook and
+  the effects are shut down.
+- **Command line and tests.** An unknown or mistyped command (also after
+  `--trace` or `;;`) prints "Unknown command" and exits with code 2; it used to
+  start GearTray, which opened the running GearTray's window. `--screenshot`
+  only renders the window: no second tray icon, keyboard hook or base-station
+  screen, and nothing written to the history or the settings. `--screen-keys`
+  and `--add-screen-macro` refuse while GearTray runs, as `--history-repair` on
+  the real history already did. `--history-sample DIR` writes only into a new
+  or empty folder, or one holding an earlier sample (`geartray-sample.txt`).
+  `--startup-check` needs admin rights and says so. `--kb-keys-test`,
+  `--kb-frame-test` and `--kb-exit-test` put the saved keyboard look back, and
+  `--mouse-button-test` what the wheel click did before (not always middle
+  click). `--fps-test` and `--fps-watch` use their own trace session and leave
+  a running GearTray's FPS counter alone. `--settings-test` puts the settings
+  path back for the commands after it. The self-tests use temp folders with
+  random names. `--shortcut-test` has two new offline checks for the Windows
+  key fix. Lines logged by command-line runs are marked `(cli)`, and logged
+  errors carry the stack trace.
+- README: brought in line with the code (exe size, the mouse by cable, game
+  mode, the Shortcuts list, screen keys, the settings import that's gone, what
+  the history names, the stutter rule, keys from programs without admin
+  rights, the whole command list, the source layout); a `global.json` keeps
+  the build on a .NET 10 SDK.
+
+So far the FPS in a game, the screen keys on the three monitors, the
+notification click and typing after Win+L have only been checked by reading
+and offline tests, and want a look in real use.
+
 ## 0.21.0 (2026-12-14)
 
 - **Notifications when something looks wrong.** A new Notifications section

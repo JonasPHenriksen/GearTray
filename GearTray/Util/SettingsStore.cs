@@ -11,15 +11,29 @@ namespace GearTray.Util;
 /// </summary>
 public static class SettingsStore
 {
-    public static string FilePath { get; private set; } = Path.Combine(Log.Directory, "settings.json");
+    private static readonly string RealPath = Path.Combine(Log.Directory, "settings.json");
+    public static string FilePath { get; private set; } = RealPath;
     private static string Folder => Path.GetDirectoryName(FilePath)!;
     private static string BackupPath => FilePath + ".bak";
 
-    /// <summary>Diagnostics (--settings-test): work in another folder, never on the real settings.</summary>
-    public static void UseFolderForTest(string dir)
+    /// <summary>
+    /// Diagnostics (--settings-test): work in another folder, never on the real settings. Null goes back to the real
+    /// file, so later commands of the same run (chained with ";;") don't work on the test's copy.
+    /// </summary>
+    public static void UseFolderForTest(string? dir)
     {
-        FilePath = Path.Combine(dir, "settings.json");
+        FilePath = dir is null ? RealPath : Path.Combine(dir, "settings.json");
         LoadProblem = null;
+    }
+
+    /// <summary>
+    /// The saved settings, or null when there's no file or it can't be read. Unlike Load it changes nothing: no backup
+    /// copy, nothing set aside (for the command line, which must leave the installed GearTray's files alone).
+    /// </summary>
+    public static T? Peek<T>() where T : class
+    {
+        try { return File.Exists(FilePath) ? JsonSerializer.Deserialize<T>(File.ReadAllText(FilePath), Options) : null; }
+        catch (Exception ex) { Log.Warn("Settings file unreadable: " + ex.Message); return null; }
     }
 
     /// <summary>Set by Load when the settings file couldn't be read: what was used instead. Null when all was well.</summary>

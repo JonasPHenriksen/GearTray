@@ -15,8 +15,18 @@ public sealed class EffectEngine : IDisposable
     private const int Rows = RazerHuntsmanElite.MatrixRows, Cols = RazerHuntsmanElite.MatrixCols, KeyRows = 6;
     private readonly DeviceManager _devices;
     private Thread? _thread;
-    private volatile bool _stop;
+    private RunSignal? _run;
     private int _inFlight;
+
+    /// <summary>
+    /// One per run, captured by that run's thread and the frames it queues: a thread that outlived its Stop (blocked
+    /// past the 2 s wait) keeps its own stop set, so a later Start can never bring it back.
+    /// </summary>
+    private sealed class RunSignal
+    {
+        public volatile bool Stop;
+        public volatile bool FrameFailed; // a queued frame failed on the device thread: send the next one regardless
+    }
     private long _lastErrorLog;
 
     public EffectEngine(DeviceManager devices) => _devices = devices;
@@ -28,9 +38,9 @@ public sealed class EffectEngine : IDisposable
     public void Start(KeyboardLighting look, AmbientOptions ambient, Util.KeyboardLightingSettings? settings = null)
     {
         Stop();
-        _stop = false;
         _settings = settings;
-        _thread = new Thread(() => Run(look, ambient)) { IsBackground = true, Name = "GearTray keyboard effect", Priority = ThreadPriority.BelowNormal };
+        var run = _run = new RunSignal();
+        _thread = new Thread(() => Run(look, ambient, run)) { IsBackground = true, Name = "GearTray keyboard effect", Priority = ThreadPriority.BelowNormal };
         _thread.Start();
     }
 
@@ -39,14 +49,15 @@ public sealed class EffectEngine : IDisposable
     public void Stop()
     {
         if (_thread is null) return;
-        _stop = true;
+        if (_run is not null) _run.Stop = true;
         _thread.Join(2000);
         _thread = null;
+        _run = null;
         Status = "not running";
         _ = _devices.RunAsync(() => _devices.Get<RazerHuntsmanElite>()?.EndFrames());
     }
 
-    private void Run(KeyboardLighting look, AmbientOptions opt)
+    private void Run(KeyboardLighting look, AmbientOptions opt, RunSignal run)
     {
         IScreenSampler? sampler = null;
         AudioMeter? meter = null;
@@ -85,9 +96,15 @@ public sealed class EffectEngine : IDisposable
             float left = 0, right = 0;
             var clock = Stopwatch.StartNew();
 
+            // The last frame really queued to the keyboard: an equal one (silence, no key pressed, a still picture) isn't
+            // sent again, except every 2 s as a keep-alive, so the shared device thread isn't kept busy for nothing.
+            var sent = new byte[frame.Length];
+            bool haveSent = false;
+            long sentAt = 0;
+
             string runningStatus = Status;
             long failingSince = 0;
-            while (!_stop)
+            while (!run.Stop)
             {
                 long start = clock.ElapsedMilliseconds;
                 try
@@ -131,7 +148,8 @@ public sealed class EffectEngine : IDisposable
                     Status = "trying again: " + ex.Message;
                     sampler?.Dispose(); sampler = null;
                     meter?.Dispose(); meter = null;
-                    for (int i = 0; i < 20 && !_stop; i++) Thread.Sleep(100);
+                    haveSent = false;
+                    for (int i = 0; i < 20 && !run.Stop; i++) Thread.Sleep(100);
                     continue;
                 }
                 for (int i = 0; i < frame.Length; i++)
@@ -139,7 +157,15 @@ public sealed class EffectEngine : IDisposable
                     shown[i] += (target[i] - shown[i]) * smoothing;
                     frame[i] = (byte)Math.Clamp(shown[i] * brightness, 0, 255);
                 }
-                Send(frame);
+                if (run.FrameFailed) { run.FrameFailed = false; haveSent = false; }
+                long sendNow = clock.ElapsedMilliseconds;
+                bool same = haveSent && sendNow - sentAt < 2000 && frame.AsSpan().SequenceEqual(sent);
+                if (!same && Send(frame, run))
+                {
+                    frame.CopyTo(sent, 0);
+                    haveSent = true;
+                    sentAt = sendNow;
+                }
                 int wait = (int)(1000 / fps - (clock.ElapsedMilliseconds - start));
                 if (wait > 0) Thread.Sleep(wait);
             }
@@ -156,18 +182,20 @@ public sealed class EffectEngine : IDisposable
         }
     }
 
-    private void Send(byte[] frame)
+    /// <summary>Queues the frame for the keyboard; false when it was dropped because the last one is still being sent.</summary>
+    private bool Send(byte[] frame, RunSignal run)
     {
-        if (Interlocked.Exchange(ref _inFlight, 1) == 1) return; // keyboard still busy: skip this frame
+        if (Interlocked.Exchange(ref _inFlight, 1) == 1) return false; // keyboard still busy: skip this frame
         var copy = (byte[])frame.Clone();
         _ = _devices.RunAsync(() =>
         {
             try
             {
-                if (!_stop && _devices.Get<RazerHuntsmanElite>() is { Connected: true } kb) kb.SendFrame(copy);
+                if (!run.Stop && _devices.Get<RazerHuntsmanElite>() is { Connected: true } kb) kb.SendFrame(copy);
             }
             catch (Exception ex)
             {
+                run.FrameFailed = true;
                 if (Environment.TickCount64 - _lastErrorLog > 30_000)
                 {
                     _lastErrorLog = Environment.TickCount64;
@@ -176,6 +204,7 @@ public sealed class EffectEngine : IDisposable
             }
             finally { Volatile.Write(ref _inFlight, 0); }
         });
+        return true;
     }
 
     // ---------- ripple ----------

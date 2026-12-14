@@ -43,6 +43,12 @@ public static unsafe class MediaSession
     private static DateTime _baseAt, _playingSince;
     private static bool _wasPlaying;
 
+    // A player whose media properties timed out is not asked again for 15 s (each wait stalls the screen for 1.5 s);
+    // meanwhile the last title and artist it gave are used.
+    private static string? _stuckApp, _propsApp;
+    private static string _propsTitle = "", _propsArtist = "";
+    private static DateTime _stuckUntil;
+
     /// <summary>The session Windows considers current, or null when nothing has a media session (or on any failure).</summary>
     public static MediaInfo? Read()
     {
@@ -81,7 +87,7 @@ public static unsafe class MediaSession
         {
             // IGlobalSystemMediaTransportControlsSessionManagerStatics slot 6: RequestAsync
             if (GetPtr(statics, 6, out var op) < 0 || op == IntPtr.Zero) return false;
-            _manager = AwaitResult(op);
+            _manager = AwaitResult(op, out _);
             return _manager != IntPtr.Zero;
         }
         finally { Release(statics); }
@@ -102,15 +108,28 @@ public static unsafe class MediaSession
                 Release(playback);
             }
 
+            string aumid = HString(session, 6);
             string title = "", artist = "";
-            if (GetPtr(session, 7, out var op) >= 0 && op != IntPtr.Zero)
+            if (aumid == _stuckApp && DateTime.UtcNow < _stuckUntil)
             {
-                var props = AwaitResult(op);
+                // This player didn't answer lately: don't wait 1.5 s on it again every read; show what it said last.
+                if (aumid == _propsApp) (title, artist) = (_propsTitle, _propsArtist);
+            }
+            else if (GetPtr(session, 7, out var op) >= 0 && op != IntPtr.Zero)
+            {
+                var props = AwaitResult(op, out bool timedOut);
                 if (props != IntPtr.Zero)
                 {
                     title = HString(props, 6);   // MediaProperties slot 6: Title
                     artist = HString(props, 9);  // slot 9: Artist
                     Release(props);
+                    (_propsApp, _propsTitle, _propsArtist) = (aumid, title, artist);
+                }
+                else if (timedOut)
+                {
+                    _stuckApp = aumid;
+                    _stuckUntil = DateTime.UtcNow.AddSeconds(15);
+                    if (aumid == _propsApp) (title, artist) = (_propsTitle, _propsArtist);
                 }
             }
 
@@ -128,7 +147,7 @@ public static unsafe class MediaSession
                 LastTimeline = $"start {TimeSpan.FromTicks(start)}, end {TimeSpan.FromTicks(end)}, seek {TimeSpan.FromTicks(minSeek)}-{TimeSpan.FromTicks(maxSeek)}, " +
                                $"position {TimeSpan.FromTicks(pos)}, updated {(updated > 0 ? DateTime.FromFileTime(updated).ToString("HH:mm:ss.fff") : "never")}";
             }
-            string app = FriendlyApp(HString(session, 6));
+            string app = FriendlyApp(aumid);
             title = title.Trim();
             artist = artist.Trim();
             var (position, duration, playingFor) = Track(app + "\n" + title + "\n" + artist, playing, start, end, pos, updated);
@@ -171,9 +190,10 @@ public static unsafe class MediaSession
 
     private static TimeSpan Estimate(bool playing, DateTime now) => playing ? _basePosition + (now - _baseAt) : _basePosition;
 
-    /// <summary>Waits for an IAsyncOperation, returns its result (or 0) and releases the operation.</summary>
-    private static IntPtr AwaitResult(IntPtr op)
+    /// <summary>Waits for an IAsyncOperation, returns its result (or 0) and releases the operation; timedOut: it never answered.</summary>
+    private static IntPtr AwaitResult(IntPtr op, out bool timedOut)
     {
+        timedOut = false;
         try
         {
             var iid = IID_IAsyncInfo;
@@ -188,6 +208,7 @@ public static unsafe class MediaSession
                     if (clock.ElapsedMilliseconds > 1500)
                     {
                         ((delegate* unmanaged[Stdcall]<IntPtr, int>)Vt(info)[9])(info); // slot 9: Cancel
+                        timedOut = true;
                         return IntPtr.Zero;
                     }
                     Thread.Sleep(5);

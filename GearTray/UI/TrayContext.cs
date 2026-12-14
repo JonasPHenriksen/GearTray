@@ -23,7 +23,11 @@ public sealed class TrayContext : ApplicationContext
     private readonly System.Windows.Forms.Timer _idleTimer = new() { Interval = 1000 };
     /// <summary>Waits for device changes to settle before putting the Xbox button light back.</summary>
     private readonly System.Windows.Forms.Timer _lightTimer = new() { Interval = 2500 };
-    private readonly DeviceChangeWindow _deviceWatcher;
+    /// <summary>Writes settings changed by a slider or a typed text once the changes pause (see SaveSettingsSoon).</summary>
+    private readonly System.Windows.Forms.Timer _saveTimer = new() { Interval = 500 };
+    private bool _exiting;
+    /// <summary>Null in preview mode: its window would answer messages meant for the real GearTray.</summary>
+    private readonly DeviceChangeWindow? _deviceWatcher;
     private readonly EffectEngine _effects;
     private readonly KeyboardHook _hook = new();
     private readonly GameDetector _games;
@@ -41,6 +45,13 @@ public sealed class TrayContext : ApplicationContext
 
     /// <summary>Where the history is read from and written to (another folder only for the --screenshot preview).</summary>
     public static string? HistoryDirectoryOverride { get; set; }
+
+    /// <summary>
+    /// Set before construction by --screenshot, which renders the settings tabs while the installed GearTray keeps running:
+    /// devices are read for the tabs, but nothing is written to a device, the registry, the settings or the history, and
+    /// there is no tray icon or notification.
+    /// </summary>
+    public static bool PreviewOnly { get; set; }
 
     /// <summary>Raised on the UI thread when game mode turns on or off.</summary>
     public event Action? GameModeChanged;
@@ -78,45 +89,54 @@ public sealed class TrayContext : ApplicationContext
         Sampler = new PcSampler(() => _games?.RunningGame(), SamplerNeedsNow);
         History = new History(HistoryDirectoryOverride ?? History.DefaultDirectory, () => Settings.History, () => Devices.Devices,
             path => GameDetector.IsGamePath(path, Settings.KeyboardFeatures.ExtraGames, Settings.KeyboardFeatures.IgnoredApps));
-        Sampler.Sampled += History.OnSample;
+        // Preview mode (--screenshot): no history is recorded, and nothing reacts to devices arriving, the power state,
+        // screen switches, idle time or the program in front, since each of those writes to a device or a file.
+        if (!PreviewOnly) Sampler.Sampled += History.OnSample;
         _screen = new BaseStationScreen(Devices, DashboardSnapshot, Sampler);
         Devices.DevicesChanged += () => _ui.Post(_ => OnDevicesChanged(), null);
-        Devices.DeviceArrived += d =>
-        {
-            if (d is RazerHuntsmanElite) _ui.Post(_ => { _gameModeApplied = null; ApplyKeyboardLook(persist: false); UpdateGameMode(); }, null);
-        };
+        if (!PreviewOnly)
+            Devices.DeviceArrived += d =>
+            {
+                if (d is RazerHuntsmanElite) _ui.Post(_ => { _gameModeApplied = null; ApplyKeyboardLook(persist: false); UpdateGameMode(); }, null);
+            };
         Log.Info("startup: devices created");
 
-        _icon = new NotifyIcon { Text = "GearTray", ContextMenuStrip = _menu, Visible = true };
+        _icon = new NotifyIcon { Text = "GearTray", ContextMenuStrip = _menu, Visible = !PreviewOnly };
         UpdateIcon();
         _icon.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowSettings(); };
-        _icon.BalloonTipClicked += (_, _) => { if (_alertTitle is not null && _icon.BalloonTipTitle == _alertTitle) ShowSettings(null, "insights"); };
+        // NotifyIcon doesn't remember which balloon it showed (BalloonTipTitle is only what was assigned to it), so the
+        // balloon helper keeps track of whether the last one was an alert.
+        _icon.BalloonTipClicked += (_, _) => { if (_alertShown) ShowSettings(null, "insights"); };
         History.AlertRaised += (title, text) => _ui.Post(_ => ShowAlert(title, text), null);
         _menu.Opening += (_, e) => { BuildMenu(); e.Cancel = false; };
         Log.Info("startup: tray icon created");
 
+        _saveTimer.Tick += (_, _) => SaveSettingsIfPending();
         _statusTimer.Tick += (_, _) => { RefreshStatus(); ShowHeldAlerts(); };
         _statusTimer.Start();
         _rescanTimer.Tick += (_, _) => { _rescanTimer.Stop(); _ = RescanAsync(); };
         _idleTimer.Tick += (_, _) => CheckIdle();
-        _idleTimer.Start();
+        if (!PreviewOnly) _idleTimer.Start();
         _lightTimer.Tick += (_, _) => { _lightTimer.Stop(); ReapplyControllerLight(); };
-        _deviceWatcher = new DeviceChangeWindow(() =>
+        if (!PreviewOnly)
         {
-            _rescanTimer.Stop();
-            _rescanTimer.Start();
-            if (Settings.Controller.LightCustom) { _lightTimer.Stop(); _lightTimer.Start(); }
-        }, ShowSettings, OnDisplayState, () => { Log.Info("Exiting for an update"); ExitThread(); }, OnSessionEnd);
-        _deviceWatcher.TaskbarCreated += () =>
-        {
-            // WinForms adds its icon back on the same message (let through above); doing it here too makes sure.
-            Log.Info("The taskbar was restarted: tray icon added again");
-            _icon.Visible = false;
-            _icon.Visible = true;
-            UpdateIcon();
-        };
-        Displays.Switched += OnScreenSwitched;
-        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            _deviceWatcher = new DeviceChangeWindow(() =>
+            {
+                _rescanTimer.Stop();
+                _rescanTimer.Start();
+                if (Settings.Controller.LightCustom) { _lightTimer.Stop(); _lightTimer.Start(); }
+            }, ShowSettings, OnDisplayState, () => { Log.Info("Exiting for an update"); ExitThread(); }, OnSessionEnd);
+            _deviceWatcher.TaskbarCreated += () =>
+            {
+                // WinForms adds its icon back on the same message (let through above); doing it here too makes sure.
+                Log.Info("The taskbar was restarted: tray icon added again");
+                _icon.Visible = false;
+                _icon.Visible = true;
+                UpdateIcon();
+            };
+            Displays.Switched += OnScreenSwitched;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        }
         _hook.KeyEvent += (vk, scan, extended, up) =>
         {
             // Ripple: locate the key on the keyboard's LED grid (runs on the hook thread, so keep it cheap).
@@ -124,7 +144,7 @@ public sealed class TrayContext : ApplicationContext
             if (HuntsmanLayout.Locate(vk, scan, extended, k.IsIso) is var (row, col)) _effects.KeyPressed(row, col);
         };
         _games = new GameDetector();
-        _games.Changed += () => { ApplyProgramProfiles(force: false); UpdateGameMode(); ProfileChanged?.Invoke(); };
+        if (!PreviewOnly) _games.Changed += () => { ApplyProgramProfiles(force: false); UpdateGameMode(); ProfileChanged?.Invoke(); };
         Log.Info("startup: watchers registered");
 
         Started = StartAsync();
@@ -134,6 +154,12 @@ public sealed class TrayContext : ApplicationContext
     {
         Log.Info($"GearTray {Application.ProductVersion} started (admin rights: {Elevation.IsAdmin})");
         await RescanAsync();
+        if (PreviewOnly)
+        {
+            // Only read the devices for the tabs: the rest below writes to devices, the registry or the history.
+            RefreshStatus();
+            return;
+        }
         ApplyKeyboardLook(persist: false);
         ApplyInputFeatures();
         RefreshStatus();
@@ -141,19 +167,28 @@ public sealed class TrayContext : ApplicationContext
         ReapplyControllerLight();
         ApplyHistory();
         if (SettingsStore.LoadProblem is string problem)
-            _icon.ShowBalloonTip(20_000, "GearTray's settings couldn't be read", problem, ToolTipIcon.Warning);
+            ShowBalloon(20_000, "GearTray's settings couldn't be read", problem, ToolTipIcon.Warning);
         else if (History.UnexpectedEndAt is DateTime end && DateTime.Now - end < TimeSpan.FromMinutes(10))
-            _icon.ShowBalloonTip(10_000, "GearTray started again",
+            ShowBalloon(10_000, "GearTray started again",
                 $"GearTray stopped unexpectedly at {end:HH:mm} and has started again. The log has the details.", ToolTipIcon.Warning);
         else if (!Elevation.IsAdmin && File.Exists(Elevation.InstalledExe))
-            _icon.ShowBalloonTip(15_000, "GearTray is running without admin rights", Elevation.WithoutAdminNote +
+            ShowBalloon(15_000, "GearTray is running without admin rights", Elevation.WithoutAdminNote +
                 " Choose \"Restart with admin rights\" in the tray menu.", ToolTipIcon.Warning);
     }
 
     // ---------- notifications ----------
 
-    private string? _alertTitle;
+    /// <summary>The last balloon shown was an alert (clicking it opens Insights).</summary>
+    private bool _alertShown;
     private readonly List<(string Title, string Text)> _heldAlerts = [];
+
+    /// <summary>Every balloon goes through here, so the click handler knows whether the one on show is an alert.</summary>
+    private void ShowBalloon(int timeout, string title, string text, ToolTipIcon icon, bool alert = false)
+    {
+        if (PreviewOnly) return;
+        _alertShown = alert;
+        _icon.ShowBalloonTip(timeout, title, text, icon);
+    }
 
     /// <summary>
     /// Something looks wrong (from the history): a notification that opens Insights when clicked. While a game runs it
@@ -161,14 +196,14 @@ public sealed class TrayContext : ApplicationContext
     /// </summary>
     private void ShowAlert(string title, string text, bool evenInGame = false)
     {
+        if (PreviewOnly) return;
         if (!evenInGame && _games?.RunningGame() is not null)
         {
             _heldAlerts.Add((title, text));
             Log.Info($"Notification held until the game ends: {title}");
             return;
         }
-        _alertTitle = title.Length <= 63 ? title : title[..62] + "…";
-        _icon.ShowBalloonTip(15_000, _alertTitle, text.Length <= 250 ? text : text[..249] + "…", ToolTipIcon.Warning);
+        ShowBalloon(15_000, title.Length <= 63 ? title : title[..62] + "…", text.Length <= 250 ? text : text[..249] + "…", ToolTipIcon.Warning, alert: true);
         Log.Info($"Notification: {title}");
     }
 
@@ -190,6 +225,7 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>Start or stop recording the history, per the settings.</summary>
     public void ApplyHistory()
     {
+        if (PreviewOnly) return; // the preview only reads the history folder (the Insights tab reads the files itself)
         bool on = Settings.History.Enabled;
         if (on) History.Start(); else History.Flush();
         Sampler.Use("history", on);
@@ -207,7 +243,7 @@ public sealed class TrayContext : ApplicationContext
 
     private void RecordDevices()
     {
-        if (!Settings.History.Enabled) return;
+        if (!Settings.History.Enabled || PreviewOnly) return;
         History.Devices(Devices.Devices.Select(d => (d.Name, d.Connected)).Append(("Xbox controller", _controllerConnected)));
     }
 
@@ -223,6 +259,7 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>Windows resets the Xbox button light on every connection, so the user's choice is put back each time.</summary>
     private void ReapplyControllerLight()
     {
+        if (PreviewOnly) return;
         var c = Settings.Controller;
         if (c.LightCustom && XInput.ConnectedSlots().Any()) _ = SetControllerLightAsync(c.LightMode, c.LightBrightness);
     }
@@ -232,6 +269,7 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>Start or stop GearTray's dashboard on the Arctis base station screen, per the setting.</summary>
     public void ApplyHeadsetScreen()
     {
+        if (PreviewOnly) return; // the installed GearTray may be drawing on it
         var s = Settings.HeadsetScreen;
         if (s.Dashboard)
         {
@@ -333,7 +371,7 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>A pop-up on the base-station screen, if it's GearTray's and pop-ups are on.</summary>
     private void ScreenPopup(string title, string text)
     {
-        if (Settings.HeadsetScreen.ShowPopups) _screen.Popup(title, text);
+        if (Settings.HeadsetScreen.ShowPopups && !PreviewOnly) _screen.Popup(title, text);
     }
 
     private async Task RescanAsync()
@@ -413,7 +451,8 @@ public sealed class TrayContext : ApplicationContext
         _keepScreen?.Finish(); // pressed again while asking: this switch is the one that counts
         var notice = new KeepScreenNotice(Displays.Describe(before), since, () => new Thread(() =>
         {
-            try { Displays.ShowSet(before); }
+            // Restore falls back to every screen if the old set can't be shown, so nobody is left looking at a dark one.
+            try { if (!Displays.Restore(before)) Log.Warn("Switching the screen back didn't work"); }
             catch (Exception ex) { Log.Error("Switching the screen back failed", ex); }
         }) { IsBackground = true, Name = "GearTray screen switch back" }.Start());
         notice.FormClosed += (_, _) => { if (_keepScreen == notice) _keepScreen = null; };
@@ -462,6 +501,7 @@ public sealed class TrayContext : ApplicationContext
     /// </summary>
     public async void ApplyKeyboardLook(bool persist)
     {
+        if (PreviewOnly) return;
         if (Devices.Get<RazerHuntsmanElite>() is not { Connected: true } kb) { _effects.Stop(); return; }
         bool dark = KeyboardShouldBeDark;
         var cfg = EffectiveKeyboard;
@@ -503,6 +543,7 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>Show a per-key picture right away without saving it (the per-key painter's live preview).</summary>
     public async void PreviewKeyboardFrame(byte[] frame, int brightness)
     {
+        if (PreviewOnly) return;
         if (Devices.Get<RazerHuntsmanElite>() is not { Connected: true } kb) return;
         _effects.Stop();
         _hook.WantKeyEvents = false;
@@ -530,6 +571,7 @@ public sealed class TrayContext : ApplicationContext
     /// and Windows' shortcut settings to Windows.</summary>
     public void ApplyInputFeatures()
     {
+        if (PreviewOnly) return; // the keyboard hook and Windows' shortcut settings belong to the installed GearTray
         var f = Settings.KeyboardFeatures;
         _games.Configure(f.ExtraGames, f.IgnoredApps);
         UpdateGameMode();
@@ -570,6 +612,7 @@ public sealed class TrayContext : ApplicationContext
 
     private void UpdateGameMode()
     {
+        if (PreviewOnly) return;
         var f = Settings.KeyboardFeatures;
         bool on = GameModeActive;
         _hook.Configure(CurrentShortcutRules(), f.Remaps, f.Macros);
@@ -595,6 +638,7 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>Switch to the profile matching the program in front (or back to normal). force = re-apply even if unchanged.</summary>
     public async void ApplyProgramProfiles(bool force)
     {
+        if (PreviewOnly) return;
         string? program = _games.CurrentProgram;
         var next = program is null ? null : Settings.ProgramProfiles.FirstOrDefault(p =>
             p.Enabled && p.Programs.Any(x => x.Equals(program, StringComparison.OrdinalIgnoreCase)));
@@ -603,7 +647,8 @@ public sealed class TrayContext : ApplicationContext
         ActiveProfile = next;
         if (next != previous)
         {
-            Log.Info(next is null ? $"Program profile off ({program ?? "nothing"} in front)" : $"Program profile “{next.Name}” on ({program})");
+            // Off: not which program came to the front (it may not be a game, and only games are recorded).
+            Log.Info(next is null ? "Program profile off" : $"Program profile “{next.Name}” on ({program})");
             ScreenPopup("Profile", next?.Name ?? "Normal");
         }
 
@@ -646,7 +691,7 @@ public sealed class TrayContext : ApplicationContext
                     var want = have.Clone();
                     if (target is int t) { _eqBefore ??= have.EqPreset; want.EqPreset = t; }
                     else if (_eqBefore is int back) { want.EqPreset = back; _eqBefore = null; }
-                    headset.ApplyState(want, have);
+                    headset.ApplyState(want, have, save: false); // live only: not written to the base station's memory each switch
                 });
             }
             catch (Exception ex) { Log.Warn("Headset EQ switch: " + ex.Message); }
@@ -686,11 +731,14 @@ public sealed class TrayContext : ApplicationContext
             if (_controllerShown is bool wasConnected && wasConnected != _controllerConnected)
                 ScreenPopup("Controller", _controllerConnected ? "Connected" : "Disconnected");
             _controllerShown = _controllerConnected;
-            History.Battery("Mouse", _mouseAsleep ? null : _mouseBattery);
-            History.Battery("Headset", HeadsetBattery);
-            if (_headset?.SpareBatteryPercent is int spare) History.Battery("Spare headset battery", new BatteryInfo(spare, false));
-            foreach (var (s, b) in _controllers)
-                History.Battery(ControllerName(s), b is { Wireless: true } ? new BatteryInfo(b.ApproxPercent, false) : null);
+            if (!PreviewOnly)
+            {
+                History.Battery("Mouse", _mouseAsleep ? null : _mouseBattery);
+                History.Battery("Headset", HeadsetBattery);
+                if (_headset?.SpareBatteryPercent is int spare) History.Battery("Spare headset battery", new BatteryInfo(spare, false));
+                foreach (var (s, b) in _controllers)
+                    History.Battery(ControllerName(s), b is { Wireless: true } ? new BatteryInfo(b.ApproxPercent, false) : null);
+            }
             RecordDevices();
             UpdateIcon();
             CheckLowBattery();
@@ -707,7 +755,7 @@ public sealed class TrayContext : ApplicationContext
     private async void UpdateMouseBatteryLight()
     {
         var cfg = Settings.MouseBatteryLight;
-        if (!cfg.Enabled || _mouseAsleep) return;
+        if (!cfg.Enabled || _mouseAsleep || PreviewOnly) return;
         if (Devices.Get<RogOmniMouse>() is not { Connected: true, HasLighting: true } m) return;
         var b = _mouseBattery;
         var want = b is { Charging: false } && !m.Wired && b.Percent < cfg.Threshold ? MouseBatteryLook.Low
@@ -844,7 +892,7 @@ public sealed class TrayContext : ApplicationContext
                 else if (_controllerLowShown.Add(slot))
                 {
                     string which = _controllers.Count > 1 ? $"Xbox controller {slot + 1}" : "The Xbox controller";
-                    _icon.ShowBalloonTip(10_000, "Controller battery low", $"{which}'s battery is {pad.Level.ToString().ToLowerInvariant()}. Charge it or swap the batteries soon.", ToolTipIcon.Warning);
+                    ShowBalloon(10_000, "Controller battery low", $"{which}'s battery is {pad.Level.ToString().ToLowerInvariant()}. Charge it or swap the batteries soon.", ToolTipIcon.Warning);
                 }
             }
         }
@@ -856,7 +904,7 @@ public sealed class TrayContext : ApplicationContext
             if (b.Percent < limit && !shown)
             {
                 shown = true;
-                _icon.ShowBalloonTip(10_000, $"{what} battery low", $"{what} battery is at {b.Percent}%. {advice}", ToolTipIcon.Warning);
+                ShowBalloon(10_000, $"{what} battery low", $"{what} battery is at {b.Percent}%. {advice}", ToolTipIcon.Warning);
             }
         }
     }
@@ -971,7 +1019,7 @@ public sealed class TrayContext : ApplicationContext
         catch (Exception ex)
         {
             Log.Error("Action failed", ex);
-            _icon.ShowBalloonTip(5000, "GearTray", ex.Message, ToolTipIcon.Error);
+            ShowBalloon(5000, "GearTray", ex.Message, ToolTipIcon.Error);
             return false;
         }
     }
@@ -1022,8 +1070,28 @@ public sealed class TrayContext : ApplicationContext
 
     public void SaveSettings()
     {
+        if (PreviewOnly) return; // the settings file belongs to the installed GearTray
+        _saveTimer.Stop();        // this writes everything, including a change still waiting
         SettingsStore.Save(Settings);
         UpdateIcon();
+    }
+
+    /// <summary>
+    /// For sliders and typed text: the setting has already changed in memory; the file is written (and the icon redrawn)
+    /// once the changes pause for half a second, not on every step or key.
+    /// </summary>
+    public void SaveSettingsSoon()
+    {
+        if (PreviewOnly) return;
+        if (_exiting) { SaveSettings(); return; }
+        _saveTimer.Stop();
+        _saveTimer.Start();
+    }
+
+    /// <summary>Write a change SaveSettingsSoon is still waiting to write (the settings window closed, GearTray exits).</summary>
+    public void SaveSettingsIfPending()
+    {
+        if (_saveTimer.Enabled) SaveSettings();
     }
 
     /// <summary>Create or remove the logon task that starts GearTray with admin rights. Prompts for elevation if needed.</summary>
@@ -1054,8 +1122,50 @@ public sealed class TrayContext : ApplicationContext
         else Program.AcquireInstanceLock();
     }
 
+    /// <summary>
+    /// A program profile still active at exit: put the mouse's onboard profile and the headset EQ back as they were before
+    /// it, on the device thread, before that shuts down. Waits at most 1.5 s.
+    /// </summary>
+    private void RestoreProfileDevices()
+    {
+        if (_mouseProfileBefore is null && _eqBefore is null) return;
+        var mouse = Devices.Get<RogOmniMouse>();
+        var headset = Devices.Get<ArctisNovaProWireless>();
+        try
+        {
+            bool done = Devices.RunAsync(() =>
+            {
+                if (_mouseProfileBefore is int back && mouse is { Connected: true })
+                {
+                    try { mouse.SwitchProfile(back); _mouseProfileBefore = null; }
+                    catch (Exception ex) { Log.Warn("Mouse profile at exit: " + ex.Message); }
+                }
+                if (_eqBefore is int eq && headset is { Connected: true })
+                {
+                    try
+                    {
+                        var have = headset.ReadState();
+                        var want = have.Clone();
+                        want.EqPreset = eq;
+                        headset.ApplyState(want, have, save: false); // the base station's memory still holds this one
+                        _eqBefore = null;
+                    }
+                    catch (Exception ex) { Log.Warn("Headset EQ at exit: " + ex.Message); }
+                }
+            }).Wait(1500);
+            if (!done) Log.Warn("Program profile: the devices weren't put back before exit");
+        }
+        catch (Exception ex) { Log.Warn("Program profile at exit: " + ex.Message); }
+    }
+
     protected override void ExitThreadCore()
     {
+        _exiting = true;
+        // The window first: closing it can still use the effects engine and the keyboard hook (leaving the keyboard tab
+        // puts the saved lighting back), so those must be alive. It also writes a settings change still waiting.
+        _form?.Close();
+        SaveSettingsIfPending();
+        _saveTimer.Dispose();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         Displays.Switched -= OnScreenSwitched;
         _keepScreen?.Finish();
@@ -1063,10 +1173,14 @@ public sealed class TrayContext : ApplicationContext
         _rescanTimer.Dispose();
         _idleTimer.Dispose();
         _lightTimer.Dispose();
-        try { XInput.StopAll(); GamepadTriggers.Stop(); }   // never leave a controller rumbling
-        catch (Exception ex) { Log.Warn($"Stopping controller vibration: {ex.Message}"); }
+        if (!PreviewOnly)
+        {
+            try { XInput.StopAll(); GamepadTriggers.Stop(); }   // never leave a controller rumbling
+            catch (Exception ex) { Log.Warn($"Stopping controller vibration: {ex.Message}"); }
+        }
         _effects.Dispose();
-        if (_screen.Running)
+        if (!PreviewOnly) RestoreProfileDevices();
+        if (_screen.Running && !PreviewOnly)
         {
             _screen.Stop();                                   // hand the base station screen back…
             Devices.RunAsync(() => { }).Wait(1500);           // …before the device thread shuts down
@@ -1074,11 +1188,10 @@ public sealed class TrayContext : ApplicationContext
             SettingsStore.Save(Settings);
         }
         Sampler.Dispose();
-        History.Dispose();
+        if (!PreviewOnly) History.Dispose();                  // the preview never started it: no "stopped" to write
         _hook.Dispose();
         _games.Dispose();
-        _deviceWatcher.Dispose();
-        _form?.Close();
+        _deviceWatcher?.Dispose();
         _icon.Visible = false;
         _icon.Dispose();
         _currentIcon?.Dispose();

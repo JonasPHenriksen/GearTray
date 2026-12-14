@@ -1,6 +1,6 @@
 # GearTray
 
-A small tray app (one ~500 KB exe, no dependencies beyond the .NET 10 Desktop
+A small tray app (one ~1.2 MB exe, no dependencies beyond the .NET 10 Desktop
 Runtime) that replaces Armoury Crate, Razer Synapse, SteelSeries GG and the
 Xbox Accessories app for one desk's peripherals. It talks to the devices
 directly, using the byte-level protocols worked out by open-source projects
@@ -13,7 +13,7 @@ MIT licensed; the version history is in `CHANGELOG.md`.
 
 | Device | USB ID | What GearTray does with it |
 |---|---|---|
-| ASUS ROG Harpe Ace Aim Lab Edition via the ROG Omni receiver (and the other Omni mice in G-Helper's list) | 0B05:1ACE | battery, the 5 onboard profiles, DPI stages and their colors, DPI stage in use, polling rate, button response, angle snapping, angle tuning, acceleration / deceleration, lift-off distance, button remapping (mouse actions, keys, media keys), sleep timer, low-battery warning, lighting, serial number |
+| ASUS ROG Harpe Ace Aim Lab Edition via the ROG Omni receiver (and the other Omni mice in G-Helper's list), or by its cable | 0B05:1ACE (receiver), 0B05:1A92 (cable) | battery, the 5 onboard profiles, DPI stages and their colors, DPI stage in use, polling rate, button response, angle snapping, angle tuning, acceleration / deceleration, lift-off distance, button remapping (mouse actions, keys, media keys), sleep timer, low-battery warning, lighting, serial number |
 | Razer Huntsman Elite | 1532:0226 | the keyboard's own lighting effects, per-key colors (keys, underglow, wrist rest), Ripple, GearTray's Ambient and Audio-meter effects, game-mode light, layout (read from the keyboard) |
 | SteelSeries Arctis Nova Pro Wireless (also the Xbox versions) | 1038:12E0 / 12E5 / 225D | headset and spare battery, noise cancelling / transparency (+ level), volume, headphone gain, mic volume, sidetone, muted-mic light, 19 EQ presets and a 10-band custom EQ, line-out mode and stream mix, Bluetooth at power-up and call behaviour, wireless mode, auto-off, base-station screen brightness, dim timer and home screen, firmware versions, and GearTray's own base-station screen |
 | Xbox controllers (tested: Xbox One S Controller by USB cable) | 045E:02EA and others | connection, model and battery, firmware version, live button / stick / trigger test, stick-drift check, rumble test for the main motors and the impulse triggers, Xbox button light (pattern and brightness), turning a wireless controller off |
@@ -53,10 +53,51 @@ GearTray does those parts itself:
   underglow and the wrist rest.
 - **Ripple**: the keyboard's own if its firmware has it, otherwise drawn by
   GearTray from the keys you press.
-- **Game mode**: blocks the Windows key, and optionally Alt+Tab and Alt+F4,
-  with a low-level keyboard hook. It can switch on by itself while a game is
-  the program in front: anything under a Steam `steamapps\common`, `XboxGames`,
-  Epic Games or GOG folder, plus names you add.
+- **Game mode**: turns on the keyboard's game-mode light and makes the "Off in
+  games" column of the Shortcuts list count (below). It is switched on by hand,
+  by a program profile, or by itself while a game is the program in front:
+  anything in the game library folder of Steam, Epic, Xbox, GOG or another
+  launcher, the programs Windows' Game Bar knows as games, plus names you add
+  (minus names you mark as never a game).
+- **Shortcuts**: the Keyboard tab lists Windows' own shortcuts (every Win+key
+  combination by name, a tap of the Windows key, Ctrl+Esc, Alt+Tab, Alt+F4,
+  Alt+Esc, Alt+Space, Ctrl+Shift+Esc, the Mail, Calculator and browser keys,
+  F1 on the desktop and in File Explorer), each with an "Off" box (blocked all
+  the time) and an "Off in games" box (blocked while a game is in front or game
+  mode is on). One **Block** switch turns the whole list on or off; every row
+  starts out as Off except Alt+Tab. The keys are blocked with a low-level
+  keyboard hook. Some rows are Windows settings that GearTray changes instead,
+  for all the time: in the registry under `HKEY_CURRENT_USER`, the Xbox button
+  opening the Game Bar (`Software\Microsoft\GameBar`, `UseNexusForGameBarEnabled`),
+  Print Screen opening the Snipping Tool (`Control Panel\Keyboard`,
+  `PrintScreenKeyForSnippingEnabled`), Bing results in Start search (the policy
+  `Software\Policies\Microsoft\Windows\Explorer`, `DisableSearchBoxSuggestions`,
+  only with admin rights) and Alt+Shift / Ctrl+Shift switching the keyboard
+  layout (`Keyboard Layout\Toggle`); through Windows' system parameters
+  (`SystemParametersInfo`), the hotkeys of Sticky Keys, Filter Keys, Toggle
+  Keys, Mouse Keys and High Contrast, with Sticky Keys, Filter Keys and Toggle
+  Keys themselves kept off. The original values are noted in
+  `Data\windows-shortcuts.json` before anything is changed, and put back when
+  a row is switched back, Block is unticked, or GearTray is uninstalled. Win+L
+  and Ctrl+Alt+Del can't be blocked by any program. Your own macros win over a
+  shortcut on the same key.
+- **Screen keys** for three monitors: a macro can be "Screen key: screen N"
+  (here Print Screen, Scroll Lock and Pause are screens 1, 2 and 3, set up by
+  `--screen-keys`). Screens are numbered left to right as they're arranged in
+  Windows. Press one key to show exactly that screen; hold several together,
+  or tap them within a second of each other, to show exactly those. The switch
+  comes a second after the last key is let go. The order is learned whenever
+  every screen is on and kept in `Data\screen-order.txt`, so a screen keeps its
+  number while another is unplugged. All screens come back as set up in
+  Windows; a smaller set is made once per layout by turning every screen on and
+  then the others off (each keeps its resolution, rotation and place, and the
+  gaps are closed), and after that Windows brings it back from memory. Before
+  the others go off, GearTray waits until the wanted screens stay on (a screen
+  that has just woken can drop off DisplayPort for a moment), and tries up to
+  three times. When every screen that was on has gone off, a "Keep this
+  screen?" notice shows on the new one: any mouse movement or key press keeps
+  it, and after 15 seconds without input GearTray switches back by itself. If
+  switching back fails, it turns every screen on.
 - **Key remapping**: any key to another key, or disabled, re-sent as scan codes
   the way AutoHotkey does it.
 - **Macros**: recorded key presses (with or without their timing) or a piece
@@ -114,7 +155,7 @@ there describes every column):
   (temperature, NVMe wear, spare, media errors, power-on hours).
 - **What was busy**, only at the moments that need explaining: the PC busy
   without a game (CPU over 20% or GPU over 30% for 2 minutes or more), a game
-  stuttering (3 or more frames over 50 ms within 10 seconds), or the memory
+  stuttering (3 or more frames over 50 ms in one 10-second block), or the memory
   nearly full (90% for 2 minutes or more). Each moment gets one line with the
   three programs responsible, by name only. Also Microsoft Defender's scans of
   a minute or longer.
@@ -139,10 +180,14 @@ They wait while a game runs, and clicking one opens Insights.
 - Optionally **every frame's time** in games, for finding stutter.
 
 Never recorded: key presses, mouse or controller input, window titles, which
-programs you use or for how long (program names appear only in the "what was
-busy" lines above), music or video, the screen, sound, serial numbers, network
-addresses or the weather place. Each part can be switched off on the tab, and
-so can the whole history.
+programs you use or for how long (besides games), music or video, the screen,
+sound, serial numbers, network addresses or the weather place. Programs are
+named only in the game sessions, the "what was busy" lines, the programs that
+start by themselves and Defender's findings; the last two also give file
+paths, with your user folder written as `%USERPROFILE%`. A file Defender
+found is written without the address it was downloaded from, and an address
+excluded from Defender's scans is noted without the address. Each part can be
+switched off on the tab, and so can the whole history.
 
 ### What the history still can't tell
 
@@ -209,7 +254,8 @@ official SDK zip (`dotnet-sdk-10.0.x-win-x64.zip` from
 unpacked, NuGet's packages and caches go to `.nuget\`, and `nuget.config` is
 the only NuGet config it reads. Both folders are gitignored and nothing is
 installed machine-wide; without `.dotnet\`, a dotnet SDK on PATH builds it
-instead. The installed GearTray itself needs only the .NET 10 Desktop Runtime.
+instead (`global.json` holds it to a .NET 10 SDK, so a newer major version
+can't build it unnoticed). The installed GearTray itself needs only the .NET 10 Desktop Runtime.
 
 To update, run the same two lines; the installer asks the running GearTray to
 exit before replacing it (versions before 0.3.0 have to be exited from the tray
@@ -236,9 +282,9 @@ page simply leaves the CPU temperature out.
 With admin rights (the installed GearTray) the settings and the log
 (`settings.json`, `log.txt`) are in `C:\Program Files\GearTray\Data`: you can
 read them, only administrators can change them. Without admin rights they're
-in `%APPDATA%\GearTray`. The first start with admin rights since 0.7.0 imports
-the settings from `%APPDATA%\GearTray`; after that the installed GearTray
-doesn't use that folder, and it can be deleted. Mouse and headset settings are
+in `%APPDATA%\GearTray`. The installed GearTray never takes settings from
+`%APPDATA%\GearTray` (any program of yours could change that file): without a
+settings file of its own it starts with its defaults. Mouse and headset settings are
 stored in the devices themselves; keyboard lighting is kept in `settings.json`
 because the keyboard can't report its current effect, and is put back after
 sleep, replugging or sign-in.
@@ -258,12 +304,20 @@ it to get them. GearTray:
   `%TEMP%`, and starts `schtasks.exe` by its full path;
 - ignores `DOTNET_STARTUP_HOOKS` and `DOTNET_ROOT` (build settings in the
   `.csproj`): the logon task hands it your environment variables, and these two
-  could have loaded other code into it.
+  could have loaded other code into it;
+- doesn't act on keys sent by programs without admin rights (Windows marks
+  them): they don't start key or text macros, aren't remapped and aren't
+  recorded into a macro, since what GearTray types in answer would reach
+  windows those programs can't type into. Screen keys and shortcut blocking
+  still apply to them, as neither types anything on their behalf.
 
 What's left: .NET reads a few more environment variables at start (profiler
-and diagnostics settings) that an app can't turn off. Closing those too would
-need a small separate admin service, with GearTray itself running without
-admin rights.
+and diagnostics settings) that an app can't turn off. The profiler ones are a
+dependable way for any program running as you to get admin rights: it sets
+them in your environment, and at the next sign-in the logon task starts
+GearTray with them, which loads that program's code with admin rights.
+Closing this would need a small separate admin service, with GearTray itself
+running without admin rights.
 
 ## Command line
 
@@ -278,28 +332,57 @@ whole test run).
 --mouse dpi1=800 polling=1000 ...    dpi1..dpi4, polling, debounce, angle=on|off, angletune, accel, decel,
                                      lod=low|high, sleep=MIN, lowbatt=PCT, stage
 --mouse-light MODE [RRGGBB] [BRIGHT] [--save]
---mouse-button-test                  remaps the wheel click to Back, reads it back, restores it
+--mouse-button-test                  remaps the wheel click to Back, reads it back, puts back what it did before
 --kb-light EFFECT [RRGGBB] [BRIGHT] [--save]
 --kb-gamemode on|off                 the keyboard's game-mode light
 --kb-polling                         read the keyboard's polling rate
---kb-frame-test SECONDS              scrolling rainbow, per key
---kb-keys-test SECONDS               W A S D green, arrows blue, Esc red, left underglow yellow
+--kb-frame-test SECONDS              scrolling rainbow, per key, then the saved keyboard look back
+--kb-keys-test SECONDS               W A S D green, arrows blue, Esc red, left underglow yellow, then the saved look back
 --kb-effect-test ambient|audiometer|ripple SECONDS
---kb-exit-test                       from a pink frame to static green, then to Wave (leaving per-key mode)
+--kb-exit-test                       from a pink frame to static green, then to Wave (leaving per-key mode), then the
+                                     saved look back, also stored in the keyboard
+--kb-hook-test                       the keyboard hook removed behind its back, then F24 pressed: does the watchdog put
+                                     it back? (types keys on the desktop)
+--shortcut-test                      offline checks of the Shortcuts list and the key handling (nothing typed, no Windows
+                                     setting touched)
+--shortcut-hook-test                 Alt+F24 made a blocked shortcut and pressed 25 times: the hook must answer fast and
+                                     never be dropped (types keys on the desktop)
+--shortcut-live-test                 a tap of the Windows key and Win+R with the default rows blocked: neither Start nor
+                                     the Run box may open (types keys on the desktop)
+--shortcuts-preview FILE [dark|light]
+                                     the whole Shortcuts list with its defaults, as a picture
 --headset noise=anc sidetone=1 ...   noise, transparency, sidetone, mic, micled, autooff, oled, eq, eqbands
 --screen-test SECONDS                GearTray's screen with its page rotation on the base station, then the screen back
 --screen-preview FILE.png            every screen page as a picture (no device needed)
 --screen-data [N]                    what Now playing and PC stats read, N times a second apart
 --screen-speed                       how long a whole and a half picture take to reach the base station
+--display-requests                   a check of the powercfg /requests reader, then the programs keeping the display on
+                                     now (admin)
 --fps-test SECONDS [kernel]          present calls per second of every process (admin); kernel: also DxgKrnl's, by event
 --fps-watch PID SECONDS [ID]         the FPS counter on one process, once a second, then its CPU time (admin)
 --is-game PATH                       whether GearTray takes this exe for a game, asked as the running app asks
+--games                              the games in Windows' own list, each marked whether GearTray takes it for a game
 --cpu-temp                           CPU temperature through PawnIO, three readings (admin)
+--recovery-test                      the GPU library and PawnIO let go of and set up again, and the keyboard's connection
+                                     reported dead: does each come back?
 --xbox                               Xbox controllers: XInput state, battery, ids, firmware
 --xbox-light MODE [0-47]             off|on|blinkfast|blinkslow|fadeslow|fadefast
 --xbox-light-test                    brightest, very dim, slow fade, then Windows' level again
+--screens                            the connected monitors, whether each is on, and its output
+--switch-screen                      show only the next monitor, as a "switch screen" macro does (changes the display setup)
+--show-screens N [N…]                show exactly these screens, numbered left to right, as screen keys held together do
+                                     (changes the display setup)
+--screen-keys                        Print Screen, Scroll Lock and Pause become screen keys 1, 2 and 3, in place of the
+                                     older screen macros (changes settings.json)
+--add-screen-macro both|switch VK NAME
+                                     a "show both screens" or "switch screen" macro on the key VK (hex), unless that key
+                                     already starts a macro (changes settings.json)
+--screen-keys-test                   offline checks of the screen keys: held keys, numbering, closing gaps
+--switch-notice-preview FILE.png     the "Keep this screen?" notice in the light and the dark look, side by side
 --sample-test                        screen sampler check (no device needed)
 --audio-test                         audio meter check (no device needed)
+--settings-test                      a broken settings file in a temp folder: set aside, the last start's copy used, the
+                                     user told
 --install-startup / --uninstall-startup
 --uninstall                          remove GearTray (what Installed apps runs)
 --open-test PATH                     open PATH through the desktop's Explorer, as the Open buttons do with admin rights
@@ -309,18 +392,39 @@ whole test run).
 --screenshot DIR [--history HDIR]    render each settings tab to a PNG (the Insights tab from the history in HDIR)
 --history-sample DIR                 write a made-up history (with this PC's real hardware list) for previews
 --history-bench SECONDS [nobusy]     what recording the history costs: each reading's parts, CPU use, file sizes
+--history-gaps-test                  offline checks: a file held open by another program loses no rows, a crash keeps its
+                                     game session, a session the PC slept through counts only the time the game ran
+--history-repair [DIR]               blank impossible GPU and network readings and work those days' summaries out again;
+                                     without DIR the real history (changes it)
+--history-repair-test                --history-repair on a made-up history in a temp folder
 --busy-test                          offline checks of "what was busy", memory nearly full and the startup list's rules
 --busy-bench                         what a process snapshot and a per-program GPU reading cost
---startup-check                      the programs that start by themselves on this PC (run elevated), and a check of the diff
+--startup-check                      the programs that start by themselves on this PC, and a check of the diff (admin)
 --hardware                           the hardware list, disk health and the last 30 days of Windows' problem reports
 --endsession-test                    a pretend game session, then Windows' shutdown messages: is everything saved?
 ```
+
+An unknown or mistyped command (also after `--trace`, and after `;;`) prints
+"Unknown command" and exits with code 2; it never starts GearTray.
+`--screenshot` only renders the window: no second tray icon, no keyboard hook,
+nothing drawn on the base station, nothing written to the history or the
+settings. `--screen-keys`, `--add-screen-macro` and `--history-repair` on the
+real history refuse while GearTray runs, since it would write over their
+change or into the same files. `--history-sample DIR` writes only into a new
+or empty folder, or one holding an earlier sample (it leaves
+`geartray-sample.txt` there). `--startup-check` needs admin rights and says so.
+`--kb-keys-test`, `--kb-frame-test` and `--kb-exit-test` put the saved
+keyboard look back afterwards, and `--mouse-button-test` what the wheel click
+did before. `--fps-test` and
+`--fps-watch` use a trace session of their own and leave a running GearTray's
+FPS counter alone. Lines that command-line runs write to the log are marked
+`(cli)`, and logged errors carry the stack trace.
 
 ## How it talks to the devices
 
 | Device | Transport | Sources |
 |---|---|---|
-| ROG mouse | 64-byte output reports, report ID 0x03, interface 2 collection 3 (usage page 0xFF01); the paired model from collection 1 (`01 A0`) | [G-Helper](https://github.com/seerge/g-helper), [libratbag](https://github.com/libratbag/libratbag) |
+| ROG mouse | 64-byte output reports, report ID 0x03, interface 2 collection 3 (usage page 0xFF01); the paired model from collection 1 (`01 A0`). By cable (0B05:1A92): the same commands on interface 0 (usage page 0xFF01), without a report ID (0x00); the product ID names the model | [G-Helper](https://github.com/seerge/g-helper), [libratbag](https://github.com/libratbag/libratbag) |
 | Razer keyboard | 91-byte feature reports (report ID 0 + Razer's 90-byte report, XOR checksum) on interface 2, the mouse-usage collection; extended-matrix class 0x0F, custom frames row by row | [OpenRazer](https://github.com/openrazer/openrazer), [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), [Polychromatic](https://github.com/polychromatic/polychromatic) |
 | Arctis base station | 64-byte output reports, report ID 0x06, interface 4 collection 1 (usage page 0xFFC0); `06 09` saves; the screen takes 1024-byte feature reports | [HeadsetControl](https://github.com/Sapd/HeadsetControl), [Linux-Arctis-Manager](https://github.com/elegos/Linux-Arctis-Manager), [arctis-omni-linux](https://github.com/LDCanetti/arctis-omni-linux) |
 | Xbox controller | XInput (`xinput1_4.dll`, including its unnamed exports for the Xbox button, ids and power-off); Windows.Gaming.Input for the trigger motors; Windows' Xbox driver (`\\.\XboxGIP`) for the light and the firmware version, sending only the GIP LED command | [Microsoft XInput docs](https://learn.microsoft.com/windows/win32/api/xinput/), [SDL](https://github.com/libsdl-org/SDL), [xbledctl](https://github.com/Leclowndu93150/xbledctl), [MS-GIPUSB](https://learn.microsoft.com/openspecs/windows_protocols/ms-gipusb/), [Linux xpad](https://github.com/torvalds/linux/blob/master/drivers/input/joystick/xpad.c) |
@@ -338,10 +442,12 @@ GearTray/
 ├── GearTray.ico            the app icon, written from UI/Logo.cs by --write-icon
 ├── Program.cs              entry: tray mode, CLI, single instance
 ├── Cli.cs                  command-line mode
+├── HistorySample.cs        the made-up history for previews, and the history's tests and measurements
 ├── Hid/                    SetupAPI enumeration, overlapped HID I/O, feature reports
 ├── Devices/                one class per device, the keyboard's LED map, Xbox controllers, the device thread
 ├── Effects/                Ambient (DXGI / GDI screen sampling), audio meter, ripple, base-station screen
-├── Input/                  keyboard hook (game mode, remaps, macros), macro player, game detection
+├── Input/                  keyboard hook (shortcuts, remaps, macros, screen keys), macro player, game detection,
+│                           the Shortcuts list and its blocker
 ├── UI/                     tray icon, logo, light/dark theme, settings window (one file per tab), keyboard painter, controller view
 └── Util/                   settings, log, elevation and the logon task, PC stats and the shared sampler, the history
                             (recorder, hardware list, disk health, Windows' problem reports)

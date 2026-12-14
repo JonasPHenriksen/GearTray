@@ -14,10 +14,25 @@ internal static class HistorySample
 {
     private static readonly string[] Games = ["ELDEN RING", "Counter-Strike 2", "Cyberpunk 2077", "Forza Horizon 5"];
 
-    public static void Write(string dir)
+    /// <summary>Left in a folder this wrote: only such a folder (or a new or empty one) is cleared for a new sample.</summary>
+    private const string SampleMarker = "geartray-sample.txt";
+
+    /// <summary>False (and why on the console) when DIR holds other files: a mistyped folder must not be emptied.</summary>
+    public static bool Write(string dir)
     {
+        if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any())
+        {
+            if (!File.Exists(Path.Combine(dir, SampleMarker)))
+            {
+                Console.WriteLine($"{dir} isn't empty and holds no earlier sample ({SampleMarker}): nothing written. Use a new or empty folder.");
+                return false;
+            }
+            // An earlier sample: its files go. Not through links or junctions, which could lead anywhere.
+            var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var f in Directory.EnumerateFiles(dir, "*", options).ToList()) File.Delete(f);
+        }
         Directory.CreateDirectory(dir);
-        foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) File.Delete(f);
+        File.WriteAllText(Path.Combine(dir, SampleMarker), "Made-up history written by GearTray --history-sample. The next --history-sample into this folder replaces everything in it.\r\n");
         var rnd = new Random(7);
         var now = DateTime.Now;
         var sessions = new List<string>();
@@ -128,6 +143,7 @@ internal static class HistorySample
         var diskLines = disks.Select(d => Csv.Line(DateTime.Today.ToString("yyyy-MM-dd"), d.Name, d.Model, Math.Round(d.SizeGb), d.FreeGb is double f ? Math.Round(f) : null,
             d.Drives, d.TempC ?? 41, d.WearPct ?? 2, d.SparePct ?? 100, d.MediaErrors ?? 0, d.PowerOnHours ?? 3120, d.UnsafeShutdowns ?? 14));
         File.WriteAllLines(Path.Combine(dir, "disks.csv"), [History.DiskHeader, .. diskLines]);
+        return true;
     }
 
     private sealed class SessionAcc
@@ -150,7 +166,8 @@ internal static class HistorySample
     /// </summary>
     public static int EndSessionTest()
     {
-        string dir = Path.Combine(Path.GetTempPath(), $"geartray-endsession-test-{Environment.ProcessId}");
+        // A new folder with a random name (fails if it exists): an elevated run must not use one another program put there first.
+        string dir = Directory.CreateTempSubdirectory("geartray-endsession-test-").FullName;
         var cfg = new HistorySettings();
         var history = new History(dir, () => cfg, () => [], _ => false);
         using var me = Process.GetCurrentProcess();
@@ -187,7 +204,7 @@ internal static class HistorySample
     /// </summary>
     public static int GapsTest()
     {
-        string dir = Path.Combine(Path.GetTempPath(), $"geartray-gaps-test-{Environment.ProcessId}");
+        string dir = Directory.CreateTempSubdirectory("geartray-gaps-test-").FullName; // random name, see EndSessionTest
         var cfg = new HistorySettings();
         using var me = Process.GetCurrentProcess();
         var game = new GameSession("Test game", (uint)me.Id, me.StartTime.ToFileTime());
@@ -506,7 +523,15 @@ internal static class HistorySample
             Console.WriteLine($"{part}: {(entries is null ? "can't be read (not elevated?)" : $"{entries.Count} entries")}");
             foreach (var e in entries?.Take(4) ?? []) Console.WriteLine($"    {e.Kind} | {e.Name} | {e.Program}");
         }
-        string file = Path.Combine(Path.GetTempPath(), $"geartray-startup-{Environment.ProcessId}.json");
+        // The services part is what the check below changes; without admin rights it can't be read.
+        if (parts.GetValueOrDefault("services2") is null)
+        {
+            Console.WriteLine("The services can't be read: this check needs admin rights (run it elevated). Nothing checked.");
+            return 1;
+        }
+        // The scratch file in a new folder with a random name: an elevated run must not use a file another program put there first.
+        string scratch = Directory.CreateTempSubdirectory("geartray-startup-").FullName;
+        string file = Path.Combine(scratch, "startup.json");
         try
         {
             var lines = new List<string>();
@@ -529,7 +554,7 @@ internal static class HistorySample
             Check(lines.Count == 2 && lines[0].StartsWith($"Starts by itself now: the ") && lines[0].Contains($" {takenOut}: ")
                   && lines[1] == "No longer starts by itself: the service MadeUpService", "a new entry and a gone one are noted");
         }
-        finally { try { File.Delete(file); } catch (Exception) { } }
+        finally { try { Directory.Delete(scratch, recursive: true); } catch (Exception) { } }
         Console.WriteLine(ok ? "PASS: all startup checks" : "FAIL");
         return ok ? 0 : 1;
     }
@@ -572,7 +597,7 @@ internal static class HistorySample
     /// <summary>Runs the sampler and recorder as the tray would (desktop, then a pretend game) and reports the cost.</summary>
     public static int Bench(int seconds, bool busy = true)
     {
-        string dir = Path.Combine(Path.GetTempPath(), $"geartray-history-bench-{Environment.ProcessId}");
+        string dir = Directory.CreateTempSubdirectory("geartray-history-bench-").FullName; // random name, see EndSessionTest
         var cfg = new HistorySettings { BusyPrograms = busy };
         Console.WriteLine($"What was busy: {(busy ? "on" : "off")}");
         var history = new History(dir, () => cfg, () => [], _ => false);

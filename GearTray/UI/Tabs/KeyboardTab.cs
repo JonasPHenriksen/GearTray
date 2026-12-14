@@ -196,6 +196,9 @@ internal sealed class KeyboardTab : SettingsTab
         Tray.ApplyKeyboardLook(persist: false);
     }
 
+    /// <summary>The tray lives on: without this it would keep the closed window reachable until game mode next changes.</summary>
+    public override void Closed() => Tray.GameModeChanged -= UpdateGameModeStatus;
+
     private void UpdateGameModeStatus()
     {
         if (_gmStatus.IsDisposed) { Tray.GameModeChanged -= UpdateGameModeStatus; return; }

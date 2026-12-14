@@ -81,7 +81,7 @@ internal sealed class ControllerTab : SettingsTab
         light.Note("Works by USB cable (and probably the Xbox Wireless Adapter), not Bluetooth. Controllers don't remember it, so with \"Keep it\" ticked GearTray sets it again each time the controller connects. It goes through Windows' own Xbox controller driver, the way the open-source tool xbledctl does; only the light command is sent.");
 
         _strength.Value = Tray.Settings.Controller.TestStrength;
-        _strength.ValueChanged += (_, _) => { Tray.Settings.Controller.TestStrength = _strength.Value; Tray.SaveSettings(); };
+        _strength.ValueChanged += (_, _) => { Tray.Settings.Controller.TestStrength = _strength.Value; Tray.SaveSettingsSoon(); };
         _slot.SelectedIndexChanged += (_, _) =>
         {
             if (_vibSlot >= 0 && _vibSlot != Slot) StopVibration();

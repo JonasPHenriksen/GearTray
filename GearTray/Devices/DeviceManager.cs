@@ -43,8 +43,16 @@ public sealed class DeviceManager : IDisposable
     private void OnHandleLost(HidDeviceInfo info)
     {
         var dev = Devices.FirstOrDefault(d => d.Matches(info.VendorId, info.ProductId));
-        if (dev is null) return;
-        lock (_lost) _lost.Add(dev);
+        // A device that isn't open (or is being opened) isn't reopened from here: a failing Attach would otherwise
+        // queue the next rescan, which attaches and fails again, in a tight loop.
+        if (dev is null || !dev.Connected) return;
+        lock (_lost)
+        {
+            _lost.Add(dev);
+            // Reopened less than 30 s ago: stays marked, and the first rescan after the 30 s opens it again; a rescan
+            // for every failed call (frames streamed to the keyboard) would only enumerate for nothing.
+            if (_reopenedAt.TryGetValue(dev, out long at) && Environment.TickCount64 - at < 30_000) return;
+        }
         // After the failing action has finished: it's still running on the worker thread right now.
         if (Interlocked.Exchange(ref _reopenQueued, 1) == 0)
             _ = RunAsync(() => { Volatile.Write(ref _reopenQueued, 0); Rescan(); });
@@ -57,11 +65,20 @@ public sealed class DeviceManager : IDisposable
     public Task<T> RunAsync<T>(Func<T> func)
     {
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _queue.Add(() =>
+        try
         {
-            try { tcs.SetResult(func()); }
-            catch (Exception ex) { tcs.SetException(ex); }
-        });
+            _queue.Add(() =>
+            {
+                try { tcs.SetResult(func()); }
+                catch (Exception ex) { tcs.SetException(ex); }
+            });
+        }
+        catch (InvalidOperationException) when (_queue.IsAddingCompleted)
+        {
+            // Closed by Dispose: a late caller (a timer tick while exiting) gets a cancelled task instead of an
+            // exception, which on a thread-pool thread would end the process.
+            tcs.SetCanceled();
+        }
         return tcs.Task;
     }
 
@@ -83,12 +100,23 @@ public sealed class DeviceManager : IDisposable
     /// <summary>Whether a connected device's handle was reported dead and may be opened again now.</summary>
     private bool TakeLost(GearDevice dev)
     {
-        lock (_lost) if (!_lost.Remove(dev)) return false;
         long now = Environment.TickCount64;
-        if (_reopenedAt.TryGetValue(dev, out long at) && now - at < 30_000) return false;
-        _reopenedAt[dev] = now;
+        lock (_lost)
+        {
+            if (!_lost.Contains(dev)) return false;
+            // Too soon after the last reopen: keep the mark, so the first rescan after the 30 s takes it.
+            if (_reopenedAt.TryGetValue(dev, out long at) && now - at < 30_000) return false;
+            _lost.Remove(dev);
+            _reopenedAt[dev] = now;
+        }
         Log.Warn($"{dev.Name}: its connection stopped working while Windows still lists it; opening it again");
         return true;
+    }
+
+    /// <summary>After a successful Attach: a "lost" mark from before (or from a call that failed during it) is stale.</summary>
+    private void ForgetLost(GearDevice dev)
+    {
+        if (dev.Connected) lock (_lost) _lost.Remove(dev);
     }
 
     private bool _scannedOnce;
@@ -116,12 +144,20 @@ public sealed class DeviceManager : IDisposable
                 else if (!dev.Connected)
                 {
                     dev.Attach(mine, hotPlug);
+                    ForgetLost(dev);
                     if (dev.Connected && hotPlug) DeviceArrived?.Invoke(dev);
                 }
-                else if (dev.NeedsReattach(mine) || TakeLost(dev))
+                else
                 {
-                    dev.Detach();
-                    dev.Attach(mine, hotPlug);
+                    bool reattach = dev.NeedsReattach(mine), reopen = !reattach && TakeLost(dev);
+                    if (reattach || reopen)
+                    {
+                        dev.Detach();
+                        dev.Attach(mine, hotPlug);
+                        ForgetLost(dev);
+                        // Opened anew, so it may have lost what was set on it (the keyboard's look): set it again.
+                        if (reopen && dev.Connected) DeviceArrived?.Invoke(dev);
+                    }
                 }
             }
             catch (Exception ex)

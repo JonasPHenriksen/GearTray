@@ -27,9 +27,10 @@ internal sealed class GeneralTab : SettingsTab
 
         var startup = AddSection("startup", "Startup");
         startup.Span(_startup);
-        _startup.Checked = Elevation.StartupTaskExists();
+        _ = ReadStartupAsync();
         _startup.Click += (_, _) =>
         {
+            _startupClicked = true;
             bool want = _startup.Checked;
             bool ok = Tray.SetStartup(want);
             _startup.Checked = Elevation.StartupTaskExists();
@@ -43,7 +44,7 @@ internal sealed class GeneralTab : SettingsTab
         _trayBattery.SelectedIndexChanged += (_, _) => { Tray.Settings.TrayBattery = Ui.Value<TrayBatterySource>(_trayBattery); Tray.SaveSettings(); };
         trayIcon.Row("Battery shown in the icon", _trayBattery);
         _lowPct.Value = Math.Clamp(Tray.Settings.LowBatteryPercent, 5, 50);
-        _lowPct.ValueChanged += (_, _) => { Tray.Settings.LowBatteryPercent = (int)_lowPct.Value; Tray.SaveSettings(); };
+        _lowPct.ValueChanged += (_, _) => { Tray.Settings.LowBatteryPercent = (int)_lowPct.Value; Tray.SaveSettingsSoon(); };
         trayIcon.Row("Low battery below (%)", _lowPct);
         _lowNotify.Checked = Tray.Settings.LowBatteryNotifications;
         _lowNotify.CheckedChanged += (_, _) => { Tray.Settings.LowBatteryNotifications = _lowNotify.Checked; Tray.SaveSettings(); };
@@ -72,6 +73,22 @@ internal sealed class GeneralTab : SettingsTab
         about.Note($"GearTray {Application.ProductVersion}. Device protocols follow these open-source projects: G-Helper and libratbag (ROG mouse), " +
                    "OpenRazer and OpenRGB (Razer keyboard), HeadsetControl, Linux-Arctis-Manager, arctis-omni-linux and ggoled (Arctis headset). " +
                    "The Xbox controller goes through XInput, which is part of Windows. GearTray only sends commands those projects use, and never talks to the motherboard.");
+    }
+
+    private bool _startupClicked;
+
+    /// <summary>
+    /// Asking Windows runs schtasks.exe, so it's done off the UI thread and the box is set when the answer comes (setting
+    /// Checked doesn't raise Click, the box's own handler). Not if the window has closed meanwhile, or the box was
+    /// clicked (its handler has set the newer answer).
+    /// </summary>
+    private async Task ReadStartupAsync()
+    {
+        bool exists;
+        try { exists = await Task.Run(Elevation.StartupTaskExists); }
+        catch (Exception ex) { Log.Warn("Startup task check: " + ex.Message); return; }
+        if (_startup.IsDisposed || _startupClicked) return;
+        _startup.Checked = exists;
     }
 
     private void BeginInvokeSafe(Action a)

@@ -13,7 +13,9 @@ namespace GearTray.Util;
 /// </summary>
 public static unsafe class FpsCounter
 {
-    private const string SessionName = "GearTray FPS";
+    private const string MainSessionName = "GearTray FPS", TestSessionName = "GearTray FPS test";
+    // The session this process uses: the CLI's tests use their own, so they don't stop the running GearTray's.
+    private static string SessionName = MainSessionName;
     private static readonly Guid DxgiProvider = new("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
     private static readonly Guid D3D9Provider = new("783ACA0A-790E-4D7F-8451-AA850511C6B9");
     private static readonly Guid DxgKrnlProvider = new("802EC45A-1E99-4B83-9920-87C98277BA9D");
@@ -26,7 +28,7 @@ public static unsafe class FpsCounter
     // x64 layouts (evntrace.h / evntcons.h)
     private const int PropertiesSize = 120, LoggerNameOffsetField = 116, LogfileSize = 448;
     private const uint WNODE_FLAG_TRACED_GUID = 0x00020000, EVENT_TRACE_REAL_TIME_MODE = 0x100;
-    private const uint PROCESS_TRACE_MODE_REAL_TIME = 0x100, PROCESS_TRACE_MODE_EVENT_RECORD = 0x10000000;
+    private const uint PROCESS_TRACE_MODE_REAL_TIME = 0x100, PROCESS_TRACE_MODE_RAW_TIMESTAMP = 0x1000, PROCESS_TRACE_MODE_EVENT_RECORD = 0x10000000;
     private const uint EVENT_CONTROL_CODE_DISABLE_PROVIDER = 0, EVENT_CONTROL_CODE_ENABLE_PROVIDER = 1, EVENT_TRACE_CONTROL_STOP = 1, ERROR_ALREADY_EXISTS = 183;
     private const uint EVENT_FILTER_TYPE_EVENT_ID = 0x80000200, ENABLE_TRACE_PARAMETERS_VERSION_2 = 2;
     private const ulong INVALID_PROCESSTRACE_HANDLE = ulong.MaxValue;
@@ -56,6 +58,8 @@ public static unsafe class FpsCounter
     // DxgKrnl: whether it's enabled in the session; whether the watched process has made a DirectX present (then only
     // those count, for good); whether its stamps so far came from DxgKrnl; when it started being watched.
     private static bool _kernelOn;
+    private static long _kernelRetryAt;  // after a failed add: not again before this (Environment.TickCount64)
+    private static uint _kernelWarnedPid; // the watched process the failed add was last logged for
     private static volatile bool _runtimeSeen;
     private static bool _kernelStamps;
     private static long _watchSince;
@@ -94,6 +98,12 @@ public static unsafe class FpsCounter
                 }
                 _watchSince = Environment.TickCount64;
             }
+            if (_session != 0 && _thread is { IsAlive: false })
+            {
+                // The trace ended under us (the session was stopped from outside): clean up, so it's started afresh.
+                Log.Info("FPS: the trace session ended unexpectedly, starting it again");
+                StopLocked();
+            }
             if (_session == 0 && Environment.TickCount64 >= _retryAt) StartLocked();
             if (_session != 0)
                 SetKernelLocked(!_runtimeSeen && Environment.TickCount64 - _watchSince >= KernelAfterMs,
@@ -113,33 +123,55 @@ public static unsafe class FpsCounter
     private static void SetKernelLocked(bool on, bool allEvents = false, string? why = null)
     {
         if (on == _kernelOn) return;
+        // After a failed add, not again for a minute (Watch asks every second while the game runs).
+        if (on && !allEvents && Environment.TickCount64 < _kernelRetryAt) return;
         var g = DxgKrnlProvider;
         uint rc;
         if (!on) rc = EnableTraceEx2(_session, &g, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, IntPtr.Zero);
         else if (allEvents) rc = EnableTraceEx2(_session, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, DxgKrnlPresentKeyword, 0, 0, IntPtr.Zero);
-        else
+        else rc = EnableFiltered(DxgKrnlProvider, 4, DxgKrnlPresentKeyword, [KernelPresent]); // only KernelPresent reaches the session
+        if (rc != 0)
         {
-            // Only KernelPresent reaches the session: an event-ID filter, applied where the event is written.
-            byte* ids = stackalloc byte[8];
-            ids[0] = 1;                        // FilterIn
-            *(ushort*)(ids + 2) = 1;           // Count
-            *(ushort*)(ids + 4) = KernelPresent;
-            byte* desc = stackalloc byte[16];  // EVENT_FILTER_DESCRIPTOR
-            *(ulong*)desc = (ulong)ids;
-            *(uint*)(desc + 8) = 6;
-            *(uint*)(desc + 12) = EVENT_FILTER_TYPE_EVENT_ID;
-            byte* parms = stackalloc byte[48]; // ENABLE_TRACE_PARAMETERS
-            new Span<byte>(parms, 48).Clear();
-            *(uint*)parms = ENABLE_TRACE_PARAMETERS_VERSION_2;
-            *(ulong*)(parms + 32) = (ulong)desc;
-            *(uint*)(parms + 40) = 1;
-            rc = EnableTraceEx2(_session, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, DxgKrnlPresentKeyword, 0, 0, (IntPtr)parms);
+            if (!on) Log.Warn($"FPS: removing the graphics kernel's presents failed ({rc})");
+            else
+            {
+                _kernelRetryAt = Environment.TickCount64 + 60_000;
+                if (_kernelWarnedPid != _pid)
+                {
+                    _kernelWarnedPid = _pid;
+                    Log.Warn($"FPS: adding the graphics kernel's presents failed ({rc}); trying again every minute");
+                }
+                return;
+            }
         }
-        if (rc != 0) { Log.Warn($"FPS: {(on ? "adding" : "removing")} the graphics kernel's presents failed ({rc})"); if (on) return; }
         _kernelOn = on;
         if (allEvents) return;
         if (on) Log.Info($"FPS: no DirectX presents from the game (pid {_pid}) for {KernelAfterMs / 1000} s, counting the graphics kernel's (OpenGL / Vulkan)");
         else Log.Info($"FPS: graphics kernel's presents off again: {why ?? "stopped"}");
+    }
+
+    /// <summary>
+    /// Enables a provider in the session with an event-ID filter, so only those events reach it (applied where the
+    /// event is written, so the rest cost nothing). Returns EnableTraceEx2's result. Call with Gate held.
+    /// </summary>
+    private static uint EnableFiltered(Guid provider, byte level, ulong keywords, ReadOnlySpan<ushort> eventIds)
+    {
+        int size = 4 + 2 * eventIds.Length;  // EVENT_FILTER_EVENT_ID
+        byte* ids = stackalloc byte[size];
+        ids[0] = 1;                          // FilterIn
+        ids[1] = 0;                          // Reserved
+        *(ushort*)(ids + 2) = (ushort)eventIds.Length; // Count
+        for (int i = 0; i < eventIds.Length; i++) *(ushort*)(ids + 4 + 2 * i) = eventIds[i];
+        byte* desc = stackalloc byte[16];    // EVENT_FILTER_DESCRIPTOR
+        *(ulong*)desc = (ulong)ids;
+        *(uint*)(desc + 8) = (uint)size;
+        *(uint*)(desc + 12) = EVENT_FILTER_TYPE_EVENT_ID;
+        byte* parms = stackalloc byte[48];   // ENABLE_TRACE_PARAMETERS
+        new Span<byte>(parms, 48).Clear();
+        *(uint*)parms = ENABLE_TRACE_PARAMETERS_VERSION_2;
+        *(ulong*)(parms + 32) = (ulong)desc;
+        *(uint*)(parms + 40) = 1;
+        return EnableTraceEx2(_session, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER, level, keywords, 0, 0, (IntPtr)parms);
     }
 
     /// <summary>
@@ -149,32 +181,46 @@ public static unsafe class FpsCounter
     /// </summary>
     public static (int? Fps, int? Low, int? Avg) Read()
     {
+        // The ETW callback waits for StampGate, so only the stamps needed are copied under it (newest first, back to the
+        // first one 10 s or more before the newest); counting and sorting happen after. ReadCopy is shared: Read is
+        // only ever called from one thread (the PC sampler's, or the CLI's --fps-watch in its own process).
+        long latest, freq = Stopwatch.Frequency;
+        int? avg;
+        int n = 0;
         lock (StampGate)
         {
             if (_session == 0 || _stampCount == 0) return (null, null, null);
             int mask = Stamps.Length - 1, oldest = Math.Max(0, _stampCount - Stamps.Length);
-            long latest = Stamps[(_stampCount - 1) & mask], freq = Stopwatch.Frequency;
+            latest = Stamps[(_stampCount - 1) & mask];
             if (Stopwatch.GetTimestamp() - latest > 3 * freq) return (null, null, null); // nothing for 3 s: minimized, paused or not DXGI
-            int? avg = _activeTicks >= 5 * freq ? (int)Math.Round(_activeFrames * (double)freq / _activeTicks) : null;
-            int frames = 0;
-            var intervals = new List<long>();
-            for (int i = _stampCount - 1; i > oldest; i--)
+            avg = _activeTicks >= 5 * freq ? (int)Math.Round(_activeFrames * (double)freq / _activeTicks) : null;
+            for (int i = _stampCount - 1; i >= oldest; i--)
             {
                 long t = Stamps[i & mask];
-                if (t > latest - freq) frames++;
+                ReadCopy[n++] = t;
                 if (t <= latest - 10 * freq) break;
-                intervals.Add(t - Stamps[(i - 1) & mask]);
             }
-            int? low = null;
-            if (intervals.Count >= 100)
-            {
-                intervals.Sort();
-                long p99 = intervals[(int)Math.Ceiling(intervals.Count * 0.99) - 1];
-                if (p99 > 0) low = (int)Math.Round(freq / (double)p99);
-            }
-            return (frames, low, avg);
         }
+        // ReadCopy[k] is a stamp and ReadCopy[k + 1] the one before it; only the last copied one can be 10 s old, and it
+        // only serves as the start of the interval before it. Intervals overwrite the stamps in place.
+        int frames = 0, count = n - 1;
+        for (int k = 0; k < count; k++)
+        {
+            long t = ReadCopy[k];
+            if (t > latest - freq) frames++;
+            ReadCopy[k] = t - ReadCopy[k + 1];
+        }
+        int? low = null;
+        if (count >= 100)
+        {
+            Array.Sort(ReadCopy, 0, count);
+            long p99 = ReadCopy[(int)Math.Ceiling(count * 0.99) - 1];
+            if (p99 > 0) low = (int)Math.Round(freq / (double)p99);
+        }
+        return (frames, low, avg);
     }
+
+    private static readonly long[] ReadCopy = new long[Stamps.Length];
 
     /// <summary>
     /// The watched process since it was first seen: frames counted while it kept drawing, its 1% low (from the frame
@@ -264,17 +310,16 @@ public static unsafe class FpsCounter
             }
             if (rc != 0) { Fail($"StartTrace failed ({rc})"); return; }
 
-            foreach (var provider in new[] { DxgiProvider, D3D9Provider })
-            {
-                var g = provider;
-                rc = EnableTraceEx2(_session, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 5 /* verbose */, ulong.MaxValue, 0, 0, IntPtr.Zero);
-                if (rc != 0) Log.Warn($"FPS: enabling provider {provider} failed ({rc})");
-            }
+            EnableRuntime(DxgiProvider, [DxgiPresentStart, DxgiPresentMpoStart]);
+            EnableRuntime(D3D9Provider, [D3D9PresentStart]);
 
             _loggerName = Marshal.StringToHGlobalUni(SessionName);
             _logfile = (byte*)NativeMemory.AllocZeroed(LogfileSize);
             *(IntPtr*)(_logfile + 8) = _loggerName;                                                        // LoggerName
-            *(uint*)(_logfile + 28) = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;      // ProcessTraceMode
+            // ProcessTraceMode. RAW_TIMESTAMP: without it ETW turns EVENT_HEADER.TimeStamp into system time (FILETIME),
+            // though the session asks for QPC stamps; the stamps are compared with Stopwatch.GetTimestamp() (QPC), so
+            // they must stay raw QPC ticks, in Stopwatch.Frequency units.
+            *(uint*)(_logfile + 28) = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
             *(IntPtr*)(_logfile + 424) = (IntPtr)(delegate* unmanaged<byte*, void>)&OnEvent;              // EventRecordCallback
             _trace = OpenTraceW(_logfile);
             if (_trace == INVALID_PROCESSTRACE_HANDLE) { Fail("OpenTrace failed"); StopLocked(); return; }
@@ -291,6 +336,17 @@ public static unsafe class FpsCounter
             Log.Info("FPS counter started");
         }
         catch (Exception ex) { Fail(ex.Message); }
+    }
+
+    /// <summary>Enables a DirectX runtime provider for just its present events; unfiltered if the filter is refused, so FPS isn't lost over it.</summary>
+    private static void EnableRuntime(Guid provider, ReadOnlySpan<ushort> eventIds)
+    {
+        uint rc = EnableFiltered(provider, 5 /* verbose */, ulong.MaxValue, eventIds);
+        if (rc == 0) return;
+        Log.Info($"FPS: provider {provider} refused the event filter ({rc}), enabling it unfiltered");
+        var g = provider;
+        rc = EnableTraceEx2(_session, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 5 /* verbose */, ulong.MaxValue, 0, 0, IntPtr.Zero);
+        if (rc != 0) Log.Warn($"FPS: enabling provider {provider} failed ({rc})");
     }
 
     private static uint StartSession(out ulong session)
@@ -310,14 +366,16 @@ public static unsafe class FpsCounter
         return StartTraceW(out session, SessionName, p);
     }
 
-    private static void StopSession()
+    private static void StopSession() => StopSession(SessionName);
+
+    private static void StopSession(string name)
     {
-        int size = PropertiesSize + (SessionName.Length + 1) * 2 + 1024;
+        int size = PropertiesSize + (name.Length + 1) * 2 + 1024;
         byte* p = stackalloc byte[size];
         new Span<byte>(p, size).Clear();
         *(uint*)(p + 0) = (uint)size;
         *(uint*)(p + LoggerNameOffsetField) = PropertiesSize;
-        ControlTraceW(0, SessionName, p, EVENT_TRACE_CONTROL_STOP);
+        ControlTraceW(0, name, p, EVENT_TRACE_CONTROL_STOP);
     }
 
     private static void StopLocked()
@@ -351,10 +409,28 @@ public static unsafe class FpsCounter
         if (first) Log.Warn($"FPS counter unavailable: {why}; trying again every minute while a game runs");
     }
 
-    /// <summary>Stops a "GearTray FPS" trace session left running by a GearTray that didn't exit (for the uninstaller).</summary>
+    /// <summary>
+    /// Stops the "GearTray FPS" trace session left running by a GearTray that didn't exit (for the uninstaller), and a
+    /// leftover "GearTray FPS test" one of the CLI; never the session this process is running itself.
+    /// </summary>
     public static void StopLeftoverSession()
     {
-        lock (Gate) if (_session == 0) StopSession();
+        lock (Gate)
+            foreach (var name in new[] { MainSessionName, TestSessionName })
+                if (_session == 0 || name != SessionName) StopSession(name);
+    }
+
+    /// <summary>
+    /// For the CLI's FPS tests: use the "GearTray FPS test" session, so starting it doesn't stop the running GearTray's
+    /// (StartLocked stops an existing session of its name). Call before the first Watch or Survey.
+    /// </summary>
+    public static void UseTestSession()
+    {
+        lock (Gate)
+        {
+            if (_session != 0) StopLocked(); // stopped under the name it was started with
+            SessionName = TestSessionName;
+        }
     }
 
     /// <summary>ETW callback (on the trace thread): EVENT_RECORD.EventHeader has ProcessId at 12, TimeStamp at 16, ProviderId at 24, Id at 40.</summary>

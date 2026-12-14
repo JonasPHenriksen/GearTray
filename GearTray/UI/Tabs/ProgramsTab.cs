@@ -64,6 +64,9 @@ internal sealed class ProgramsTab : SettingsTab
             : $"Now: {Tray.CurrentProgram ?? "nothing"} is in front; no profile is active.";
     }
 
+    /// <summary>The tray lives on: without this it would keep the closed window reachable until the profile next changes.</summary>
+    public override void Closed() => Tray.ProfileChanged -= ShowNow;
+
     public override Task LoadAsync()
     {
         _list.Items.Clear();

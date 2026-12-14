@@ -21,16 +21,34 @@ public static class Log
     /// <summary>Also echo log lines to stdout (CLI mode).</summary>
     public static bool Echo { get; set; }
 
+    /// <summary>
+    /// Marks every line, right after the level ("cli" for command-line runs): elevated test runs write to the same
+    /// log.txt as the installed GearTray, and their lines must not pass for the app's own.
+    /// </summary>
+    public static string? Tag { get; set; }
+
     public static void Info(string msg) => Write("INFO", msg);
     public static void Warn(string msg) => Write("WARN", msg);
-    public static void Error(string msg, Exception? ex = null) => Write("ERROR", ex is null ? msg : $"{msg}: {ex.GetType().Name}: {ex.Message}");
+
+    /// <summary>
+    /// The first line as always (msg: Type: Message), then the whole exception (inner ones and stack traces) indented
+    /// by four spaces, so where it happened can be found afterwards. One write, so other threads' lines can't land in it.
+    /// </summary>
+    public static void Error(string msg, Exception? ex = null)
+    {
+        if (ex is null) { Write("ERROR", msg); return; }
+        string first = $"{msg}: {ex.GetType().Name}: {ex.Message}";
+        if (ex.StackTrace is null && ex.InnerException is null) { Write("ERROR", first); return; } // never thrown: nothing more to say
+        var details = ex.ToString().Split('\n').Select(l => "    " + l.TrimEnd('\r'));
+        Write("ERROR", first + Environment.NewLine + string.Join(Environment.NewLine, details));
+    }
 
     public static string Hex(ReadOnlySpan<byte> data, int max = 32) =>
         Convert.ToHexString(data[..Math.Min(max, data.Length)]) + (data.Length > max ? "…" : "");
 
     private static void Write(string level, string msg)
     {
-        string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {msg}";
+        string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {(Tag is null ? "" : $"({Tag}) ")}{msg}";
         lock (Gate)
         {
             try

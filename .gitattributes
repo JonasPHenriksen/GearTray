@@ -1,2 +1,2 @@
-# Files are stored exactly as written (CRLF on Windows); git never rewrites line endings.
+# Files are stored exactly as written (here with LF endings, not CRLF); git never rewrites line endings.
 * -text

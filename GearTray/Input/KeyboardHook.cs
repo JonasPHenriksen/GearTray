@@ -19,6 +19,7 @@ public sealed unsafe class KeyboardHook : IDisposable
 {
     private const int WH_KEYBOARD_LL = 13, WM_KEYUP = 0x101, WM_SYSKEYUP = 0x105, WM_QUIT = 0x12;
     private const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12;
+    private const uint LLKHF_LOWER_IL_INJECTED = 0x02;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr dwExtraInfo; }
@@ -46,13 +47,16 @@ public sealed unsafe class KeyboardHook : IDisposable
     private const uint WM_INPUT = 0x00FF, WM_TIMER = 0x0113, RIDEV_INPUTSINK = 0x100;
     private const uint WM_SIMULATE_DROP = 0x8000 + 0x50; // --kb-hook-test: unhook as Windows would, without telling the thread
     private static readonly IntPtr HWND_MESSAGE = new(-3);
-    private int _hookCalls, _reinstalls;
+    private int _hookCalls, _reinstalls, _hookErrors;
     private long _slowestTicks;
+    private long _lastErrorLog = long.MinValue / 2; // Environment.TickCount64 of the last hook error logged (hook thread only)
 
     /// <summary>How often the hook was called (diagnostics).</summary>
     public int HookCalls => Volatile.Read(ref _hookCalls);
     /// <summary>How often the watchdog found the hook removed and put it back (diagnostics).</summary>
     public int Reinstalls => Volatile.Read(ref _reinstalls);
+    /// <summary>How often the hook callback failed and the key was passed on as it was (diagnostics).</summary>
+    public int HookErrors => Volatile.Read(ref _hookErrors);
     /// <summary>The slowest answer the hook gave Windows so far, in milliseconds (diagnostics).</summary>
     public double SlowestMs => Volatile.Read(ref _slowestTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
@@ -98,7 +102,7 @@ public sealed unsafe class KeyboardHook : IDisposable
     {
         if (shortcuts is null) _shortcuts = null;
         else if (_shortcuts is { } blocker) blocker.Rules = shortcuts;
-        else _shortcuts = new ShortcutBlocker(shortcuts);
+        else _shortcuts = new ShortcutBlocker(shortcuts) { WinKeysDown = WinKeysDown };
         _remaps = remaps.Where(r => r.From != 0).GroupBy(r => r.From).ToDictionary(g => g.Key, g => g.Last().To);
         _macros = macros.Where(m => m.Enabled && m.TriggerVk != 0 && m.HasAction).ToArray();
         UpdateRunning();
@@ -146,6 +150,7 @@ public sealed unsafe class KeyboardHook : IDisposable
             _rawSinceHook = 0;
             ready.Set();
             byte* msg = stackalloc byte[48];
+            bool simulated = false; // the hook was last removed by --kb-hook-test, not found gone
             while (GetMessageW(msg, IntPtr.Zero, 0, 0) > 0)
             {
                 uint id = *(uint*)(msg + 8); // MSG.message (after the 8-byte hwnd)
@@ -157,21 +162,26 @@ public sealed unsafe class KeyboardHook : IDisposable
                         UnhookWindowsHookEx(hook); // fails harmlessly when Windows already removed it
                         hook = Install(first: false);
                         Interlocked.Increment(ref _reinstalls);
+                        // What's known: keys came in and the hook wasn't called. Windows may have removed it (a slow
+                        // answer), or another program's hook kept the keys from it; only the test's removal is certain.
+                        string why = simulated ? "the test had removed it" : "it had stopped being called";
+                        simulated = false;
                         string slowest = FormattableString.Invariant($"slowest answer so far {SlowestMs:0.#} ms");
-                        Log.Warn(hook != IntPtr.Zero
-                            ? $"Keyboard hook: Windows had removed it (it answered too slowly once; {slowest}); installed it again"
-                            : $"Keyboard hook: Windows had removed it ({slowest}), and installing it again failed; trying every 5 s");
+                        LogLater(hook != IntPtr.Zero
+                            ? $"Keyboard hook: {why} ({slowest}); installed it again"
+                            : $"Keyboard hook: {why} ({slowest}), and installing it again failed; trying every 5 s", warn: true);
                     }
                 }
                 else if (id == WM_SIMULATE_DROP)
                 {
                     UnhookWindowsHookEx(hook); // `hook` keeps the dead handle, as after a real removal
-                    Log.Info("Keyboard hook: removed for the test");
+                    simulated = true;
+                    LogLater("Keyboard hook: removed for the test");
                 }
                 else if (id == WM_TIMER && hook == IntPtr.Zero)
                 {
                     hook = Install(first: false);
-                    if (hook != IntPtr.Zero) Log.Info("Keyboard hook installed");
+                    if (hook != IntPtr.Zero) LogLater("Keyboard hook installed");
                 }
                 DispatchMessageW(msg); // WM_INPUT needs DefWindowProc to clean up
             }
@@ -187,11 +197,24 @@ public sealed unsafe class KeyboardHook : IDisposable
     private IntPtr Install(bool first)
     {
         IntPtr hook = SetWindowsHookExW(WH_KEYBOARD_LL, _proc, GetModuleHandleW(null), 0);
-        if (hook == IntPtr.Zero && first) Log.Error($"Keyboard hook failed (error {Marshal.GetLastWin32Error()}); trying again every 5 s");
+        if (hook == IntPtr.Zero && first) LogLater($"Keyboard hook failed (error {Marshal.GetLastWin32Error()}); trying again every 5 s", error: true);
         Volatile.Write(ref _lastHookCall, Environment.TickCount64);
         _rawSinceHook = 0;
+        if (!first)
+        {
+            // Put back after a gap: key releases may have been missed meanwhile (on this thread, like the hook itself).
+            _shortcuts?.Reset();
+            _swallowUp.Clear();
+        }
         return hook;
     }
+
+    /// <summary>
+    /// Writes a log line from the thread pool: this thread answers every key event, and a slow write here (right after
+    /// putting the hook back, say) could make the hook miss Windows' deadline.
+    /// </summary>
+    private static void LogLater(string line, bool warn = false, bool error = false) =>
+        ThreadPool.QueueUserWorkItem(_ => { if (error) Log.Error(line); else if (warn) Log.Warn(line); else Log.Info(line); });
 
     private void Stop()
     {
@@ -206,6 +229,9 @@ public sealed unsafe class KeyboardHook : IDisposable
     /// <summary>Alt, Ctrl and Shift held, as Hotkey's flags.</summary>
     private static int Modifiers() =>
         (Down(VK_MENU) ? Hotkey.Alt : 0) | (Down(VK_CONTROL) ? Hotkey.Ctrl : 0) | (Down(VK_SHIFT) ? Hotkey.Shift : 0);
+    /// <summary>The Windows keys really down, as ShortcutBlocker.WinKeysDown wants them (bit 1: left, bit 2: right).</summary>
+    private static int WinKeysDown() =>
+        (Down(ShortcutBlocker.VK_LWIN) ? 1 : 0) | (Down(ShortcutBlocker.VK_RWIN) ? 2 : 0);
 
     /// <summary>The desktop, a taskbar or a File Explorer window is in front (by window class: cheap, no process lookup).</summary>
     private static bool ExplorerInFront()
@@ -221,6 +247,19 @@ public sealed unsafe class KeyboardHook : IDisposable
     {
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         try { return Answer(code, wParam, lParam); }
+        catch (Exception ex)
+        {
+            // An exception leaving a hook callback ends the whole process: pass the key on and note it (once a minute
+            // at most, from the thread pool, so a key repeating into the same fault doesn't flood the log).
+            int errors = Interlocked.Increment(ref _hookErrors);
+            long now = Environment.TickCount64;
+            if (now - _lastErrorLog >= 60_000)
+            {
+                _lastErrorLog = now;
+                LogLater($"Keyboard hook: error #{errors} ({ex.GetType().Name}: {ex.Message}); the key was passed on", error: true);
+            }
+            return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
         finally
         {
             long took = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
@@ -240,8 +279,19 @@ public sealed unsafe class KeyboardHook : IDisposable
             {
                 int vk = (int)k->vkCode;
                 bool up = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
+                // Sent by a program without admin rights. GearTray runs elevated, so whatever it sends in answer reaches
+                // elevated windows too, which that program can't type into: it must not lend its rights. So no recording
+                // (a macro is played later with GearTray's rights), no key or text macros and no remaps for these. Screen
+                // keys and the shortcut blocker still apply: neither sends keys on the sender's behalf, and remote-desktop
+                // tools (Parsec) send the remote keyboard this way.
+                bool lowerIL = (k->flags & LLKHF_LOWER_IL_INJECTED) != 0;
 
-                if (_recorder is { } rec) { rec(vk, up); return 1; }
+                if (_recorder is { } rec)
+                {
+                    if (lowerIL) return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+                    rec(vk, up);
+                    return 1;
+                }
                 if (_wantKeyEvents) KeyEvent?.Invoke(vk, (int)k->scanCode, (k->flags & 0x01) != 0, up);
 
                 // Macros come first: the user's own key wins over a shortcut on the same key.
@@ -262,6 +312,7 @@ public sealed unsafe class KeyboardHook : IDisposable
                             _chord.Down(vk, m.Screen, Environment.TickCount64);
                             return 1;
                         }
+                        if (lowerIL && !m.IsScreenAction) continue; // keys or text: not on its behalf (see above)
                         if (m.IsScreenAction && _swallowUp.Contains(vk)) return 1; // held down: switch once, not on every repeat
                         _swallowUp.Add(vk);
                         MacroPlayer.Play(m);
@@ -269,8 +320,9 @@ public sealed unsafe class KeyboardHook : IDisposable
                     }
                 }
 
-                // A remapped key is the remap's business, not a shortcut (a Windows key remapped to something else).
-                if (_shortcuts is { } sb && !_remaps.ContainsKey(vk) && sb.Block(vk, up, Modifiers, ExplorerInFront, out var inject))
+                // A remapped key is the remap's business, not a shortcut (a Windows key remapped to something else);
+                // a key the remap leaves alone (sent without admin rights) is the blocker's again.
+                if (_shortcuts is { } sb && (lowerIL || !_remaps.ContainsKey(vk)) && sb.Block(vk, up, Modifiers, ExplorerInFront, out var inject))
                 {
                     if (inject != ShortcutBlocker.Inject.None)
                     {
@@ -281,7 +333,7 @@ public sealed unsafe class KeyboardHook : IDisposable
                     return 1;
                 }
 
-                if (_remaps.TryGetValue(vk, out int to))
+                if (!lowerIL && _remaps.TryGetValue(vk, out int to))
                 {
                     if (to != 0) MacroPlayer.Key(to, up);
                     return 1;

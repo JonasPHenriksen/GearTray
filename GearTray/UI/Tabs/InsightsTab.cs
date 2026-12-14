@@ -162,9 +162,9 @@ internal sealed class InsightsTab : SettingsTab
         _notifyOn.CheckedChanged += (_, _) => { h.Notify = _notifyOn.Checked; Save(); EnableParts(); };
         On(_nSecurity, v => h.NotifySecurity = v); On(_nStartup, v => h.NotifyStartup = v); On(_nProblems, v => h.NotifyProblems = v);
         On(_nBusy, v => h.NotifyBusy = v); On(_nHot, v => h.NotifyHot = v);
-        _compress.ValueChanged += (_, _) => { h.CompressAfterDays = (int)_compress.Value; Save(); };
-        _keepDetail.ValueChanged += (_, _) => { h.KeepDetailDays = (int)_keepDetail.Value; Save(); };
-        _keepFrames.ValueChanged += (_, _) => { h.KeepFrameTimesDays = (int)_keepFrames.Value; Save(); };
+        _compress.ValueChanged += (_, _) => { h.CompressAfterDays = (int)_compress.Value; Tray.SaveSettingsSoon(); };
+        _keepDetail.ValueChanged += (_, _) => { h.KeepDetailDays = (int)_keepDetail.Value; Tray.SaveSettingsSoon(); };
+        _keepFrames.ValueChanged += (_, _) => { h.KeepFrameTimesDays = (int)_keepFrames.Value; Tray.SaveSettingsSoon(); };
     }
 
     private void Save() => Tray.SaveSettings();

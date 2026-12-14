@@ -58,7 +58,13 @@ internal static unsafe class WindowsShortcutSettings
     {
         lock (Gate)
         {
-            var saved = Load() ?? [];
+            // A file that's there but can't be read holds the originals: going on would note the values GearTray already
+            // changed as the originals and save them over it. Leave everything as it is until it can be read.
+            if (!Load(out var saved))
+            {
+                Log.Warn("Windows shortcut settings left as they are: windows-shortcuts.json couldn't be read");
+                return;
+            }
             int before = saved.Count;
             foreach (var item in Items.Where(i => off(i.Id)))
             {
@@ -183,16 +189,25 @@ internal static unsafe class WindowsShortcutSettings
         return false;
     }
 
-    private static Dictionary<string, string?>? Load()
+    /// <summary>The originals noted so far: empty when there's no file. False when the file is there but can't be read.</summary>
+    private static bool Load(out Dictionary<string, string?> saved)
     {
+        saved = [];
         try
         {
-            return File.Exists(SavedFile) ? JsonSerializer.Deserialize<Dictionary<string, string?>>(File.ReadAllText(SavedFile)) : null;
+            if (!File.Exists(SavedFile)) return true;
+            if (JsonSerializer.Deserialize<Dictionary<string, string?>>(File.ReadAllText(SavedFile)) is not { } read)
+            {
+                Log.Warn("windows-shortcuts.json: holds no settings (null)");
+                return false;
+            }
+            saved = read;
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             Log.Warn("windows-shortcuts.json: " + ex.Message);
-            return null;
+            return false;
         }
     }
 

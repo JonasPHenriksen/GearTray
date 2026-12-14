@@ -39,6 +39,9 @@ public sealed class History : IDisposable
     private readonly Dictionary<string, StringBuilder> _pending = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _started = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _flushedAt = DateTime.UtcNow;
+    private volatile bool _running; // Start has run: open.json is written from then until Stop
+    private int _flushing; // flushes that have taken rows and not yet written them (Cleanup leaves files alone meanwhile)
+    private int _cleaning; // a Cleanup is running
     private Agg? _minute;
     private DateTime _minuteStart;
     private Session? _session;
@@ -70,6 +73,7 @@ public sealed class History : IDisposable
     private readonly object _alertGate = new();
     private readonly Dictionary<string, DateTime> _alertedAt = [];
     private List<(string Category, string Title, string Text)>? _alertBatch;
+    private int _alertBatchThread; // the upkeep thread that gathers _alertBatch
 
     private static bool On(HistorySettings cfg, string category) => category switch
     {
@@ -97,7 +101,8 @@ public sealed class History : IDisposable
                 if (_alertedAt.TryGetValue(title, out var last) && DateTime.Now - last < TimeSpan.FromHours(1)) return;
                 _alertedAt[title] = DateTime.Now;
             }
-            if (_alertBatch is not null) { _alertBatch.Add((category, title, text)); return; }
+            // Only the upkeep's own finds wait for its end; the sampler's live alerts (busy, hot, memory) go out now.
+            if (_alertBatch is not null && Environment.CurrentManagedThreadId == _alertBatchThread) { _alertBatch.Add((category, title, text)); return; }
         }
         AlertRaised?.Invoke(title, text);
     }
@@ -165,6 +170,7 @@ public sealed class History : IDisposable
         }
         catch (Exception ex) { Log.Warn("History folder: " + ex.Message); }
         RecoverUnexpectedEnd();
+        _running = true; // from now on flushes keep open.json (a flush before Start would look like a crash later)
         if (_settings().Events) Event("gear", $"GearTray {Application.ProductVersion} started");
         _upkeep = new System.Threading.Timer(_ => _ = Upkeep(), null, TimeSpan.FromMinutes(2), TimeSpan.FromHours(1));
     }
@@ -383,33 +389,56 @@ public sealed class History : IDisposable
             _flushedAt = DateTime.UtcNow;
             work = _pending.Where(kv => kv.Value.Length > 0).Select(kv => (kv.Key, kv.Value.ToString())).ToList();
             foreach (var sb in _pending.Values) sb.Clear();
-            open = _stopped ? null : OpenSnapshot();
+            DropIdle();
+            open = _stopped || !_running ? null : OpenSnapshot();
+            Interlocked.Increment(ref _flushing);
         }
         var failed = new List<(string File, string Text)>();
-        lock (_writeGate)
+        try
         {
-            foreach (var (file, text) in work)
+            lock (_writeGate)
             {
-                try
+                foreach (var (file, text) in work)
                 {
-                    string path = Path.Combine(Directory, file);
-                    System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                    Csv.Append(path, text);
-                    if (_failing.Remove(file)) Log.Info($"History {file}: written again");
+                    try
+                    {
+                        string path = Path.Combine(Directory, file);
+                        System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                        Csv.Append(path, text);
+                        if (_failing.Remove(file)) Log.Info($"History {file}: written again");
+                    }
+                    catch (Exception ex)
+                    {
+                        if (_failing.Add(file)) Log.Warn($"History {file}: {ex.Message} Keeping its rows until it can be written (is it open in another program?)");
+                        failed.Add((file, text));
+                    }
                 }
-                catch (Exception ex)
+                if (open is not null && !_stopped)
                 {
-                    if (_failing.Add(file)) Log.Warn($"History {file}: {ex.Message} Keeping its rows until it can be written (is it open in another program?)");
-                    failed.Add((file, text));
+                    try { SafeFile.Write(OpenPath, JsonSerializer.Serialize(open)); }
+                    catch (Exception ex) { Log.Warn("History open.json: " + ex.Message); }
                 }
             }
-            if (open is not null && !_stopped)
-            {
-                try { SafeFile.Write(OpenPath, JsonSerializer.Serialize(open)); }
-                catch (Exception ex) { Log.Warn("History open.json: " + ex.Message); }
-            }
+            foreach (var (file, text) in failed) Requeue(file, text);
         }
-        foreach (var (file, text) in failed) Requeue(file, text);
+        finally { Interlocked.Decrement(ref _flushing); } // after Requeue: Cleanup sees the rows back in their buffer
+    }
+
+    /// <summary>
+    /// Lets go of the emptied buffers of files no longer written (yesterday's perf file, last month's events, a finished
+    /// session's frame times), so they don't keep their memory for the whole run. _started still remembers them, so a
+    /// late row for one that still exists gets no second header. Call with _gate held.
+    /// </summary>
+    private void DropIdle()
+    {
+        var now = DateTime.Now;
+        string perf = $"perf-{now:yyyy-MM-dd}.csv", events = $"events-{now:yyyy-MM}.csv", batteries = $"batteries-{now:yyyy-MM}.csv";
+        List<string>? idle = null;
+        foreach (var (file, sb) in _pending)
+            if (sb.Length == 0 && !file.Equals(perf, StringComparison.OrdinalIgnoreCase) && !file.Equals(events, StringComparison.OrdinalIgnoreCase)
+                && !file.Equals(batteries, StringComparison.OrdinalIgnoreCase) && !file.Equals(_session?.FrameFile, StringComparison.OrdinalIgnoreCase))
+                (idle ??= []).Add(file);
+        if (idle is not null) foreach (var file in idle) _pending.Remove(file);
     }
 
     /// <summary>Puts rows that couldn't be written back in front of anything queued for the file since.</summary>
@@ -504,7 +533,11 @@ public sealed class History : IDisposable
         var done = new TaskCompletionSource();
         var t = new Thread(() =>
         {
-            lock (_alertGate) _alertBatch = []; // what the upkeep finds becomes one notification at its end
+            lock (_alertGate) // what the upkeep finds becomes one notification at its end
+            {
+                _alertBatch = [];
+                _alertBatchThread = Environment.CurrentManagedThreadId;
+            }
             try { DoUpkeep(force); }
             catch (Exception ex) { Log.Warn("History upkeep: " + ex.Message); }
             finally
@@ -563,21 +596,39 @@ public sealed class History : IDisposable
             });
         }
 
+        // The readers' new marks are saved now, with their rows on disk: if a daily step fails or GearTray ends meanwhile,
+        // the next upkeep mustn't write (and notify) the same events again.
+        Flush();
+        SaveState(state);
+
         var today = DateTime.Today;
         if (force || state.LastDaily != today)
         {
+            // Each step on its own: one that fails doesn't skip the others.
             if (cfg.Hardware)
             {
-                HardwareList();
-                DiskRows();
+                Step("hardware list", HardwareList);
+                Step("disks", DiskRows);
             }
-            Summarize(state);
-            Cleanup(cfg);
+            // Just after midnight yesterday's last rows may still wait in memory, and the summary reads the files.
+            Step("summary", () => { Flush(); Summarize(state); });
+            Step("cleanup", () => Cleanup(cfg));
             state.LastDaily = today;
         }
         Flush();
+        SaveState(state);
+    }
+
+    private void SaveState(State state)
+    {
         try { SafeFile.Write(StatePath, JsonSerializer.Serialize(state), durable: true); }
         catch (Exception ex) { Log.Warn("History state: " + ex.Message); }
+    }
+
+    private static void Step(string what, Action step)
+    {
+        try { step(); }
+        catch (Exception ex) { Log.Warn($"History {what}: {ex.Message}"); }
     }
 
     /// <summary>The hardware list as hardware.json; what changed since the last one becomes events.</summary>
@@ -610,9 +661,14 @@ public sealed class History : IDisposable
         var today = DateTime.Today;
         List<Dictionary<string, string>> before = [];
         try { before = ReadLatestDisks(Directory); } catch (Exception) { }
+        // A forced or repeated daily run: today already has its rows (on disk, or waiting while disks.csv is locked).
+        string date = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        if (before.Any(r => r.Str("date") == date)) return;
+        lock (_gate)
+            if (_pending.TryGetValue("disks.csv", out var waiting) && ("\n" + waiting).Contains("\n" + date + ",", StringComparison.Ordinal)) return;
         foreach (var d in DiskHealth.Read())
         {
-            Add("disks.csv", DiskHeader, Csv.Line(today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), d.Name, d.Model, Math.Round(d.SizeGb),
+            Add("disks.csv", DiskHeader, Csv.Line(date, d.Name, d.Model, Math.Round(d.SizeGb),
                 d.FreeGb is double f ? Math.Round(f, 1) : null, d.Drives, d.TempC, d.WearPct, d.SparePct, d.MediaErrors, d.PowerOnHours, d.UnsafeShutdowns));
             // Media errors going up (data the disk couldn't read back) is the early sign of a failing disk.
             var last = before.FirstOrDefault(r => r.Str("disk") == d.Name && r.Str("model") == d.Model);
@@ -793,15 +849,22 @@ public sealed class History : IDisposable
     /// </summary>
     public CleanupResult Cleanup(HistorySettings cfg)
     {
+        // One at a time: "Clean up now" in the Insights tab can come while the daily upkeep cleans up.
+        if (Interlocked.Exchange(ref _cleaning, 1) == 1) return new(0, 0, 0, 0);
+        try { return CleanupNow(cfg); }
+        finally { Volatile.Write(ref _cleaning, 0); }
+    }
+
+    private CleanupResult CleanupNow(HistorySettings cfg)
+    {
         Flush();
         long before = Usage().Bytes;
         int compressed = 0, deleted = 0;
         var now = DateTime.Now;
-        HashSet<string> current;
-        lock (_gate) current = new(_pending.Keys.Select(k => Path.GetFullPath(Path.Combine(Directory, k))), StringComparer.OrdinalIgnoreCase);
-        current.Add(Path.GetFullPath(Path.Combine(Directory, $"perf-{now:yyyy-MM-dd}.csv")));
-        current.Add(Path.GetFullPath(Path.Combine(Directory, $"events-{now:yyyy-MM}.csv")));
-        current.Add(Path.GetFullPath(Path.Combine(Directory, $"batteries-{now:yyyy-MM}.csv")));
+        // Still being written: today's perf file, this month's events and batteries, the game session's frame times.
+        // Files with rows waiting (or that couldn't be written) are checked again just before each change (Retire).
+        var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { $"perf-{now:yyyy-MM-dd}.csv", $"events-{now:yyyy-MM}.csv", $"batteries-{now:yyyy-MM}.csv" };
+        lock (_gate) if (_session?.FrameFile is string frameFile) current.Add(frameFile);
         if (!System.IO.Directory.Exists(Directory)) return new(0, 0, 0, 0);
         foreach (var path in System.IO.Directory.EnumerateFiles(Directory, "*", SearchOption.AllDirectories).ToList())
         {
@@ -809,40 +872,110 @@ public sealed class History : IDisposable
             {
                 string name = Path.GetFileName(path);
                 if (KeepAsIs.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
-                var age = now - File.GetLastWriteTime(path);
+                if (name.EndsWith(".gz.tmp", StringComparison.OrdinalIgnoreCase)) { File.Delete(path); continue; } // a compression cut short
+                string file = Path.GetRelativePath(Directory, path);
+                if (current.Contains(file)) continue;
                 bool frames = path.Contains(Path.DirectorySeparatorChar + "frametimes" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                var age = now - (NamedEnd(name, frames) ?? File.GetLastWriteTime(path));
                 bool perf = name.StartsWith("perf-", StringComparison.OrdinalIgnoreCase);
+                bool csv = name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
                 int keep = frames ? cfg.KeepFrameTimesDays : perf ? cfg.KeepDetailDays : 0;
-                if (keep > 0 && age > TimeSpan.FromDays(keep) && !current.Contains(path))
+                if (keep > 0 && age > TimeSpan.FromDays(keep))
                 {
-                    File.Delete(path);
+                    if (!csv) File.Delete(path); // a .gz: nothing writes to it
+                    else if (!Retire(file, path, null, new FileInfo(path).Length)) continue;
                     deleted++;
                     continue;
                 }
-                if (cfg.CompressAfterDays > 0 && name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)
-                    && age > TimeSpan.FromDays(cfg.CompressAfterDays) && !current.Contains(path))
-                {
-                    Compress(path);
+                if (cfg.CompressAfterDays > 0 && csv && age > TimeSpan.FromDays(cfg.CompressAfterDays) && Compress(file, path))
                     compressed++;
-                }
             }
             catch (Exception ex) { Log.Warn($"History cleanup {path}: {ex.Message}"); }
         }
         return new(compressed, deleted, before, Usage().Bytes);
     }
 
-    private static void Compress(string path)
+    /// <summary>
+    /// When the rows of a file named after its day or month end (perf-yyyy-MM-dd, a frame-time file's start day,
+    /// events-yyyy-MM, batteries-yyyy-MM), or null. Its age counts from then: a repair that rewrites an old file
+    /// doesn't make it new again.
+    /// </summary>
+    private static DateTime? NamedEnd(string name, bool frames)
     {
-        string gz = path + ".gz";
-        using (var src = File.OpenRead(path))
+        if (name.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)) name = name[..^3];
+        if (!name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)) return null;
+        name = name[..^4];
+        const DateTimeStyles none = DateTimeStyles.None;
+        var inv = CultureInfo.InvariantCulture;
+        if (frames)
+            return name.Length >= 10 && DateTime.TryParseExact(name[..10], "yyyy-MM-dd", inv, none, out var start) ? start.AddDays(1) : null;
+        if (name.StartsWith("perf-", StringComparison.OrdinalIgnoreCase) && DateTime.TryParseExact(name[5..], "yyyy-MM-dd", inv, none, out var day))
+            return day.AddDays(1);
+        foreach (var prefix in new[] { "events-", "batteries-" })
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && DateTime.TryParseExact(name[prefix.Length..], "yyyy-MM", inv, none, out var month))
+                return month.AddMonths(1);
+        return null;
+    }
+
+    /// <summary>
+    /// Compresses a CSV file crash-safely: the old .gz (if any) and the new rows as one more gzip member go to .gz.tmp,
+    /// which is on the disk before it replaces the .gz; only then is the .csv deleted (Retire). False if rows came in
+    /// meanwhile (it's tried again next time).
+    /// </summary>
+    private bool Compress(string file, string path)
+    {
+        string gz = path + ".gz", tmp = gz + ".tmp";
+        var written = File.GetLastWriteTime(path);
+        long length;
+        try
         {
-            // Appending to an existing .gz adds a second gzip member; readers see one continuous file.
-            using var dst = new FileStream(gz, FileMode.Append, FileAccess.Write);
-            using var zip = new GZipStream(dst, CompressionLevel.SmallestSize);
-            src.CopyTo(zip);
+            using (var dst = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                // A second gzip member after the old ones: readers see one continuous file.
+                if (File.Exists(gz))
+                    using (var old = File.OpenRead(gz)) old.CopyTo(dst);
+                using (var src = File.OpenRead(path))
+                {
+                    length = src.Length;
+                    using var zip = new GZipStream(dst, CompressionLevel.SmallestSize, leaveOpen: true);
+                    src.CopyTo(zip);
+                }
+                dst.Flush(flushToDisk: true);
+            }
+            File.SetLastWriteTime(tmp, written);
         }
-        File.SetLastWriteTime(gz, File.GetLastWriteTime(path));
-        File.Delete(path);
+        catch (Exception)
+        {
+            try { File.Delete(tmp); } catch (Exception) { }
+            throw;
+        }
+        return Retire(file, path, tmp, length);
+    }
+
+    /// <summary>
+    /// Deletes a CSV file (after moving its compressed copy tmp over the .gz, if given) unless rows are on their way to
+    /// it: rows waiting, a flush in progress, rows that couldn't be written, or the file grown since it was read. Then
+    /// forgets it, so a late row starts a new file with its header. Both locks (in the documented order: _writeGate
+    /// inside _gate) make the check and the change one step; it's only a move and a delete.
+    /// </summary>
+    private bool Retire(string file, string path, string? tmp, long length)
+    {
+        lock (_gate)
+            lock (_writeGate)
+            {
+                bool busy = (_pending.TryGetValue(file, out var sb) && sb.Length > 0) || _failing.Contains(file)
+                            || Volatile.Read(ref _flushing) > 0 || new FileInfo(path).Length != length;
+                if (busy)
+                {
+                    if (tmp is not null) File.Delete(tmp);
+                    return false;
+                }
+                if (tmp is not null) File.Move(tmp, path + ".gz", overwrite: true);
+                File.Delete(path);
+                _started.Remove(file);
+                _pending.Remove(file);
+                return true;
+            }
     }
 
     /// <summary>Everything recorded so far: bytes and files.</summary>

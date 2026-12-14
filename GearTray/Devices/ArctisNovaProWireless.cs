@@ -203,8 +203,11 @@ public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
         return parts;
     }
 
-    /// <summary>Write only what changed, then save once (06 09).</summary>
-    public void ApplyState(HeadsetState want, HeadsetState have)
+    /// <summary>
+    /// Write only what changed, then save once (06 09). With save false the change is left unsaved (a switch that is
+    /// undone again soon, like a program's EQ), so the base station's memory isn't written each time.
+    /// </summary>
+    public void ApplyState(HeadsetState want, HeadsetState have, bool save = true)
     {
         bool changed = false;
         void W(params byte[] cmd) { Write(cmd); changed = true; }
@@ -245,7 +248,7 @@ public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
         {
             W(0x2E, (byte)Math.Clamp(want.EqPreset, 0, EqPresetNames.Length - 1));
         }
-        if (changed) Write([0x09]); // save to the base station
+        if (changed && save) Write([0x09]); // save to the base station
     }
 
     // ---------- base station screen ----------

@@ -93,7 +93,7 @@ public sealed class RazerHuntsmanElite : GearDevice
             byte p = Query(0x05, 0x84, 0x01, [0x00], TxMatrix)[9];
             return p is >= 1 and <= 5 ? p : VarStore;
         }
-        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or IOException) { return VarStore; }
+        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or IOException or Win32Exception) { return VarStore; }
     }
 
     /// <summary>
@@ -181,7 +181,7 @@ public sealed class RazerHuntsmanElite : GearDevice
     public int GetLayout()
     {
         try { return Query(0x00, 0x86, 0x02, [], TxStandard)[9]; }
-        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or IOException) { return 0; }
+        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or IOException or Win32Exception) { return 0; }
     }
 
     /// <summary>Effect ids the firmware reports (0x0F/0x81 on LED 0x05), e.g. 06 = ripple; empty if it doesn't say.</summary>
@@ -195,7 +195,7 @@ public sealed class RazerHuntsmanElite : GearDevice
                 if (r[i] != 0 && !ids.Contains(r[i])) ids.Add(r[i]);
             return ids;
         }
-        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or IOException) { return []; }
+        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or IOException or Win32Exception) { return []; }
     }
 
     /// <summary>The firmware's own ripple (effect 06), as OpenRGB sends it.</summary>
@@ -225,7 +225,7 @@ public sealed class RazerHuntsmanElite : GearDevice
             int hz = PollingCodes.FirstOrDefault(p => p.Code == code).Hz;
             return hz > 0 ? hz : null;
         }
-        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or IOException)
+        catch (Exception ex) when (ex is NotSupportedException or TimeoutException or IOException or Win32Exception)
         {
             Log.Info($"Keyboard polling rate not available: {ex.Message}");
             return null;

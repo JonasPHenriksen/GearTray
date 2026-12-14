@@ -97,6 +97,9 @@ public static unsafe class PcStats
     private static delegate* unmanaged[Cdecl]<IntPtr, int, uint*, int> _clock;
     private static delegate* unmanaged[Cdecl]<IntPtr, ulong*, int> _reasons;
 
+    // The CPU times to measure the first reading against, so it isn't 0 % (it goes into the history's first minute).
+    static PcStats() => GetSystemTimes(out _idle, out _kernel, out _user);
+
     public static PcStatsInfo Read()
     {
         int cpu = 0;
@@ -293,11 +296,15 @@ public static unsafe class PcStats
             if (!File.Exists(path) || !NativeLibrary.TryLoad(path, out var lib)) continue;
             try
             {
+                // Every required function is looked up before nvmlInit, so a missing one never frees an initialised library.
                 var init = (delegate* unmanaged[Cdecl]<int>)NativeLibrary.GetExport(lib, "nvmlInit_v2");
-                int rc = init();
-                if (rc != 0) { why = $"NVML didn't start ({rc})"; NativeLibrary.Free(lib); return false; }
                 var shutdown = (delegate* unmanaged[Cdecl]<int>)NativeLibrary.GetExport(lib, "nvmlShutdown");
                 var byIndex = (delegate* unmanaged[Cdecl]<uint, IntPtr*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetHandleByIndex_v2");
+                var utilization = (delegate* unmanaged[Cdecl]<IntPtr, NvUtilization*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetUtilizationRates");
+                var temperature = (delegate* unmanaged[Cdecl]<IntPtr, int, uint*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetTemperature");
+                var memory = (delegate* unmanaged[Cdecl]<IntPtr, NvMemory*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetMemoryInfo");
+                int rc = init();
+                if (rc != 0) { why = $"NVML didn't start ({rc})"; NativeLibrary.Free(lib); return false; }
                 IntPtr device;
                 if (byIndex(0, &device) != 0 || device == IntPtr.Zero)
                 {
@@ -307,9 +314,9 @@ public static unsafe class PcStats
                     return false;
                 }
                 _shutdown = shutdown;
-                _utilization = (delegate* unmanaged[Cdecl]<IntPtr, NvUtilization*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetUtilizationRates");
-                _temperature = (delegate* unmanaged[Cdecl]<IntPtr, int, uint*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetTemperature");
-                _memory = (delegate* unmanaged[Cdecl]<IntPtr, NvMemory*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetMemoryInfo");
+                _utilization = utilization;
+                _temperature = temperature;
+                _memory = memory;
                 if (NativeLibrary.TryGetExport(lib, "nvmlDeviceGetPowerUsage", out var p)) _power = (delegate* unmanaged[Cdecl]<IntPtr, uint*, int>)p;
                 if (NativeLibrary.TryGetExport(lib, "nvmlDeviceGetFanSpeed", out var f)) _fan = (delegate* unmanaged[Cdecl]<IntPtr, uint*, int>)f;
                 if (NativeLibrary.TryGetExport(lib, "nvmlDeviceGetClockInfo", out var c)) _clock = (delegate* unmanaged[Cdecl]<IntPtr, int, uint*, int>)c;

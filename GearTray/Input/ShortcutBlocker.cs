@@ -82,6 +82,23 @@ internal sealed class ShortcutBlocker
     public ShortcutRules Rules { get => _rules; set => _rules = value; }
 
     /// <summary>
+    /// Which Windows keys are really down now (bit 1: left, bit 2: right). Asked only while a Windows key is believed
+    /// held, so a release this blocker never saw (Win+L, then let go on the lock screen) doesn't leave every later key
+    /// judged as Win+key. Null: no check (the offline tests).
+    /// </summary>
+    public Func<int>? WinKeysDown { get; set; }
+
+    /// <summary>Forgets every key believed held (the hook was put back and may have missed releases).</summary>
+    public void Reset()
+    {
+        _winDown = 0;
+        _winSwallowed = false;
+        _masked = false;
+        _swallowed.Clear();
+        _passed.Clear();
+    }
+
+    /// <summary>
     /// True when the event must not reach Windows (as it is). <paramref name="modifiers"/>: Alt/Ctrl/Shift held, as
     /// Hotkey's flags (asked only when needed). <paramref name="explorerInFront"/>: the desktop, the taskbar or a File
     /// Explorer window is in front (asked only for F1). <paramref name="inject"/>: what to send afterwards.
@@ -119,6 +136,14 @@ internal sealed class ShortcutBlocker
                 }
             }
             return swallowed;
+        }
+
+        // A Windows key release that never came here: believe Windows about it. Not for a press GearTray swallowed
+        // itself (the Office key): that one never reached Windows, so Windows thinks it is up.
+        if (_winDown != 0 && !_winSwallowed && WinKeysDown is { } winKeysDown)
+        {
+            _winDown &= winKeysDown();
+            if (_winDown == 0) _masked = false;
         }
 
         if (up)

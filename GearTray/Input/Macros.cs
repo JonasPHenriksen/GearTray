@@ -119,8 +119,10 @@ public static unsafe class MacroPlayer
 
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, INPUT* inputs, int size);
     [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint code, uint mapType);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
 
-    private static int _playing;
+    private static int _playing;    // a key or text macro is playing
+    private static int _switching;  // a screen switch is running (its own flag: a macro and a switch don't hold each other up)
 
     private static int[]? _nextScreens;
 
@@ -131,7 +133,7 @@ public static unsafe class MacroPlayer
     public static void ShowScreens(int[] screens)
     {
         Volatile.Write(ref _nextScreens, screens);
-        if (Interlocked.Exchange(ref _playing, 1) == 1) return; // the running switch picks it up
+        if (Interlocked.Exchange(ref _switching, 1) == 1) return; // the running switch picks it up
         new Thread(() =>
         {
             try
@@ -144,7 +146,7 @@ public static unsafe class MacroPlayer
             }
             finally
             {
-                Volatile.Write(ref _playing, 0);
+                Volatile.Write(ref _switching, 0);
                 if (Volatile.Read(ref _nextScreens) is { } late) ShowScreens(late); // pressed just as it finished
             }
         }) { IsBackground = true, Name = "GearTray screen switch" }.Start();
@@ -153,27 +155,38 @@ public static unsafe class MacroPlayer
     /// <summary>Starts playing unless a macro is already playing.</summary>
     public static void Play(Macro m)
     {
-        if (Interlocked.Exchange(ref _playing, 1) == 1) return;
         if (m.IsScreenAction)
         {
+            if (Interlocked.Exchange(ref _switching, 1) == 1) return;
             // off the hook thread: a display change takes a second or two, far longer than a hook may block
             bool both = m.BothScreens;
             new Thread(() =>
             {
                 try { if (both) GearTray.Util.Displays.ShowAll(); else GearTray.Util.Displays.Switch(); }
                 catch (Exception ex) { GearTray.Util.Log.Error($"Screen switch failed: {ex.Message}"); }
-                finally { Volatile.Write(ref _playing, 0); }
+                finally
+                {
+                    Volatile.Write(ref _switching, 0);
+                    if (Volatile.Read(ref _nextScreens) is { } late) ShowScreens(late); // screen keys pressed meanwhile
+                }
             }) { IsBackground = true, Name = "GearTray screen switch" }.Start();
             return;
         }
+        if (Interlocked.Exchange(ref _playing, 1) == 1) return;
         var steps = m.Steps.ToList();
         string? text = m.Text;
         bool timing = m.KeepTiming;
+        bool ctrl = m.Ctrl, shift = m.Shift, alt = m.Alt;
         new Thread(() =>
         {
             try
             {
+                long start = Environment.TickCount64;
                 Thread.Sleep(30); // let the trigger key's own release go through first
+                // The trigger's Ctrl/Shift/Alt would still be held for the first keys (Ctrl+F5 playing "a" gives
+                // Ctrl+A): wait until they're let go, but not forever (someone holding them on purpose).
+                while (Environment.TickCount64 - start < 500
+                       && ((ctrl && Down(0x11)) || (shift && Down(0x10)) || (alt && Down(0x12)))) Thread.Sleep(5);
                 if (!string.IsNullOrEmpty(text)) TypeText(text);
                 else
                     foreach (var s in steps)
@@ -200,9 +213,12 @@ public static unsafe class MacroPlayer
             dwFlags = 0x8 /* SCANCODE */ | (up ? 0x2u : 0) | ((scan & 0xFF00) == 0xE000 ? 0x1u : 0),
             dwExtraInfo = marked ? Marker : IntPtr.Zero,
         };
-        if (scan == 0) { input.wVk = (ushort)vk; input.dwFlags &= ~0x8u; } // keys without a scan code (media keys)
+        // Keys without a scan code (media keys), and Pause: its scan code is E1 1D (45), and 1D alone is Left Ctrl.
+        if (scan == 0 || (scan & 0xFF00) == 0xE100) { input.wVk = (ushort)vk; input.wScan = 0; input.dwFlags &= ~0x9u; }
         SendInput(1, &input, sizeof(INPUT));
     }
+
+    private static bool Down(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 
     private static void TypeText(string text)
     {

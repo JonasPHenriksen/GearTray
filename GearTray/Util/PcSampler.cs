@@ -53,7 +53,11 @@ public sealed class PcSampler : IDisposable
         {
             if (on) _users.Add(who); else _users.Remove(who);
             if (_users.Count > 0 && _timer is null)
+            {
+                // PcStats takes its first CPU times when first used: now, so the first reading spans the 250 ms to it.
+                System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(PcStats).TypeHandle);
                 _timer = new System.Threading.Timer(_ => Tick(), null, 250, 1000);
+            }
             else if (_users.Count == 0 && _timer is not null)
             {
                 _timer.Dispose();
@@ -73,7 +77,10 @@ public sealed class PcSampler : IDisposable
             var game = _game();
             var needs = _needs(game is not null);
             bool fps = needs.Fps && game is not null;
-            FpsCounter.Watch(fps ? game!.Pid : 0);
+            // Under _gate and only while running: a tick still going when the timer was disposed must not start a trace
+            // after FpsCounter.Stop() (an ETW session outlives the process). FpsCounter never calls back in here.
+            lock (_gate)
+                if (_timer is not null) FpsCounter.Watch(fps ? game!.Pid : 0);
             PcStatsInfo? stats = null;
             if (needs.Stats || fps)
             {
@@ -120,7 +127,7 @@ public sealed class PcSampler : IDisposable
             _users.Clear();
             _timer?.Dispose();
             _timer = null;
+            FpsCounter.Stop(); // under _gate, so no tick can start the trace again (see Tick)
         }
-        FpsCounter.Stop();
     }
 }

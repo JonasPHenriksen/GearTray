@@ -257,9 +257,22 @@ public static unsafe class Displays
         if (absent.Count > 0) Log.Info($"Screen keys: screen {string.Join(" and ", absent)} isn't connected");
         if (want.Count == 0) return false;
         var before = slots.OfType<Monitor>().Where(m => m.Active).ToList();
-        if (!ShowSet(want)) return false;
-        if (before.Count > 0 && !before.Any(b => want.Any(w => Same(w, b)))) Switched?.Invoke(want, before);
-        return true;
+        bool ok = ShowSet(want);
+        AskIfAllChanged(before);
+        return ok;
+    }
+
+    /// <summary>
+    /// Raises Switched by what is really showing now, not by whether the switch counted as a success: a switch that
+    /// failed halfway can still have turned off every screen that was on, and then the user needs the way back too.
+    /// </summary>
+    private static void AskIfAllChanged(List<Monitor> before)
+    {
+        if (before.Count == 0) return;
+        List<Monitor> now;
+        try { now = List().Where(m => m.Active).ToList(); }
+        catch (Exception ex) { Log.Warn($"Screen switch: couldn't read which screens are on: {ex.Message}"); return; }
+        if (now.Count > 0 && !before.Any(b => now.Any(n => Same(n, b)))) Switched?.Invoke(now, before);
     }
 
     /// <summary>Shows only the next connected monitor (after the first one now on). Returns its name, or null if there is nothing to switch to.</summary>
@@ -269,9 +282,20 @@ public static unsafe class Displays
         if (monitors.Count < 2) return null;
         int current = monitors.FindIndex(m => m.Active);
         var next = monitors[(current + 1) % monitors.Count];
-        if (!Show(next)) return null;
-        if (current >= 0) Switched?.Invoke([next], monitors.Where(m => m.Active).ToList());
-        return next.Name;
+        bool ok = Show(next);
+        AskIfAllChanged(monitors.Where(m => m.Active).ToList());
+        return ok ? next.Name : null;
+    }
+
+    /// <summary>
+    /// Goes back to these screens (the tray's "Keep this screen?" switch-back). If that fails, every screen is turned
+    /// on instead, so nobody is left looking at a dark or switched-off monitor.
+    /// </summary>
+    public static bool Restore(IReadOnlyList<Monitor> before)
+    {
+        if (ShowSet(before)) return true;
+        Log.Warn($"Screen switch: going back to {Describe(before)} failed, turning every screen on instead");
+        return ShowAll();
     }
 
     /// <summary>Shows the desktop on every connected monitor, as last set up in Windows for all of them.</summary>
@@ -303,6 +327,31 @@ public static unsafe class Displays
         }
     }
 
+    /// <summary>
+    /// Waits until every one of these screens has been on for several checks in a row (at least 1.5 s), so none is in
+    /// the middle of dropping off DisplayPort when the others go off. Gives up after about 8 s.
+    /// </summary>
+    private static bool Steady(IReadOnlyList<Monitor> want)
+    {
+        const int needed = 5, everyMs = 300, giveUpMs = 8_000;
+        var clock = Stopwatch.StartNew();
+        int inARow = 0;
+        while (clock.ElapsedMilliseconds < giveUpMs)
+        {
+            Thread.Sleep(everyMs);
+            bool on;
+            try
+            {
+                var (paths, _) = Query(QDC_ONLY_ACTIVE_PATHS); // the same view KeepOnly works from
+                on = want.All(w => paths.Any(p => Drives(p, w)));
+            }
+            catch (InvalidOperationException) { on = false; }
+            inARow = on ? inARow + 1 : 0;
+            if (inARow >= needed) return true;
+        }
+        return false;
+    }
+
     /// <summary>One active path per screen, each on its own source (screens already on keep theirs); null if one can't be driven.</summary>
     private static PathInfo[]? PathsFor(IReadOnlyList<Monitor> want, List<Monitor> connected)
     {
@@ -310,7 +359,8 @@ public static unsafe class Displays
         var chosen = new List<PathInfo>();
         foreach (var m in want.OrderByDescending(m => connected.FirstOrDefault(c => Same(c, m))?.Active == true))
         {
-            var candidates = paths.Where(p => Drives(p, m) && !chosen.Any(c => Same(c.Source.Adapter, p.Source.Adapter) && c.Source.Id == p.Source.Id)).ToList();
+            // Only outputs that have a monitor there right now: Windows refuses (or half-applies) a path to an empty one.
+            var candidates = paths.Where(p => Drives(p, m) && p.Target.Available != 0 && !chosen.Any(c => Same(c.Source.Adapter, p.Source.Adapter) && c.Source.Id == p.Source.Id)).ToList();
             if (candidates.Count == 0)
             {
                 Log.Error($"Screen switch: {m.Name} isn't connected (or no output left to drive it)");
@@ -337,7 +387,11 @@ public static unsafe class Displays
     {
         var connected = List();
         var want = connected.Where(c => wanted.Any(w => Same(w, c))).ToList();
-        if (want.Count == 0) return false;
+        if (want.Count == 0)
+        {
+            Log.Info($"Screen switch: none of {Describe(wanted)} is connected, nothing to show");
+            return false;
+        }
         string names = Describe(want);
         if (Showing(connected, want))
         {
@@ -376,21 +430,37 @@ public static unsafe class Displays
             Log.Info($"Screen switch: making {names} from the whole layout (every screen on, then the others off)");
             if (ShowSet(connected))
             {
-                Thread.Sleep(1500); // every screen awake and settled before some go off again
-                int err = KeepOnly(want);
-                if (err == 0 && WaitFor(want))
+                // A screen that has just woken can drop off DisplayPort for a moment, and turning the others off
+                // then misses it: wait until the wanted screens stay on, and try again a few times if it still fails.
+                const int attempts = 3;
+                for (int attempt = 1; attempt <= attempts; attempt++)
                 {
-                    Mem().Made.Add(SetKey(want));
-                    SaveMem();
-                    Log.Info($"Screens now: {names}");
-                    return true;
+                    bool steady = Steady(want);
+                    int err = steady ? KeepOnly(want) : -1;
+                    if (err == 0 && WaitFor(want))
+                    {
+                        Mem().Made.Add(SetKey(want));
+                        SaveMem();
+                        Log.Info($"Screens now: {names}");
+                        return true;
+                    }
+                    string why = !steady ? "the screens didn't stay on" : err != 0 ? $"turning the others off failed ({err})" : "Windows didn't show them";
+                    if (attempt < attempts) Log.Info($"Screen switch: {why}, trying again ({attempt + 1} of {attempts})");
+                    else Log.Warn($"Screen switch: {why}, after {attempts} tries");
                 }
-                if (err != 0) Log.Warn($"Screen switch: turning the others off failed ({err})");
             }
         }
 
         Log.Warn($"Screen switch: letting Windows pick a setup for {names}");
-        supplied = PathsFor(want, List());
+        var present = List();
+        var missing = want.Where(w => !present.Any(p => Same(p, w))).ToList();
+        if (missing.Count > 0)
+        {
+            // Handing Windows a screen that isn't there is accepted but changes nothing (or fails with 31).
+            Log.Error($"Screen switch to {names} failed: {Describe(missing)} isn't connected right now");
+            return false;
+        }
+        supplied = PathsFor(want, present);
         int last = supplied is null ? -1 : SetDisplayConfig((uint)supplied.Length, supplied, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE);
         bool ok = last == 0 && WaitFor(want);
         if (ok) Log.Info($"Screens now: {names} (as Windows picked)");

@@ -160,8 +160,9 @@ public static class WindowsProblems
         {
             // Programs first: a program skipped by Defender is the riskiest kind of exclusion.
             var ordered = items.OrderBy(i => i.Label.StartsWith("the program", StringComparison.Ordinal) ? 0 : 1).ToList();
-            string text = $"{(added ? "Defender now skips" : NoLongerSkips)} {ordered[0].Label} {ordered[0].Item}";
-            if (ordered.Count > 1) text += $" and {ordered.Count - 1} more: " + string.Join("; ", ordered.Skip(1).Select(i => i.Item));
+            static string Named((string Label, string Item) i) => i.Item.Length > 0 ? $"{i.Label} {i.Item}" : i.Label; // an address has no item
+            string text = $"{(added ? "Defender now skips" : NoLongerSkips)} {Named(ordered[0])}";
+            if (ordered.Count > 1) text += $" and {ordered.Count - 1} more: " + string.Join("; ", ordered.Skip(1).Select(i => i.Item.Length > 0 ? i.Item : i.Label));
             found.Add((second, Cut(text, 600), null));
         }
         // A threat found and then dealt with shows once, as what was done about it.
@@ -303,14 +304,33 @@ public static class WindowsProblems
             "temporarypaths" => ("the file", item + " (for now: it was restored or allowed)"),
             "processes" => ("the program", item),
             "extensions" => ("the file type", item),
-            "ipaddresses" => ("the address", item),
+            "ipaddresses" => ("an address", ""), // the history never records network addresses
             _ => ($"the {kind}", item),
         };
     }
 
-    /// <summary>Defender's "file:_C:\x; containerfile:_C:\y" as "C:\x; C:\y".</summary>
-    private static string DefenderPath(string? path) =>
-        string.IsNullOrWhiteSpace(path) ? "" : System.Text.RegularExpressions.Regex.Replace(path.Trim(), @"\b[A-Za-z]+:_", "");
+    /// <summary>
+    /// Defender's "file:_C:\x; containerfile:_C:\y" as "C:\x; C:\y". Each path is cut at its first "|": a downloaded
+    /// file reads "webfile:_C:\…\x.exe|https://site/x.exe|pid:…", and the history never records network addresses
+    /// (a part that is only an address is left out). The user's profile folder is written as %USERPROFILE%.
+    /// </summary>
+    private static string DefenderPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        var parts = System.Text.RegularExpressions.Regex.Replace(path.Trim(), @"\b[A-Za-z]+:_", "")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(p => p.IndexOf('|') is int bar and >= 0 ? p[..bar].Trim() : p)
+            .Where(p => p.Length > 0 && !p.Contains("://", StringComparison.Ordinal))
+            .Select(HideProfile);
+        return string.Join("; ", parts);
+    }
+
+    private static readonly string Profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
+
+    /// <summary>"C:\Users\name\Downloads\x.exe" as "%USERPROFILE%\Downloads\x.exe".</summary>
+    private static string HideProfile(string path) =>
+        Profile.Length > 0 && path.StartsWith(Profile, StringComparison.OrdinalIgnoreCase) && (path.Length == Profile.Length || path[Profile.Length] == '\\')
+            ? "%USERPROFILE%" + path[Profile.Length..] : path;
 
     /// <summary>The event's named data fields (Defender names every field; reading them by name survives new versions).</summary>
     private static Dictionary<string, string> Data(EventRecord e)

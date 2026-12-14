@@ -125,6 +125,8 @@ internal abstract class SettingsTab
     public virtual void Activated() { }
     /// <summary>Another tab was selected or the window is closing.</summary>
     public virtual void Deactivated() { }
+    /// <summary>The window has closed: drop subscriptions to the tray, which outlives the window.</summary>
+    public virtual void Closed() { }
 
     protected void Status(string text) => Form.Status(text);
     protected Task<bool> Run(string message, Action action) => Form.Run(message, action);

@@ -198,6 +198,16 @@ public sealed partial class BaseStationScreen : IDisposable
         bool liveDue = nowUtc >= _nextLiveRead;
         if (unchanged && !liveDue) { Volatile.Write(ref _busy, 0); return; }
 
+        // A tick that comes late, while GearTray is closing, must not reach a device thread that has already stopped:
+        // this runs on a thread-pool thread, where an exception would end the process.
+        if (!_running) { Volatile.Write(ref _busy, 0); return; }
+        try { Queue(frame, sendLeft, sendRight, unchanged, liveDue); }
+        catch (Exception ex) { Log.Warn("Base station screen: " + ex.Message); Volatile.Write(ref _busy, 0); }
+    }
+
+    /// <summary>Hands the read and the draw to the device thread, which clears _busy when it's done.</summary>
+    private void Queue(bool[] frame, bool sendLeft, bool sendRight, bool unchanged, bool liveDue)
+    {
         _ = _devices.RunAsync(() =>
         {
             try
@@ -319,7 +329,8 @@ public sealed partial class BaseStationScreen : IDisposable
             {
                 if (!_weatherFailing) Log.Warn("Weather: " + ex.Message);
                 _weatherFailing = true;
-                _weatherNext = DateTime.UtcNow.AddMinutes(2);
+                // Only for the place still shown: a new place set meanwhile keeps its "ask now".
+                if (place == _weatherPlace) _weatherNext = DateTime.UtcNow.AddMinutes(2);
             }
             finally { Volatile.Write(ref _weatherBusy, 0); }
         });

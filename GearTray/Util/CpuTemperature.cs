@@ -78,6 +78,10 @@ public static unsafe class CpuTemperature
         if (!File.Exists(module)) return Fail($"{ModuleFile} isn't next to GearTray.exe", firstTry);
         string lib = Path.Combine(PawnIoDirectory(), "PawnIOLib.dll");
         if (_dll == IntPtr.Zero && (!File.Exists(lib) || !NativeLibrary.TryLoad(lib, out _dll))) return Fail("PawnIO isn't installed", firstTry);
+        // Read before PawnIO is opened, so a failure here (the file locked during an update) leaves nothing open.
+        byte[] blob;
+        try { blob = File.ReadAllBytes(module); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return Fail($"{ModuleFile} couldn't be read ({ex.Message})", firstTry); }
         try
         {
             var open = (delegate* unmanaged[Stdcall]<IntPtr*, int>)NativeLibrary.GetExport(_dll, "pawnio_open");
@@ -87,15 +91,22 @@ public static unsafe class CpuTemperature
             IntPtr handle;
             int hr = open(&handle);
             if (hr < 0) return Fail($"PawnIO didn't open (0x{hr:X8})", firstTry);
-            byte[] blob = File.ReadAllBytes(module);
-            fixed (byte* b = blob) hr = load(handle, b, (nuint)blob.Length);
-            if (hr < 0)
+            bool kept = false;
+            try
             {
-                _close(handle);
-                _permanent = true;
-                return Fail($"the AMD module didn't load (0x{hr:X8}; not an AMD Zen CPU?)", true);
+                fixed (byte* b = blob) hr = load(handle, b, (nuint)blob.Length);
+                if (hr < 0)
+                {
+                    _permanent = true;
+                    return Fail($"the AMD module didn't load (0x{hr:X8}; not an AMD Zen CPU?)", true);
+                }
+                _handle = handle; // kept open: the module stays loaded until GearTray exits
+                kept = true;
             }
-            _handle = handle; // kept open: the module stays loaded until GearTray exits
+            finally
+            {
+                if (!kept) _close(handle); // whatever failed after open, the handle isn't leaked
+            }
             _readFailures = 0;
             _status = "ready";
             Log.Info("CPU temperature: PawnIO ready");

@@ -13,7 +13,9 @@ public static class DisplayRequests
     private static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(60);
     private static readonly object Gate = new();
     private static DateTime _readAt = DateTime.MinValue;
-    private static bool _reading, _failed;
+    private static readonly TimeSpan RetryAfterFailure = TimeSpan.FromMinutes(10);
+    private static DateTime _retryAt = DateTime.MinValue;
+    private static bool _reading;
     private static string[] _holders = [];
 
     /// <summary>The programs holding a display request, as of the last read (empty: none). Starts a new read when old.</summary>
@@ -21,7 +23,7 @@ public static class DisplayRequests
     {
         lock (Gate)
         {
-            if (!_failed && !_reading && DateTime.UtcNow - _readAt > MaxAge)
+            if (!_reading && DateTime.UtcNow >= _retryAt && DateTime.UtcNow - _readAt > MaxAge)
             {
                 _reading = true;
                 // An answer from an earlier idle stretch says nothing about now: count as on until the new one,
@@ -42,7 +44,9 @@ public static class DisplayRequests
         {
             _reading = false;
             _readAt = DateTime.UtcNow;
-            if (holders is null) { _failed = true; _holders = []; } // e.g. not elevated: behave as before
+            // e.g. not elevated, or powercfg hung once: behave as before for a while, then try again (not never, so one
+            // bad read doesn't switch the feature off until GearTray restarts).
+            if (holders is null) { _retryAt = _readAt + RetryAfterFailure; _holders = []; }
             else _holders = holders;
         }
     }
@@ -56,14 +60,24 @@ public static class DisplayRequests
         };
         using var p = Process.Start(psi);
         if (p is null) return null;
-        string output = p.StandardOutput.ReadToEnd();
-        if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } return null; }
-        if (p.ExitCode != 0)
+        // Both pipes read in the background, so neither can fill up and block powercfg, and a hung powercfg can't
+        // hold this thread past the 5 s.
+        var output = p.StandardOutput.ReadToEndAsync();
+        var error = p.StandardError.ReadToEndAsync();
+        if (!p.WaitForExit(5000))
         {
-            Log.Warn($"Display requests: powercfg exited with {p.ExitCode}");
+            try { p.Kill(entireProcessTree: true); } catch { }
+            Log.Warn("Display requests: powercfg didn't answer within 5 s");
             return null;
         }
-        return Parse(output);
+        if (!Task.WaitAll([output, error], 2000)) return null;
+        if (p.ExitCode != 0)
+        {
+            string why = error.Result.Trim();
+            Log.Warn($"Display requests: powercfg exited with {p.ExitCode}{(why.Length > 0 ? ": " + why : "")}");
+            return null;
+        }
+        return Parse(output.Result);
     }
 
     /// <summary>

@@ -33,7 +33,9 @@ internal static class Program
             if (args.Length > 0 && args[0].Equals(Uninstaller.Command, StringComparison.OrdinalIgnoreCase))
                 return Uninstaller.Run(args);
 
-            if (args.Length > 0 && Cli.Commands.Contains(args[0].ToLowerInvariant()))
+            // --trace is a global flag: the command is the first argument that isn't it.
+            string first = args.FirstOrDefault(a => !a.Equals("--trace", StringComparison.OrdinalIgnoreCase))?.ToLowerInvariant() ?? "";
+            if (Cli.Commands.Contains(first))
                 return Cli.Run(args);
 
             if (args.Length > 1 && args[0].Equals("--screenshot", StringComparison.OrdinalIgnoreCase))
@@ -42,6 +44,10 @@ internal static class Program
                 if (args.Length > 3 && args[2].Equals("--history", StringComparison.OrdinalIgnoreCase)) TrayContext.HistoryDirectoryOverride = args[3];
                 return Screenshot(args[1]);
             }
+
+            // A mistyped command must not end up in tray mode (that opens the running GearTray's window and returns 0).
+            if (first.StartsWith("--") && first != "--startup" && first != RestartedArg)
+                return Cli.Usage(first);
 
             RestartedAfterCrash = args.Contains(RestartedArg, StringComparer.OrdinalIgnoreCase);
             return RunTray(fromStartupTask: args.Contains("--startup", StringComparer.OrdinalIgnoreCase));
@@ -73,6 +79,13 @@ internal static class Program
 
         Log.Info($"startup: tray mode, from task {fromStartupTask}, admin {Elevation.IsAdmin}, session {System.Diagnostics.Process.GetCurrentProcess().SessionId}, exe {Environment.ProcessPath}"
                  + (RestartedAfterCrash ? ", restarted by Windows after a crash" : ""));
+        // This process runs the tray now. A GearTray that crashed or was ended in Task Manager can leave its FPS trace
+        // session running in Windows; stop it (one quick call; stopping a trace needs admin rights).
+        if (Elevation.IsAdmin)
+        {
+            try { FpsCounter.StopLeftoverSession(); }
+            catch (Exception ex) { Log.Warn("Leftover FPS trace: " + ex.Message); }
+        }
         // If this GearTray crashes or hangs after running for at least a minute, Windows starts it again (with
         // --restarted; without admin rights that start hands over to the logon task as above). Not after Windows
         // restarts for updates, and not for a normal exit, an update's exit, or being ended in Task Manager.
@@ -93,6 +106,8 @@ internal static class Program
     private static int Screenshot(string dir)
     {
         ApplicationConfiguration.Initialize();
+        // Only the window is wanted: no keyboard hook, devices, history or screen next to the installed GearTray.
+        TrayContext.PreviewOnly = true;
         var tray = new TrayContext();
         var form = new SettingsForm(tray) { StartPosition = FormStartPosition.Manual, Location = new Point(-4000, -4000), ShowInTaskbar = false };
         form.Shown += async (_, _) =>

@@ -46,6 +46,7 @@ internal static class Cli
     public static int Run(string[] args)
     {
         Log.Echo = true;
+        Log.Tag = "cli"; // elevated runs share log.txt with the installed GearTray: mark these lines as the command line's
         HidConnection.Trace = args.Contains("--trace");
         var all = args.Where(a => a != "--trace").ToList();
         int result = 0;
@@ -156,7 +157,7 @@ internal static class Cli
                     return name is null ? 1 : 0;
                 }
                 case "--history-sample":
-                    HistorySample.Write(rest[1]);
+                    if (!HistorySample.Write(rest[1])) return 1;
                     Console.WriteLine($"Wrote a sample history to {rest[1]}");
                     return 0;
                 case "--history-bench":
@@ -208,13 +209,9 @@ internal static class Cli
                     // --history-repair [DIR]. The real history only while no GearTray runs: it appends to today's perf
                     // file and rewrites daily.csv. Another folder (a copy, to see what would change) any time.
                     string dir = rest.Count > 1 ? rest[1] : History.DefaultDirectory;
-                    int self = Environment.ProcessId;
                     if (Path.GetFullPath(dir).TrimEnd('\\').Equals(Path.GetFullPath(Path.Combine(Elevation.DataDir, "history")), StringComparison.OrdinalIgnoreCase)
-                        && System.Diagnostics.Process.GetProcessesByName("GearTray").Any(p => p.Id != self))
-                    {
-                        Console.WriteLine("GearTray is running: exit it first (it writes to the same files)");
+                        && OtherGearTrayRunning("it writes to the same files"))
                         return 1;
-                    }
                     double link = NetworkSpeed.CurrentLinkMbs();
                     Console.WriteLine($"Network link now: {link * 8:0} Mbit/s; network readings over {NetSane.MaxMbs(link):0} MB/s count as garbage");
                     var report = History.Repair(dir, link);
@@ -224,8 +221,8 @@ internal static class Cli
                 case "--history-repair-test":
                 {
                     // A day with one garbage GPU minute, as on 2026-12-01: blanked, and its daily row worked out again.
-                    string dir = Path.Combine(Path.GetTempPath(), $"geartray-repair-test-{Environment.ProcessId}");
-                    Directory.CreateDirectory(dir);
+                    // A new folder with a random name: an elevated run must not use one another program put there first.
+                    string dir = Directory.CreateTempSubdirectory("geartray-repair-test-").FullName;
                     bool ok = true;
                     void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
                     try
@@ -284,6 +281,7 @@ internal static class Cli
                     bool both = rest[1] == "both";
                     int vk = Convert.ToInt32(rest[2], 16);
                     string name = string.Join(' ', rest.Skip(3));
+                    if (OtherGearTrayRunning("it would save its own settings over this change")) return 1;
                     var s = SettingsStore.Load<AppSettings>();
                     var macros = s.KeyboardFeatures.Macros;
                     if (macros.FirstOrDefault(m => m.TriggerVk == vk && !m.Ctrl && !m.Shift && !m.Alt) is { } taken)
@@ -301,8 +299,7 @@ internal static class Cli
                 case "--settings-test":
                 {
                     // A broken settings file: set aside (not overwritten), the last start's copy used, the user told.
-                    string dir = Path.Combine(Path.GetTempPath(), $"geartray-settings-test-{Environment.ProcessId}");
-                    Directory.CreateDirectory(dir);
+                    string dir = Directory.CreateTempSubdirectory("geartray-settings-test-").FullName; // random name, see --history-repair-test
                     bool ok = true;
                     void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
                     try
@@ -323,7 +320,11 @@ internal static class Cli
                         loaded = SettingsStore.Load<AppSettings>();
                         Check(loaded.LowBatteryPercent == new AppSettings().LowBatteryPercent && SettingsStore.LoadProblem is not null, "broken and no backup: defaults, and the user is told");
                     }
-                    finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
+                    finally
+                    {
+                        SettingsStore.UseFolderForTest(null); // back to the real file for the commands after this one
+                        try { Directory.Delete(dir, true); } catch (Exception) { }
+                    }
                     return ok ? 0 : 1;
                 }
                 case "--switch-notice-preview":
@@ -375,6 +376,8 @@ internal static class Cli
                 }
             }
 
+            // Unknown here means unknown: said before the devices are opened, not after.
+            if (!DeviceCommands.Contains(cmd)) return Usage(cmd);
             using var mgr = CreateManager();
             mgr.RescanAsync().GetAwaiter().GetResult();
             return cmd switch
@@ -398,7 +401,7 @@ internal static class Cli
                 "--kb-keys-test" => KeysTest(mgr, rest.Count > 1 ? int.Parse(rest[1]) : 8),
                 "--kb-exit-test" => ExitFramesTest(mgr),
                 "--screen-speed" => ScreenSpeed(mgr),
-                _ => Usage(),
+                _ => Usage(cmd),
             };
         }
         catch (Exception ex)
@@ -408,12 +411,32 @@ internal static class Cli
         }
     }
 
+    /// <summary>The commands that work on the devices (RunOne opens them first); keep in step with its last switch.</summary>
+    private static readonly string[] DeviceCommands =
+        ["--probe", "--mouse", "--mouse-light", "--kb-light", "--kb-gamemode", "--headset", "--kb-polling", "--kb-frame-test", "--kb-effect-test",
+         "--screen-test", "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-speed"];
+
     private static DeviceManager CreateManager() => DeviceManager.CreateDefault();
 
-    private static int Usage()
+    /// <summary>An unknown command (also from Program, so a mistyped one never starts the tray): exit code 2.</summary>
+    internal static int Usage(string? cmd = null)
     {
-        Console.WriteLine("Unknown command. See the comment at the top of Cli.cs.");
+        Console.WriteLine($"Unknown command{(cmd is null ? "" : $" \"{cmd}\"")}. See the comment at the top of Cli.cs.");
         return 2;
+    }
+
+    /// <summary>
+    /// Commands that change settings.json refuse while another GearTray runs: it keeps its own copy of the settings and
+    /// would write that over the change at its next save.
+    /// </summary>
+    private static bool OtherGearTrayRunning(string why)
+    {
+        int self = Environment.ProcessId;
+        var others = System.Diagnostics.Process.GetProcessesByName("GearTray");
+        bool running = others.Any(p => p.Id != self);
+        foreach (var p in others) p.Dispose();
+        if (running) Console.WriteLine($"GearTray is running: exit it first ({why})");
+        return running;
     }
 
     /// <summary>
@@ -431,17 +454,57 @@ internal static class Cli
             ("GREEN: Apply static green, live only", () => kb.Apply(new KeyboardLighting(KeyboardEffect.Static, Color.Lime, 100), persist: false)),
             ("WAVE: Apply wave left to right, live and saved", () => kb.Apply(new KeyboardLighting(KeyboardEffect.Wave, Color.White, 100), persist: true)),
         ];
-        foreach (var (name, attempt) in tries)
+        try
         {
-            kb.SendFrame(pink);
-            Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} pink frame");
-            Thread.Sleep(2500);
-            attempt();
-            Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {name}");
-            Thread.Sleep(4000);
+            foreach (var (name, attempt) in tries)
+            {
+                kb.SendFrame(pink);
+                Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} pink frame");
+                Thread.Sleep(2500);
+                attempt();
+                Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {name}");
+                Thread.Sleep(4000);
+            }
         }
+        finally { RestoreKeyboardLook(kb, store: true); } // Wave was saved in the keyboard: save the user's look over it
         return 0;
     });
+
+    /// <summary>
+    /// After a keyboard test: the look from the saved settings back on the keyboard, the way the tray puts it there at
+    /// startup (TrayContext.ApplyKeyboardLook). store: also save it in the keyboard, for a test that saved its own look
+    /// there. A software effect (ambient, sound meter, ripple without the keyboard's own) needs the running tray: its
+    /// color is shown steady instead, and said so. Run it on the device thread.
+    /// </summary>
+    private static void RestoreKeyboardLook(RazerHuntsmanElite kb, bool store)
+    {
+        // Read only: Load would make a backup copy or set an unreadable file aside, next to the installed GearTray's.
+        var settings = SettingsStore.Peek<AppSettings>() ?? new AppSettings();
+        var cfg = settings.Keyboard;
+        var look = settings.LightsOff ? new KeyboardLighting(KeyboardEffect.Off, Color.Black, 0) : cfg.ToLighting();
+        if (!settings.LightsOff && !cfg.Configured)
+            Console.WriteLine("Keyboard lighting was never set in GearTray: putting back the keyboard's own default (spectrum)");
+        if (look.Effect == KeyboardEffect.Ripple && kb.HardwareRipple)
+        {
+            kb.ApplyHardwareRipple(look.Color, look.Brightness, store);
+            Console.WriteLine("Keyboard back to the saved look: the keyboard's own ripple");
+            return;
+        }
+        if (look.Effect == KeyboardEffect.Custom)
+        {
+            double k = Math.Clamp(look.Brightness, 0, 100) / 100.0;
+            kb.SendFrame(cfg.CustomFrame().Select(b => (byte)Math.Round(b * k)).ToArray());
+            Console.WriteLine("Keyboard back to the saved per-key colors" + (store ? " (live only: the keyboard can't store them)" : ""));
+            return;
+        }
+        if (look.IsSoftware)
+        {
+            Console.WriteLine($"The saved look ({look.Effect}) is run by the tray, not here: showing its color steady until GearTray starts it again");
+            look = new KeyboardLighting(KeyboardEffect.Static, look.Color, look.Brightness);
+        }
+        kb.Apply(look, store);
+        Console.WriteLine($"Keyboard back to: {look.Effect}{(look.Effect == KeyboardEffect.Off ? "" : $", {look.Brightness}%")}{(store ? ", saved in the keyboard" : "")}");
+    }
 
     private static int XboxReport()
     {
@@ -655,10 +718,10 @@ internal static class Cli
             ("No weather place set", Effects.BaseStationScreen.RenderHome(home with { WeatherSet = false, Weather = null }, homeTime)),
             ("Extreme: three 100s, charging, snow at -28 °C", Effects.BaseStationScreen.RenderHome(widest with { MouseBattery = new(100, true), Weather = new(-27.6, 73, true) }, lateTime)),
         ], stem + "-home-bottom.png");
-        // 0.16.0: the mouse asleep. Before: its last reading, bolt and all, forever. Now: no bolt, and a dash after an hour.
+        // 0.16.0: the mouse asleep. Before, it kept its last reading, bolt and all, forever (that page can't be drawn any
+        // more: the drawing is today's). Now: no bolt, and a dash after an hour.
         SaveGrid(
         [
-            ("Before 0.16: asleep after charging (old bolt stays, forever)", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, true) }, homeTime)),
             ("Now: mouse awake and charging", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, true) }, homeTime)),
             ("Now: mouse asleep (last level, no bolt)", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, false) }, homeTime)),
             ("Now: asleep for over an hour (dash)", Effects.BaseStationScreen.RenderHome(home with { MouseBattery = new(41, false), MouseStale = true }, homeTime)),
@@ -773,6 +836,7 @@ internal static class Cli
     /// </summary>
     private static int FpsTest(int seconds, bool kernel)
     {
+        FpsCounter.UseTestSession(); // a trace of its own: the running GearTray's FPS counter keeps going
         Console.WriteLine($"Counting DXGI / Direct3D 9{(kernel ? " and DxgKrnl" : "")} presents for {seconds} s…");
         var (rates, byId, callbacks) = FpsCounter.Survey(seconds, kernel);
         if (rates.Count == 0) Console.WriteLine("No DirectX presents seen (needs admin rights; nothing drawing with DirectX?).");
@@ -799,6 +863,7 @@ internal static class Cli
     /// </summary>
     private static int FpsWatch(uint pid, int seconds)
     {
+        FpsCounter.UseTestSession(); // a trace of its own: the running GearTray's FPS counter keeps going
         using var me = System.Diagnostics.Process.GetCurrentProcess();
         var cpuStart = me.TotalProcessorTime;
         var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -859,17 +924,26 @@ internal static class Cli
         return 0;
     }
 
-    /// <summary>Re-bind the wheel click to Back, read it back, then restore it to middle click and read again.</summary>
+    /// <summary>Re-bind the wheel click to Back, read it back, then put back what it did before and read again.</summary>
     private static int MouseButtonTest(DeviceManager mgr)
     {
         var m = Mouse(mgr);
         return mgr.Run(() =>
         {
-            Console.WriteLine("Before:  " + string.Join(", ", m.ReadButtons().Select(a => a.Name)));
-            m.WriteButtons(new Dictionary<int, MouseAction> { [2] = MouseAction.All.First(a => a.Name == "Back") });
-            Console.WriteLine("Changed: " + string.Join(", ", m.ReadButtons().Select(a => a.Name)));
-            m.WriteButtons(new Dictionary<int, MouseAction> { [2] = MouseAction.All.First(a => a.Name.StartsWith("Middle click")) });
-            Console.WriteLine("Restored:" + string.Join(", ", m.ReadButtons().Select(a => a.Name)));
+            var before = m.ReadButtons();
+            Console.WriteLine("Before:  " + string.Join(", ", before.Select(a => a.Name)));
+            var original = before[2]; // the wheel click as the user set it up, not necessarily middle click
+            try
+            {
+                m.WriteButtons(new Dictionary<int, MouseAction> { [2] = MouseAction.All.First(a => a.Name == "Back") });
+                Console.WriteLine("Changed: " + string.Join(", ", m.ReadButtons().Select(a => a.Name)));
+            }
+            finally
+            {
+                // Also when the change or the read failed halfway: the mouse must not be left with Back on the wheel.
+                m.WriteButtons(new Dictionary<int, MouseAction> { [2] = original });
+                Console.WriteLine("Restored:" + string.Join(", ", m.ReadButtons().Select(a => a.Name)));
+            }
             return 0;
         });
     }
@@ -888,9 +962,13 @@ internal static class Cli
         Set(0, 1, Color.Red);
         foreach (var cell in HuntsmanLayout.Cells.Where(x => x.IsUnderglow && x.Col < 10)) Set(cell.Row, cell.Col, Color.Yellow);
         Console.WriteLine($"Keyboard layout: {HuntsmanLayout.LayoutName(kb.Layout)} ({(kb.IsIso ? "ISO" : "ANSI")}), firmware ripple: {kb.HardwareRipple}");
-        mgr.Run(() => { kb.SendFrame(frame); return 0; });
-        Console.WriteLine("Showing: W A S D green, arrows blue, Esc red, left part of the underglow yellow.");
-        Thread.Sleep(seconds * 1000);
+        try
+        {
+            mgr.Run(() => { kb.SendFrame(frame); return 0; });
+            Console.WriteLine("Showing: W A S D green, arrows blue, Esc red, left part of the underglow yellow.");
+            Thread.Sleep(seconds * 1000);
+        }
+        finally { mgr.Run(() => { RestoreKeyboardLook(kb, store: false); return 0; }); } // the test frame would stay otherwise
         return 0;
     }
 
@@ -962,21 +1040,25 @@ internal static class Cli
         var frame = new byte[RazerHuntsmanElite.MatrixRows * RazerHuntsmanElite.MatrixCols * 3];
         var clock = System.Diagnostics.Stopwatch.StartNew();
         int frames = 0;
-        while (clock.Elapsed.TotalSeconds < seconds)
+        try
         {
-            double t = clock.Elapsed.TotalSeconds;
-            for (int row = 0; row < RazerHuntsmanElite.MatrixRows; row++)
-                for (int col = 0; col < RazerHuntsmanElite.MatrixCols; col++)
-                {
-                    double h = (col * 16 + row * 6 + t * 180) % 360;
-                    var c = FromHue(h);
-                    int o = (row * RazerHuntsmanElite.MatrixCols + col) * 3;
-                    frame[o] = c.R; frame[o + 1] = c.G; frame[o + 2] = c.B;
-                }
-            mgr.Run(() => { kb.SendFrame(frame); return 0; });
-            frames++;
-            Thread.Sleep(30);
+            while (clock.Elapsed.TotalSeconds < seconds)
+            {
+                double t = clock.Elapsed.TotalSeconds;
+                for (int row = 0; row < RazerHuntsmanElite.MatrixRows; row++)
+                    for (int col = 0; col < RazerHuntsmanElite.MatrixCols; col++)
+                    {
+                        double h = (col * 16 + row * 6 + t * 180) % 360;
+                        var c = FromHue(h);
+                        int o = (row * RazerHuntsmanElite.MatrixCols + col) * 3;
+                        frame[o] = c.R; frame[o + 1] = c.G; frame[o + 2] = c.B;
+                    }
+                mgr.Run(() => { kb.SendFrame(frame); return 0; });
+                frames++;
+                Thread.Sleep(30);
+            }
         }
+        finally { mgr.Run(() => { RestoreKeyboardLook(kb, store: false); return 0; }); } // the last rainbow frame would stay otherwise
         Console.WriteLine($"Sent {frames} frames in {clock.Elapsed.TotalSeconds:0.0} s ({frames / clock.Elapsed.TotalSeconds:0} fps)");
         return 0;
     }
@@ -1118,11 +1200,14 @@ internal static class Cli
         var winDAllowed = Rules(e => e.DefaultOff && e.Id != "win.d");
         var none = Rules(_ => false);
 
-        void Case(string what, Input.ShortcutRules rules, bool explorer, params (int vk, bool up, int mods, string expect)[] keys)
+        void Case(string what, Input.ShortcutRules rules, bool explorer, params (int vk, bool up, int mods, string expect)[] keys) =>
+            CaseWin(what, rules, explorer, null, keys);
+        void CaseWin(string what, Input.ShortcutRules rules, bool explorer, Func<int>? winKeysDown, params (int vk, bool up, int mods, string expect)[] keys)
         {
             // mods: Alt/Ctrl/Shift held at that moment. expect: "pass" or "block", "mask" = blocked and the mask key
-            // sent, "release" = held back, then the mask key and the release sent (in that order).
-            var b = new Input.ShortcutBlocker(rules);
+            // sent, "release" = held back, then the mask key and the release sent (in that order). winKeysDown: what
+            // Windows says about the Windows keys (null: not asked, as before).
+            var b = new Input.ShortcutBlocker(rules) { WinKeysDown = winKeysDown };
             var got = keys.Select(k => (b.Block(k.vk, k.up, () => k.mods, () => explorer, out var inject), inject) switch
             {
                 (true, Input.ShortcutBlocker.Inject.MaskThenRelease) => "release",
@@ -1173,6 +1258,13 @@ internal static class Cli
             (F4, false, A, "pass"), (F4, true, A, "pass"), (Alt, true, A, "pass"), (F1, false, 0, "pass"), (F1, true, 0, "pass"));
         Case("plain typing passes", defaults, false, (D, false, 0, "pass"), (D, true, 0, "pass"), (Shift, false, 0, "pass"),
             (W, false, S, "pass"), (W, true, S, "pass"), (Shift, true, S, "pass"));
+        // The Windows key's release never arrives (Win+L, let go on the lock screen): Windows says it is up, so the
+        // next letter is plain typing, not Win+letter. While it is really held, Win+letter stays blocked. (Without
+        // Windows asked, the cases above behave as before.)
+        CaseWin("Win's release missed, Windows says it's up: the next letter passes", defaults, false, () => 0,
+            (Win, false, 0, "pass"), (D, false, 0, "pass"), (D, true, 0, "pass"));
+        CaseWin("Win really held (Windows says so): Win+D still blocked", defaults, false, () => 1,
+            (Win, false, 0, "pass"), (D, false, 0, "mask"), (D, true, 0, "block"), (Win, true, 0, "pass"));
         return ok ? 0 : 1;
     }
 
@@ -1305,6 +1397,7 @@ internal static class Cli
     /// </summary>
     private static int ScreenKeysSetup()
     {
+        if (OtherGearTrayRunning("it would save its own settings over this change")) return 1;
         var s = SettingsStore.Load<AppSettings>();
         var macros = s.KeyboardFeatures.Macros;
         bool Plain(Input.Macro m) => !m.Ctrl && !m.Shift && !m.Alt;
