@@ -18,6 +18,7 @@ public sealed class AppSettings
     public KeyboardFeatureSettings KeyboardFeatures { get; set; } = new();
     public MouseBatteryLightSettings MouseBatteryLight { get; set; } = new();
     public ControllerSettings Controller { get; set; } = new();
+    public TabletSettings Tablet { get; set; } = new();
     public HeadsetScreenSettings HeadsetScreen { get; set; } = new();
     public HistorySettings History { get; set; } = new();
     public List<ProgramProfile> ProgramProfiles { get; set; } = [];
@@ -135,6 +136,36 @@ public sealed class ControllerSettings
     public XboxLedMode LightMode { get; set; } = XboxLedMode.On;
     /// <summary>0–47 (XboxGip.MaxBrightness); Windows uses 20.</summary>
     public int LightBrightness { get; set; } = XboxGip.DefaultBrightness;
+}
+
+/// <summary>Wacom tablet: GearTray as its basic driver (see Input.PenDriver).</summary>
+public sealed class TabletSettings
+{
+    /// <summary>The Screen value for all screens together.</summary>
+    public const string AllScreens = "*";
+    /// <summary>The pen moves the cursor. Off: GearTray only reads the tablet's battery.</summary>
+    public bool DrivePen { get; set; } = true;
+    /// <summary>The screen the tablet stands for: a monitor device name (\\.\DISPLAY1), null for the main screen, "*" for all.</summary>
+    public string? Screen { get; set; }
+    /// <summary>Use only the part of the tablet with the screen's shape, so what's drawn isn't stretched.</summary>
+    public bool KeepProportions { get; set; } = true;
+    /// <summary>The tablet turned around (ExpressKeys on the right), for the left hand.</summary>
+    public bool LeftHanded { get; set; }
+    /// <summary>The side button nearer the tip.</summary>
+    public PenButtonAction LowerButton { get; set; } = PenButtonAction.RightClick;
+    public PenButtonAction UpperButton { get; set; } = PenButtonAction.MiddleClick;
+
+    /// <summary>
+    /// These settings as the pen's mapping, with the screens as they are now (call again after a display change). A
+    /// screen that isn't connected falls back to the main one.
+    /// </summary>
+    public PenMapping ToMapping()
+    {
+        var desktop = SystemInformation.VirtualScreen;
+        var target = Screen == AllScreens ? desktop
+            : (System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == Screen) ?? System.Windows.Forms.Screen.PrimaryScreen)?.Bounds ?? desktop;
+        return new PenMapping(target, desktop, KeepProportions, LeftHanded, LowerButton, UpperButton);
+    }
 }
 
 /// <summary>

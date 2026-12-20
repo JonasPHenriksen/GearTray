@@ -35,6 +35,9 @@ internal static unsafe class Native
     [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr pp);
     [DllImport("hid.dll")] public static extern bool HidD_FreePreparsedData(IntPtr pp);
     [DllImport("hid.dll")] public static extern int HidP_GetCaps(IntPtr pp, out HIDP_CAPS caps);
+    /// <summary>Fills 72-byte HIDP_VALUE_CAPS entries (logical minimum at byte 40, maximum at byte 44).</summary>
+    [DllImport("hid.dll")] public static extern int HidP_GetSpecificValueCaps(int reportType, ushort usagePage, ushort linkCollection, ushort usage, byte* caps, ref ushort length, IntPtr pp);
+    public const int HIDP_STATUS_SUCCESS = 0x00110000, HidP_Input = 0;
     [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_SetFeature(SafeFileHandle h, byte* buf, int len);
     [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_GetFeature(SafeFileHandle h, byte* buf, int len);
     [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_FlushQueue(SafeFileHandle h);

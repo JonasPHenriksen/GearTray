@@ -71,7 +71,8 @@ internal sealed class GeneralTab : SettingsTab
 
         var about = AddSection("about", "About");
         about.Note($"GearTray {Application.ProductVersion}. Device protocols follow these open-source projects: G-Helper and libratbag (ROG mouse), " +
-                   "OpenRazer and OpenRGB (Razer keyboard), HeadsetControl, Linux-Arctis-Manager, arctis-omni-linux and ggoled (Arctis headset). " +
+                   "OpenRazer and OpenRGB (Razer keyboard), HeadsetControl, Linux-Arctis-Manager, arctis-omni-linux and ggoled (Arctis headset), " +
+                   "OpenTabletDriver and Linux's wacom driver (Wacom tablet). " +
                    "The Xbox controller goes through XInput, which is part of Windows. GearTray only sends commands those projects use, and never talks to the motherboard.");
     }
 

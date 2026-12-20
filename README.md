@@ -2,7 +2,8 @@
 
 A small tray app (one ~1.2 MB exe, no dependencies beyond the .NET 10 Desktop
 Runtime) that replaces Armoury Crate, Razer Synapse, SteelSeries GG and the
-Xbox Accessories app for one desk's peripherals. It talks to the devices
+Xbox Accessories app for one desk's peripherals, and is a basic driver for a
+Wacom drawing tablet's pen. It talks to the devices
 directly, using the byte-level protocols worked out by open-source projects
 and the controller APIs that ship with Windows. It sends nothing those
 projects don't send.
@@ -17,6 +18,7 @@ MIT licensed; the version history is in `CHANGELOG.md`.
 | Razer Huntsman Elite | 1532:0226 | the keyboard's own lighting effects, per-key colors (keys, underglow, wrist rest), Ripple, GearTray's Ambient and Audio-meter effects, game-mode light, layout (read from the keyboard) |
 | SteelSeries Arctis Nova Pro Wireless (also the Xbox versions) | 1038:12E0 / 12E5 / 225D | headset and spare battery, noise cancelling / transparency (+ level), volume, headphone gain, mic volume, sidetone, muted-mic light, 19 EQ presets and a 10-band custom EQ, line-out mode and stream mix, Bluetooth at power-up and call behaviour, wireless mode, auto-off, base-station screen brightness, dim timer and home screen, firmware versions, and GearTray's own base-station screen |
 | Xbox controllers (tested: Xbox One S Controller by USB cable) | 045E:02EA and others | connection, model and battery, firmware version, live button / stick / trigger test, stick-drift check, rumble test for the main motors and the impulse triggers, Xbox button light (pattern and brightness), turning a wireless controller off |
+| Wacom Intuos S and M, also the Bluetooth models by USB cable (tested: Intuos BT S, CTL-4100WL) | 056A:0374 / 0375 / 0376 / 0378 | the pen as the mouse (hover moves the cursor, the tip clicks, the side buttons as chosen) on the main screen, one screen or all of them, proportions kept or stretched, left-handed, battery and charging, the pen and ExpressKeys live |
 
 The motherboard's ASUS Aura controller is deliberately left out: GearTray never
 sends it anything.
@@ -53,6 +55,15 @@ GearTray does those parts itself:
   underglow and the wrist rest.
 - **Ripple**: the keyboard's own if its firmware has it, otherwise drawn by
   GearTray from the keys you press.
+- **The tablet's pen**: with no Wacom driver installed, Windows sees the
+  tablet only as a vendor-defined device and the pen does nothing. GearTray
+  reads the pen's reports itself and turns them into mouse input, the way
+  OpenTabletDriver's absolute mode does: the tablet stands for the chosen
+  screen, hovering moves the cursor there and touching clicks. A second tap
+  within the double-click time and 1 mm of the first lands on the same pixel,
+  so double-clicks work. The installed GearTray has admin rights, so the pen
+  also works in programs running as administrator. If Wacom's driver is
+  installed, GearTray leaves the pen to it.
 - **Game mode**: turns on the keyboard's game-mode light and makes the "Off in
   games" column of the Shortcuts list count (below). It is switched on by hand,
   by a program profile, or by itself while a game is the program in front:
@@ -231,6 +242,10 @@ second and minute rows are deleted after 90 days and frame times after 14
   connections don't expose the Xbox button light or the firmware version.
   Trigger rumble only works while GearTray's window is in front (a Windows
   rule).
+- Wacom: apps see the pen as a mouse, so drawing apps get no pressure or tilt
+  (that takes Wacom's driver, or Windows Ink pen injection, which GearTray
+  doesn't do). The ExpressKeys are shown but do nothing yet. By Bluetooth the
+  tablet sends other reports, so GearTray knows it only by USB cable.
 - Firmware updates for any device.
 
 ## Install, update, remove
@@ -368,6 +383,11 @@ whole test run).
 --xbox                               Xbox controllers: XInput state, battery, ids, firmware
 --xbox-light MODE [0-47]             off|on|blinkfast|blinkslow|fadeslow|fadefast
 --xbox-light-test                    brightest, very dim, slow fade, then Windows' level again
+--tablet [SECONDS]                   Wacom tablet: details, then the pen, ExpressKeys and battery as reported (the cursor
+                                     doesn't move)
+--tablet-drive [SECONDS]             the pen moves the cursor for a while (30 s), with the saved tablet settings; first a
+                                     check that Windows takes the pen's input
+--tablet-test                        offline checks of the pen report and the tablet-to-screen mapping
 --screens                            the connected monitors, whether each is on, and its output
 --switch-screen                      show only the next monitor, as a "switch screen" macro does (changes the display setup)
 --show-screens N [N…]                show exactly these screens, numbered left to right, as screen keys held together do
@@ -415,7 +435,9 @@ or empty folder, or one holding an earlier sample (it leaves
 `geartray-sample.txt` there). `--startup-check` needs admin rights and says so.
 `--kb-keys-test`, `--kb-frame-test` and `--kb-exit-test` put the saved
 keyboard look back afterwards, and `--mouse-button-test` what the wheel click
-did before. `--fps-test` and
+did before. `--tablet` and `--tablet-drive` switch the tablet to the reports
+they read only if it isn't sending them already, and `--tablet-drive` lets go
+of every button the pen held when it ends. `--fps-test` and
 `--fps-watch` use a trace session of their own and leave a running GearTray's
 FPS counter alone. Lines that command-line runs write to the log are marked
 `(cli)`, and logged errors carry the stack trace.
@@ -428,6 +450,7 @@ FPS counter alone. Lines that command-line runs write to the log are marked
 | Razer keyboard | 91-byte feature reports (report ID 0 + Razer's 90-byte report, XOR checksum) on interface 2, the mouse-usage collection; extended-matrix class 0x0F, custom frames row by row | [OpenRazer](https://github.com/openrazer/openrazer), [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), [Polychromatic](https://github.com/polychromatic/polychromatic) |
 | Arctis base station | 64-byte output reports, report ID 0x06, interface 4 collection 1 (usage page 0xFFC0); `06 09` saves; the screen takes 1024-byte feature reports | [HeadsetControl](https://github.com/Sapd/HeadsetControl), [Linux-Arctis-Manager](https://github.com/elegos/Linux-Arctis-Manager), [arctis-omni-linux](https://github.com/LDCanetti/arctis-omni-linux) |
 | Xbox controller | XInput (`xinput1_4.dll`, including its unnamed exports for the Xbox button, ids and power-off); Windows.Gaming.Input for the trigger motors; Windows' Xbox driver (`\\.\XboxGIP`) for the light and the firmware version, sending only the GIP LED command | [Microsoft XInput docs](https://learn.microsoft.com/windows/win32/api/xinput/), [SDL](https://github.com/libsdl-org/SDL), [xbledctl](https://github.com/Leclowndu93150/xbledctl), [MS-GIPUSB](https://learn.microsoft.com/openspecs/windows_protocols/ms-gipusb/), [Linux xpad](https://github.com/torvalds/linux/blob/master/drivers/input/joystick/xpad.c) |
+| Wacom tablet | the vendor-defined collection (usage page 0xFF0D) by USB; feature report `02 02` selects the tablet's own reports, sent only if it isn't in that mode already: 0x10 pen (24-bit X and Y, pressure, hover distance, buttons), 0x11 ExpressKeys, 0x13 battery (percent and a charging bit). The area's size comes from the report descriptor. The pen becomes mouse input through SendInput, absolute across the whole desktop | [Linux wacom](https://github.com/torvalds/linux/blob/master/drivers/hid/wacom_wac.c), [OpenTabletDriver](https://github.com/OpenTabletDriver/OpenTabletDriver) |
 
 Every HID operation runs on one device thread, so the UI never blocks and a
 device never sees two commands at once. Writes that only need to last until
@@ -447,7 +470,7 @@ GearTray/
 ├── Devices/                one class per device, the keyboard's LED map, Xbox controllers, the device thread
 ├── Effects/                Ambient (DXGI / GDI screen sampling), audio meter, ripple, base-station screen
 ├── Input/                  keyboard hook (shortcuts, remaps, macros, screen keys), macro player, game detection,
-│                           the Shortcuts list and its blocker
+│                           the Shortcuts list and its blocker, the tablet's pen driver
 ├── UI/                     tray icon, logo, light/dark theme, settings window (one file per tab), keyboard painter, controller view
 └── Util/                   settings, log, elevation and the logon task, PC stats and the shared sampler, the history
                             (recorder, hardware list, disk health, Windows' problem reports)

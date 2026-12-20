@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.22.0 (2026-12-20)
+
+A Wacom drawing tablet's pen works without Wacom's driver.
+
+- **Wacom Intuos (S and M, and the Bluetooth models by USB cable).** With no
+  Wacom driver installed, GearTray reads the pen and moves the cursor: hold
+  the pen over the tablet to move it, touch to click. The side buttons
+  right-click and middle-click by default (or back, forward, nothing). The
+  tablet stands for the main screen, a chosen screen or all of them. It keeps
+  the screen's proportions so circles stay round, or stretches to use the
+  whole tablet, and it can be turned around for the left hand. A second tap
+  close to the first lands on the same pixel, so double-clicks work. Apps see
+  a mouse: no pressure or tilt.
+- **Tablet tab.** Connection, active area, battery and charging, the pen and
+  the ExpressKeys live, and the pen's settings, which take effect at once. The
+  tray menu and tooltip show the tablet's battery, and the history records it.
+- With Wacom's driver installed, GearTray leaves the pen to it.
+- `--tablet`, `--tablet-drive` and `--tablet-test` on the command line.
+
 ## 0.21.1 (2026-12-14)
 
 A round of fixes from a full review of the code.

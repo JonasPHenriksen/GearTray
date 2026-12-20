@@ -24,6 +24,7 @@ public sealed class DeviceManager : IDisposable
         new RogOmniMouse(),
         new RazerHuntsmanElite(),
         new ArctisNovaProWireless(),
+        new WacomIntuos(),
     ]);
 
     public DeviceManager(IEnumerable<GearDevice> devices)

@@ -34,6 +34,8 @@ public sealed class TrayContext : ApplicationContext
     private readonly BaseStationScreen _screen;
     private SettingsForm? _form;
     private Icon? _currentIcon;
+    /// <summary>The Wacom tablet's pen as the cursor (null in the preview, which must not move the cursor).</summary>
+    private readonly PenDriver? _pen;
 
     public DeviceManager Devices { get; }
     public AppSettings Settings { get; }
@@ -71,6 +73,7 @@ public sealed class TrayContext : ApplicationContext
     private readonly HashSet<int> _controllerLowShown = [];
     /// <summary>Last states shown as base-station pop-ups (null until first known, so startup shows none).</summary>
     private bool? _gameModeShown, _controllerShown;
+    private BatteryInfo? _tabletBattery;
     private bool _mouseLowShown, _headsetLowShown, _refreshing;
     private bool _displayOn = true, _idle;
     private bool? _gameModeApplied;
@@ -84,7 +87,14 @@ public sealed class TrayContext : ApplicationContext
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         Settings = SettingsStore.Load<AppSettings>();
         Theme.Set(Settings.DarkMode);
+        WacomIntuos.MaySetDataMode = !PreviewOnly; // before the first scan opens the tablet
         Devices = DeviceManager.CreateDefault();
+        if (!PreviewOnly && Devices.Get<WacomIntuos>() is { } tablet)
+        {
+            _pen = new PenDriver(tablet);
+            // The battery comes by itself about once a second; the tray only needs to hear when it changes.
+            tablet.BatteryChanged += () => _ui.Post(_ => RefreshStatus(), null);
+        }
         _effects = new EffectEngine(Devices);
         Sampler = new PcSampler(() => _games?.RunningGame(), SamplerNeedsNow);
         History = new History(HistoryDirectoryOverride ?? History.DefaultDirectory, () => Settings.History, () => Devices.Devices,
@@ -136,6 +146,7 @@ public sealed class TrayContext : ApplicationContext
             };
             Displays.Switched += OnScreenSwitched;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         }
         _hook.KeyEvent += (vk, scan, extended, up) =>
         {
@@ -162,6 +173,7 @@ public sealed class TrayContext : ApplicationContext
         }
         ApplyKeyboardLook(persist: false);
         ApplyInputFeatures();
+        ApplyTablet();
         RefreshStatus();
         ApplyHeadsetScreen();
         ReapplyControllerLight();
@@ -245,6 +257,38 @@ public sealed class TrayContext : ApplicationContext
     {
         if (!Settings.History.Enabled || PreviewOnly) return;
         History.Devices(Devices.Devices.Select(d => (d.Name, d.Connected)).Append(("Xbox controller", _controllerConnected)));
+    }
+
+    // ---------- Wacom tablet ----------
+
+    /// <summary>
+    /// Gives the pen its screen and buttons from the settings; again after a display change, since the screens' places
+    /// and sizes are part of it. Without "move the cursor with the pen", or with Wacom's own driver installed (two drivers
+    /// would both move the cursor), the pen is left alone.
+    /// </summary>
+    public void ApplyTablet()
+    {
+        if (_pen is null) return;
+        var t = Settings.Tablet;
+        if (!t.DrivePen || WacomIntuos.WacomDriverInstalled)
+        {
+            _pen.Mapping = null;
+            return;
+        }
+        _pen.Mapping = t.ToMapping();
+    }
+
+    /// <summary>Whether the pen moves the cursor now.</summary>
+    public bool PenActive => _pen?.Mapping is not null;
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e) => _ui.Post(_ => ApplyTablet(), null);
+
+    /// <summary>"Tablet: 71% (charging)" while one is connected, else null.</summary>
+    private string? TabletLine()
+    {
+        if (Devices.Get<WacomIntuos>() is not { Connected: true }) return null;
+        var b = _tabletBattery;
+        return b is null ? "Tablet: connected" : $"Tablet: {b.Percent}%{(b.Charging ? " (charging)" : "")}";
     }
 
     // ---------- Xbox controller ----------
@@ -711,15 +755,19 @@ public sealed class TrayContext : ApplicationContext
         {
             var mouse = Devices.Get<RogOmniMouse>();
             var headset = Devices.Get<ArctisNovaProWireless>();
-            var (mb, hs) = await Devices.RunAsync(() =>
+            var tablet = Devices.Get<WacomIntuos>();
+            var (mb, hs, tb) = await Devices.RunAsync(() =>
             {
                 BatteryInfo? m = null; HeadsetState? h = null;
                 if (mouse is { Connected: true })
                     try { m = mouse.ReadBattery(); } catch (Exception ex) { Log.Warn("Mouse battery: " + ex.Message); }
                 if (headset is { Connected: true })
                     try { h = headset.ReadStatus(); } catch (Exception ex) { Log.Warn("Headset status: " + ex.Message); }
-                return (m, h);
+                // The tablet's battery is the last one it sent (no I/O here).
+                var t = tablet is { Connected: true } ? tablet.ReadBattery() : null;
+                return (m, h, t);
             });
+            _tabletBattery = tb;
 
             if (mouse is not { Connected: true }) { _mouseBattery = null; _mouseAsleep = false; }
             else if (mb is null) _mouseAsleep = true;   // keep the last known level while it sleeps
@@ -738,6 +786,7 @@ public sealed class TrayContext : ApplicationContext
                 if (_headset?.SpareBatteryPercent is int spare) History.Battery("Spare headset battery", new BatteryInfo(spare, false));
                 foreach (var (s, b) in _controllers)
                     History.Battery(ControllerName(s), b is { Wireless: true } ? new BatteryInfo(b.ApproxPercent, false) : null);
+                History.Battery("Tablet", _tabletBattery);
             }
             RecordDevices();
             UpdateIcon();
@@ -820,6 +869,7 @@ public sealed class TrayContext : ApplicationContext
         if (Shown("mouse")) lines.Add(MouseLine());
         if (Shown("headset")) lines.Add(HeadsetLine());
         if (Shown("controller") && _controllerConnected) lines.Add(ControllerLine());
+        if (Shown("tablet") && TabletLine() is { } tablet) lines.Add(tablet);
         string tip = string.Join("\n", lines);
         _icon.Text = tip.Length > 127 ? tip[..127] : tip;
     }
@@ -918,6 +968,7 @@ public sealed class TrayContext : ApplicationContext
         if (Shown("headset")) Info(HeadsetLine());
         if (Shown("keyboard")) Info(KeyboardLine());
         if (Shown("controller") && _controllerConnected) Info(ControllerLine());
+        if (Shown("tablet") && TabletLine() is { } tablet) Info(tablet);
         if (ActiveProfile is { } profile) Info($"Program profile: {profile.Name}");
         _menu.Items.Add(new ToolStripSeparator());
 
@@ -1167,7 +1218,9 @@ public sealed class TrayContext : ApplicationContext
         SaveSettingsIfPending();
         _saveTimer.Dispose();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         Displays.Switched -= OnScreenSwitched;
+        _pen?.Dispose(); // lets go of anything the pen holds down, before the tablet closes
         _keepScreen?.Finish();
         _statusTimer.Dispose();
         _rescanTimer.Dispose();

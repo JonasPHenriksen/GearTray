@@ -2,7 +2,7 @@ using GearTray.Hid;
 
 namespace GearTray.Devices;
 
-public enum DeviceKind { Mouse, Keyboard, Headset }
+public enum DeviceKind { Mouse, Keyboard, Headset, Tablet }
 
 public sealed record BatteryInfo(int Percent, bool Charging);
 

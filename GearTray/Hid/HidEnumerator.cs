@@ -107,6 +107,27 @@ public static unsafe partial class HidEnumerator
         return new HidDeviceInfo(path, vid, pid, attr.VersionNumber, manufacturer, product, mi, col, up, u, inLen, outLen, featLen, true);
     }
 
+    /// <summary>
+    /// The logical maximum the report descriptor gives an input value (a tablet's X or Y range), or null when the
+    /// collection has no such value or can't be opened. Read with zero access, like the attributes above.
+    /// </summary>
+    public static int? InputLogicalMax(HidDeviceInfo info, ushort usagePage, ushort usage)
+    {
+        using var h = Native.CreateFileW(info.Path, 0, Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
+        if (h.IsInvalid || !Native.HidD_GetPreparsedData(h, out var pp)) return null;
+        try
+        {
+            const int size = 72, max = 8;
+            byte* caps = stackalloc byte[size * max];
+            ushort n = max;
+            if (Native.HidP_GetSpecificValueCaps(Native.HidP_Input, usagePage, 0, usage, caps, ref n, pp) != Native.HIDP_STATUS_SUCCESS || n == 0)
+                return null;
+            int logicalMax = *(int*)(caps + 44);
+            return logicalMax > 0 ? logicalMax : null;
+        }
+        finally { Native.HidD_FreePreparsedData(pp); }
+    }
+
     private static string ReadString(Microsoft.Win32.SafeHandles.SafeFileHandle h, bool product)
     {
         char* buf = stackalloc char[128];

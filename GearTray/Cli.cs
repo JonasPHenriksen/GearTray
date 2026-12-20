@@ -20,6 +20,10 @@ namespace GearTray;
 ///   --xbox                                    Xbox controllers: XInput state, ids, battery, GIP devices and firmware
 ///   --xbox-light MODE [0-47]                  MODE = off|on|blinkfast|blinkslow|fadeslow|fadefast
 ///   --xbox-light-test                         brightest, very dim, slow fade, then Windows' level again
+///   --tablet [SECONDS]                        Wacom tablet: details, then the pen, ExpressKeys and battery as reported (the
+///                                             cursor doesn't move)
+///   --tablet-test                             offline checks of the pen report and the tablet-to-screen mapping
+///   --tablet-drive [SECONDS]                  the pen moves the cursor for a while, as the tray has it (saved settings)
 ///   --install-startup / --uninstall-startup   (must run elevated)
 ///   --open-test PATH                          open PATH through the desktop's Explorer, as the Open buttons do with admin rights
 ///   --write-icon FILE.ico [PREVIEW.png]       write GearTray.ico (and a preview sheet) from the logo drawing
@@ -40,7 +44,7 @@ internal static class Cli
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--fps-watch", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
-         "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check"];
+         "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -130,6 +134,8 @@ internal static class Cli
                     return XboxLight(rest);
                 case "--xbox-light-test":
                     return XboxLightTest();
+                case "--tablet-test":
+                    return TabletTest();
                 case "--screens":
                     foreach (var m in Displays.List()) Console.WriteLine($"{m.Name}: {(m.Active ? FormattableString.Invariant($"on, {m.Hz:0.##} Hz") : "off")} (output {m.TargetId})");
                     return 0;
@@ -378,6 +384,8 @@ internal static class Cli
 
             // Unknown here means unknown: said before the devices are opened, not after.
             if (!DeviceCommands.Contains(cmd)) return Usage(cmd);
+            // Only the tablet's own commands may switch it to the data mode they read; the others leave it as it is.
+            WacomIntuos.MaySetDataMode = cmd is "--tablet" or "--tablet-drive";
             using var mgr = CreateManager();
             mgr.RescanAsync().GetAwaiter().GetResult();
             return cmd switch
@@ -401,6 +409,8 @@ internal static class Cli
                 "--kb-keys-test" => KeysTest(mgr, rest.Count > 1 ? int.Parse(rest[1]) : 8),
                 "--kb-exit-test" => ExitFramesTest(mgr),
                 "--screen-speed" => ScreenSpeed(mgr),
+                "--tablet" => TabletCmd(mgr, rest.Count > 1 ? int.Parse(rest[1]) : 10),
+                "--tablet-drive" => TabletDrive(mgr, rest.Count > 1 ? int.Parse(rest[1]) : 30),
                 _ => Usage(cmd),
             };
         }
@@ -414,7 +424,7 @@ internal static class Cli
     /// <summary>The commands that work on the devices (RunOne opens them first); keep in step with its last switch.</summary>
     private static readonly string[] DeviceCommands =
         ["--probe", "--mouse", "--mouse-light", "--kb-light", "--kb-gamemode", "--headset", "--kb-polling", "--kb-frame-test", "--kb-effect-test",
-         "--screen-test", "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-speed"];
+         "--screen-test", "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-speed", "--tablet", "--tablet-drive"];
 
     private static DeviceManager CreateManager() => DeviceManager.CreateDefault();
 
@@ -554,6 +564,181 @@ internal static class Cli
         return result;
     }
 
+    /// <summary>
+    /// The tablet's details, then what it reports for some seconds: the pen (at most 5 lines a second, plus every
+    /// change of range, tip or button), the ExpressKeys and the battery. Only reads: the cursor doesn't move.
+    /// </summary>
+    private static int TabletCmd(DeviceManager mgr, int seconds)
+    {
+        var t = mgr.Get<WacomIntuos>();
+        if (t is not { Connected: true })
+        {
+            Console.WriteLine("No Wacom Intuos connected" + (t?.Problem is { } p ? $": {p}" : " (by USB cable)"));
+            return 1;
+        }
+        Console.WriteLine($"{t.Detail}, active area {t.AreaText} ({t.MaxX} x {t.MaxY}), data mode {t.DataMode?.ToString() ?? "unknown"}, " +
+                          $"Wacom's driver {(WacomIntuos.WacomDriverInstalled ? "installed" : "not installed")}");
+        var gate = new object();
+        int reports = 0, tipDowns = 0;
+        long lastLine = 0;
+        PenSample last = default;
+        void OnPen(PenSample s)
+        {
+            lock (gate)
+            {
+                reports++;
+                if (s.Tip && !last.Tip) tipDowns++;
+                long now = Environment.TickCount64;
+                bool change = s.InRange != last.InRange || s.Tip != last.Tip || s.LowerButton != last.LowerButton || s.UpperButton != last.UpperButton;
+                if (change || now - lastLine >= 200)
+                {
+                    lastLine = now;
+                    Console.WriteLine(!s.InRange ? $"{DateTime.Now:HH:mm:ss.fff} pen out of range"
+                        : $"{DateTime.Now:HH:mm:ss.fff} pen x {s.X,5} y {s.Y,5} pressure {s.Pressure,4} distance {s.Distance,2}" +
+                          $"{(s.Tip ? " TIP" : "")}{(s.LowerButton ? " LOWER" : "")}{(s.UpperButton ? " UPPER" : "")}");
+                }
+                last = s;
+            }
+        }
+        void OnKeys(int k) => Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} ExpressKeys held: {(k == 0 ? "none" : string.Join(", ", Enumerable.Range(0, 4).Where(i => (k & 1 << i) != 0).Select(i => i + 1)))}");
+        void OnBattery() => Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} battery {Fmt(t.ReadBattery())}");
+        t.Pen += OnPen;
+        t.ExpressKeysChanged += OnKeys;
+        t.BatteryChanged += OnBattery;
+        Console.WriteLine($"Listening for {seconds} s: hover over the tablet, touch it, press the pen's buttons and the ExpressKeys.");
+        try { Thread.Sleep(TimeSpan.FromSeconds(seconds)); }
+        finally
+        {
+            t.Pen -= OnPen;
+            t.ExpressKeysChanged -= OnKeys;
+            t.BatteryChanged -= OnBattery;
+        }
+        lock (gate) Console.WriteLine($"{reports} pen reports ({reports / Math.Max(1, seconds)} a second), {tipDowns} touches; battery {Fmt(t.ReadBattery())}");
+        return 0;
+    }
+
+    /// <summary>
+    /// The pen moves the cursor for some seconds, as the tray would have it (the saved tablet settings, or the defaults),
+    /// without the tray: for trying GearTray's driver while another GearTray runs. Everything held is let go at the end.
+    /// </summary>
+    private static int TabletDrive(DeviceManager mgr, int seconds)
+    {
+        ApplicationConfiguration.Initialize(); // per-monitor DPI aware, as the tray is: screens in real pixels
+        var t = mgr.Get<WacomIntuos>();
+        if (t is not { Connected: true })
+        {
+            Console.WriteLine("No Wacom Intuos connected" + (t?.Problem is { } p ? $": {p}" : " (by USB cable)"));
+            return 1;
+        }
+        if (WacomIntuos.WacomDriverInstalled)
+        {
+            Console.WriteLine("Wacom's driver is installed: it drives the pen, so GearTray doesn't.");
+            return 1;
+        }
+        // Read only: Load would make a backup copy or set an unreadable file aside, next to the installed GearTray's.
+        var mapping = (SettingsStore.Peek<AppSettings>() ?? new AppSettings()).Tablet.ToMapping();
+
+        // Without the pen: a move the way the pen makes one, to the pixel the cursor is on, is taken and leaves it there.
+        var at = Cursor.Position;
+        bool taken = Input.PenDriver.MoveCursor(at.X, at.Y, mapping.VirtualScreen);
+        Thread.Sleep(50);
+        var after = Cursor.Position;
+        Console.WriteLine(taken && after == at
+            ? $"ok   SendInput: a move to the cursor's own pixel ({at.X}, {at.Y}) was taken and left it there"
+            : $"FAIL SendInput: taken {taken}, the cursor went from ({at.X}, {at.Y}) to ({after.X}, {after.Y})");
+
+        // Runs on the reader thread after the driver's own handler (it subscribed first), so the move for this report
+        // has been sent: the cursor is on this report's point, or still on the last one's if Windows hasn't moved it yet.
+        int inRange = 0, onTarget = 0, tips = 0, lower = 0, upper = 0;
+        PenSample last = default;
+        (int X, int Y)? before = null;
+        void Check(PenSample s)
+        {
+            if (s.Tip && !last.Tip) tips++;
+            if (s.LowerButton && !last.LowerButton) lower++;
+            if (s.UpperButton && !last.UpperButton) upper++;
+            last = s;
+            if (!s.InRange) { before = null; return; }
+            var want = Input.PenDriver.ToScreen(mapping, t.MaxX, t.MaxY, s.X, s.Y);
+            var now = Cursor.Position;
+            inRange++;
+            if ((now.X, now.Y) == want || (now.X, now.Y) == before) onTarget++;
+            before = want;
+        }
+        using (var pen = new Input.PenDriver(t) { Mapping = mapping })
+        {
+            t.Pen += Check;
+            Console.WriteLine($"For {seconds} s the pen moves the cursor: the tablet is {mapping.Target} " +
+                              $"(desktop {mapping.VirtualScreen}), proportions {(mapping.KeepProportions ? "kept" : "stretched")}, " +
+                              $"buttons {mapping.LowerButton} / {mapping.UpperButton}.");
+            try { Thread.Sleep(TimeSpan.FromSeconds(seconds)); }
+            finally { t.Pen -= Check; }
+        }
+        Console.WriteLine($"Done, the pen is left alone again. Cursor on the pen's point in {onTarget} of {inRange} reports " +
+                          $"with the pen in range; {tips} touches, lower button {lower}×, upper button {upper}×.");
+        return 0;
+    }
+
+    /// <summary>Offline checks: a pen report decoded, and tablet points mapped to screen pixels and SendInput coordinates.</summary>
+    private static int TabletTest()
+    {
+        int failed = 0;
+        void Check(string what, bool ok, string detail = "")
+        {
+            Console.WriteLine($"{(ok ? "ok  " : "FAIL")} {what}{(detail.Length > 0 ? ": " + detail : "")}");
+            if (!ok) failed++;
+        }
+
+        // 0x10: in range + tip + upper button, X 15200 (0x003B60), Y 9500 (0x00251C), pressure 2048, distance 7.
+        var report = new byte[192];
+        report[0] = 0x10; report[1] = 0x20 | 0x01 | 0x04;
+        report[2] = 0x60; report[3] = 0x3B; report[5] = 0x1C; report[6] = 0x25;
+        report[8] = 0x00; report[9] = 0x08; report[16] = 7;
+        var s = WacomIntuos.ParsePen(report);
+        Check("pen report", s == new PenSample(true, true, false, true, 15200, 9500, 2048, 7), s.ToString());
+
+        const int maxX = 15200, maxY = 9500;
+        var screen = new Rectangle(0, 0, 2560, 1440);
+        var desktop = new Rectangle(-1920, 0, 1920 + 2560, 1440);
+        Input.PenMapping Map(Rectangle target, bool keep = false, bool left = false) =>
+            new(target, desktop, keep, left, Input.PenButtonAction.RightClick, Input.PenButtonAction.MiddleClick);
+        (int, int) At(Input.PenMapping m, int x, int y) => Input.PenDriver.ToScreen(m, maxX, maxY, x, y);
+
+        Check("top left corner", At(Map(screen), 0, 0) == (0, 0), At(Map(screen), 0, 0).ToString());
+        Check("bottom right corner", At(Map(screen), maxX, maxY) == (2559, 1439), At(Map(screen), maxX, maxY).ToString());
+        Check("middle", At(Map(screen), maxX / 2, maxY / 2) == (1280, 720), At(Map(screen), maxX / 2, maxY / 2).ToString());
+        Check("past the edge stays on the screen", At(Map(screen), maxX + 500, -300) == (2559, 0), At(Map(screen), maxX + 500, -300).ToString());
+        var left = new Rectangle(-1920, 0, 1920, 1080);
+        Check("screen left of the main one", At(Map(left), 0, 0) == (-1920, 0) && At(Map(left), maxX, maxY) == (-1, 1079),
+            $"{At(Map(left), 0, 0)} {At(Map(left), maxX, maxY)}");
+        // 16:9 screen on the 16:10 tablet: the full width, and 8550 of the 9500 points of height (475 left out above and below).
+        var keep = Map(screen, keep: true);
+        Check("proportions: band above unused", At(keep, 0, 475) == (0, 0) && At(keep, 0, 300) == (0, 0), $"{At(keep, 0, 475)} {At(keep, 0, 300)}");
+        Check("proportions: band below unused", At(keep, maxX, 9025) == (2559, 1439), At(keep, maxX, 9025).ToString());
+        Check("proportions: middle stays the middle", At(keep, maxX / 2, maxY / 2) == (1280, 720), At(keep, maxX / 2, maxY / 2).ToString());
+        // An upright screen (1080 x 1920) is narrower than the tablet: the middle part of its width is used.
+        var upright = Map(new Rectangle(0, 0, 1080, 1920), keep: true);
+        int used = (int)Math.Round(maxY * 1080.0 / 1920);
+        Check("proportions, upright screen: sides unused", At(upright, (maxX - used) / 2, 0) == (0, 0) && At(upright, (maxX + used) / 2 + 1, maxY) == (1079, 1919),
+            $"{At(upright, (maxX - used) / 2, 0)} {At(upright, (maxX + used) / 2 + 1, maxY)}");
+        Check("left-handed: turned around", At(Map(screen, left: true), 0, 0) == (2559, 1439) && At(Map(screen, left: true), maxX, maxY) == (0, 0),
+            $"{At(Map(screen, left: true), 0, 0)} {At(Map(screen, left: true), maxX, maxY)}");
+
+        // SendInput's absolute coordinates: Windows turns them back into pixel = n * width / 65536, rounded down.
+        bool roundTrip = true;
+        foreach (int width in new[] { 1, 640, 1920, 2560, 4480, 7680, 11520 })
+            for (int p = 0; p < width; p += Math.Max(1, width / 97))
+            {
+                int n = Input.PenDriver.Normalize(p - 1920, -1920, width);
+                if (n is < 0 or > 65535 || (int)((long)n * width / 65536) != p) { roundTrip = false; Console.WriteLine($"   width {width} pixel {p} -> {n}"); }
+            }
+        int lastPixel = Input.PenDriver.Normalize(4479 - 1920, -1920, 4480);
+        Check("SendInput coordinates land on the pixel meant", roundTrip && (int)((long)lastPixel * 4480 / 65536) == 4479);
+
+        Console.WriteLine(failed == 0 ? "All tablet checks passed." : $"{failed} tablet check(s) failed.");
+        return failed == 0 ? 0 : 1;
+    }
+
     private static RazerHuntsmanElite Keyboard(DeviceManager m) =>
         m.Get<RazerHuntsmanElite>() is { Connected: true } k ? k : throw new InvalidOperationException("Keyboard not available: " + m.Get<RazerHuntsmanElite>()?.Problem);
 
@@ -587,6 +772,10 @@ internal static class Cli
                                    $"button response {s.DebounceMs} ms, angle snapping {s.AngleSnapping}, lift-off {(s.LiftOffHigh ? "high" : "low")}, " +
                                    $"sleep {(s.SleepMinutes == 0 ? "never" : s.SleepMinutes + " min")}, low-battery warning {s.LowBatteryWarning}%";
                         });
+                        break;
+                    case WacomIntuos t:
+                        Section("tablet", () => $"{t.Model}, active area {t.AreaText} ({t.MaxX} x {t.MaxY}), data mode {t.DataMode?.ToString() ?? "unknown"}, " +
+                                                $"Wacom's driver {(WacomIntuos.WacomDriverInstalled ? "installed" : "not installed")}");
                         break;
                     case RazerHuntsmanElite k:
                         Section("brightness", () => k.GetBrightness() + "%");

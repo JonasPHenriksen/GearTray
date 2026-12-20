@@ -37,6 +37,7 @@ public sealed class SettingsForm : Form
             new KeyboardTab(this, tray),
             new HeadsetTab(this, tray),
             new ControllerTab(this, tray),
+            new TabletTab(this, tray),
             new ProgramsTab(this, tray),
             new InsightsTab(this, tray),
             _general,
