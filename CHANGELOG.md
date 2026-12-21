@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.24.0 (2026-12-21)
+
+- **`--status`.** Asks the running GearTray what it knows right now and shows
+  it: each device and whether it's connected (or why it can't be used), the
+  last battery readings, Xbox controllers, the CPU temperature, game mode, the
+  game and program profile, and whether GearTray's tablet driver is on.
+  `--status json` gives the same as JSON for scripts and agents. GearTray
+  builds it from what it already has, so asking reads no device, and it works
+  from any command line, also without admin rights: the request carries
+  nothing, and GearTray writes the answer only into its own folder
+  (`status.json` next to its settings).
+
 ## 0.23.0 (2026-12-21)
 
 GearTray builds as one exe with .NET included, and settings move as a file.

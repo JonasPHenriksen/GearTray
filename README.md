@@ -354,6 +354,9 @@ it to get them. GearTray:
   from programs without them, and GearTray doesn't let it through. A settings
   file can hold macros, which GearTray types with admin rights, so import only
   files you exported yourself;
+- lets programs without admin rights ask it for two things only: to show its
+  window, and to write `status.json` into its own folder (`--status`). Neither
+  request carries a path or any data;
 - doesn't act on keys sent by programs without admin rights (Windows marks
   them): they don't start key or text macros, aren't remapped and aren't
   recorded into a macro, since what GearTray types in answer would reach
@@ -439,6 +442,8 @@ whole test run).
                                      user told
 --install-startup / --uninstall-startup
 --uninstall                          remove GearTray (what Installed apps runs)
+--status [json]                      what the running GearTray knows now: devices, batteries, CPU temperature, game mode,
+                                     program profile, tablet driver (json: for scripts and agents); no admin rights needed
 --export-settings FILE               the running GearTray writes its settings to FILE, as Export settings does (with none
                                      running, the installed GearTray's saved settings are copied)
 --import-settings FILE               the running GearTray takes FILE's settings and restarts with them, as Import settings
@@ -471,8 +476,13 @@ real history refuse while GearTray runs, since it would write over their
 change or into the same files. `--history-sample DIR` writes only into a new
 or empty folder, or one holding an earlier sample (it leaves
 `geartray-sample.txt` there). `--startup-check` needs admin rights and says so.
-`--export-settings` and `--import-settings` ask the running GearTray, so
-scripts and tests can move settings without operating its window. The
+`--status` asks the running GearTray to write `status.json` next to its
+settings, then shows it. GearTray builds it from what it already has (the
+last battery readings, the device list, the last PC sample), so asking reads
+no device, and any command line may ask: the request carries nothing, and
+GearTray only writes into its own folder. `--export-settings` and
+`--import-settings` ask the running GearTray too, so scripts and tests can
+move settings without operating its window. The
 installed GearTray has admin rights, so they need a command line with admin
 rights too, and say so otherwise. An import is checked before it is handed
 over: a file that isn't GearTray's settings is refused and nothing restarts.

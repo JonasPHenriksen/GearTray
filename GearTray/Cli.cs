@@ -25,6 +25,8 @@ namespace GearTray;
 ///   --tablet-test                             offline checks of the pen report and the tablet-to-screen mapping
 ///   --tablet-drive [SECONDS]                  the pen moves the cursor for a while, as the tray has it (saved settings)
 ///   --install-startup / --uninstall-startup   (must run elevated)
+///   --status [json]                           what the running GearTray knows now: devices, batteries, CPU temperature, game
+///                                             mode (json: status.json as it is); needs no admin rights
 ///   --export-settings FILE                    the running GearTray writes its settings to FILE (Export settings); without
 ///                                             one running, the installed GearTray's saved settings are copied
 ///   --import-settings FILE                    the running GearTray takes FILE's settings and restarts (Import settings);
@@ -49,7 +51,7 @@ internal static class Cli
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
          "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive",
-         "--export-settings", "--import-settings"];
+         "--export-settings", "--import-settings", "--status"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -311,6 +313,8 @@ internal static class Cli
                 case "--import-settings":
                     if (rest.Count < 2) return Usage(cmd);
                     return SettingsFile(cmd == "--import-settings", Path.GetFullPath(rest[1]));
+                case "--status":
+                    return Status(json: rest.Count > 1 && rest[1].Equals("json", StringComparison.OrdinalIgnoreCase));
                 case "--settings-test":
                 {
                     // A broken settings file: set aside (not overwritten), the last start's copy used, the user told.
@@ -646,6 +650,77 @@ internal static class Cli
             t.BatteryChanged -= OnBattery;
         }
         lock (gate) Console.WriteLine($"{reports} pen reports ({reports / Math.Max(1, seconds)} a second), {tipDowns} touches; battery {Fmt(t.ReadBattery())}");
+        return 0;
+    }
+
+    /// <summary>
+    /// --status: the running GearTray writes status.json into its own folder (any program may ask, and read it), then
+    /// this shows it. json: the file as it is, for scripts and agents.
+    /// </summary>
+    private static int Status(bool json)
+    {
+        var requested = DateTime.Now;
+        int answer = UI.DeviceChangeWindow.RequestStatus(out int pid);
+        string? file = answer switch
+        {
+            UI.DeviceChangeWindow.StatusInDataFolder => Path.Combine(Elevation.DataDir, "status.json"),
+            UI.DeviceChangeWindow.StatusInUserFolder => Path.Combine(Log.UserDirectory, "status.json"),
+            _ => null,
+        };
+        if (file is null)
+        {
+            Console.WriteLine(answer switch
+            {
+                UI.DeviceChangeWindow.NotRunning => "GearTray isn't running.",
+                UI.DeviceChangeWindow.NoAnswer => $"The running GearTray (process {pid}) didn't answer within 10 s.",
+                UI.DeviceChangeWindow.FileProblem => $"The running GearTray (process {pid}) couldn't write status.json; its log says why.",
+                UI.DeviceChangeWindow.Refused => $"Windows kept the request from the running GearTray (process {pid}): it has admin rights " +
+                                                 "and is older than --status, which it lets through from any command line.",
+                _ => $"The running GearTray (process {pid}) answered {answer}: an older version without --status?",
+            });
+            return 1;
+        }
+        string text = File.ReadAllText(file);
+        var report = System.Text.Json.JsonSerializer.Deserialize<StatusReport>(text)
+                     ?? throw new InvalidDataException("status.json is empty");
+        if (report.Written < requested.AddSeconds(-2))
+        {
+            Console.WriteLine($"{file} is from {report.Written:HH:mm:ss}, not from this request.");
+            return 1;
+        }
+        if (json)
+        {
+            // As GearTray wrote it, every field kept, but with "+" and "°" as they are rather than \u escapes.
+            Console.WriteLine(System.Text.Json.Nodes.JsonNode.Parse(text)!.ToJsonString(new System.Text.Json.JsonSerializerOptions
+                { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+            return 0;
+        }
+
+        Console.WriteLine($"GearTray {report.Version}, process {report.Process}, {(report.Admin ? "with" : "without")} admin rights, " +
+                          $"running since {report.Started:yyyy-MM-dd HH:mm:ss}");
+        Console.WriteLine($"Settings: {report.SettingsFile}");
+        foreach (var d in report.Devices)
+        {
+            var parts = new List<string>();
+            if (d.Connected)
+            {
+                // "ROG Harpe … (via Omni receiver)" after the name says "(via Omni receiver)".
+                string detail = d.Detail ?? "";
+                if (detail.StartsWith(d.Name, StringComparison.Ordinal)) detail = detail[d.Name.Length..].Trim();
+                parts.Add(detail.Length == 0 ? "connected"
+                    : detail.StartsWith('(') && detail.EndsWith(')') ? $"connected {detail}" : $"connected ({detail})");
+            }
+            else parts.Add("not connected");
+            if (d.Problem is { Length: > 0 } problem) parts.Add(problem);
+            if (d.BatteryPercent is int pct) parts.Add($"battery {pct}%{(d.Charging == true ? " charging" : "")}");
+            if (d.Note is { Length: > 0 } note) parts.Add(note);
+            Console.WriteLine($"  {d.Kind,-10}  {d.Name}: {string.Join(", ", parts)}");
+        }
+        Console.WriteLine($"CPU temperature: {(report.CpuTemperature is int t ? $"{t} °C" : $"not known ({report.CpuTemperatureStatus})")}");
+        Console.WriteLine($"Game mode {(report.GameMode ? "on" : "off")}; game running: {report.Game ?? "none"}; program profile: {report.ProgramProfile ?? "none"}");
+        Console.WriteLine(report.PenDrivesCursor
+            ? "Tablet driver: on (the pen moves the cursor whenever the tablet is connected)"
+            : "Tablet driver: off (turned off on the Tablet tab, or Wacom's driver is installed)");
         return 0;
     }
 

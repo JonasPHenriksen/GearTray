@@ -128,6 +128,7 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     private const int WM_SHOW_SETTINGS = 0x8000 + 0x47; // WM_APP + 0x47
     private const int WM_EXIT = 0x8000 + 0x48;          // from an (elevated) installer replacing the exe
     private const int WM_COPYDATA = 0x004A;             // a command with an argument, from the command line
+    private const int WM_WRITE_STATUS = 0x8000 + 0x49;  // --status: write status.json (any program may ask)
     private static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
     private readonly Action _onChange, _onShow, _onExit;
     private readonly Action<bool> _onDisplay;
@@ -135,10 +136,14 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     private readonly Func<int, string, int>? _onCommand;
     private readonly IntPtr _powerNotify;
 
-    /// <summary>Commands the command line sends the running GearTray (--export-settings, --import-settings).</summary>
-    public const int CommandExportSettings = 1, CommandImportSettings = 2;
+    /// <summary>Commands the command line sends the running GearTray (--export-settings, --import-settings, --status).</summary>
+    public const int CommandExportSettings = 1, CommandImportSettings = 2, CommandWriteStatus = 3;
     /// <summary>What the running GearTray answers; below zero, what SendCommand found before it could ask.</summary>
     public const int Done = 1, FileProblem = 2, NotSettings = 3, UnknownCommand = 4, NotRunning = -1, Refused = -2, NoAnswer = -3;
+    /// <summary>The answer to --status: where status.json was written (the folder of the settings GearTray runs with).</summary>
+    public const int StatusInDataFolder = 5, StatusInUserFolder = 6;
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeoutPlain(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeoutMs, out IntPtr result);
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
@@ -190,8 +195,10 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
         // Let a non-elevated second launch reach this (possibly elevated) window. WM_EXIT stays blocked for
         // non-elevated senders: only an installer running as administrator may close an elevated GearTray. So does
         // WM_COPYDATA: an imported settings file can hold macros an elevated GearTray types, so only a command line
-        // with admin rights may hand it one.
+        // with admin rights may hand it one. WM_WRITE_STATUS is let through like WM_SHOW_SETTINGS: it carries nothing,
+        // and only has GearTray write status.json into its own folder, which every program may read.
         ChangeWindowMessageFilterEx(Handle, WM_SHOW_SETTINGS, 1 /* MSGFLT_ALLOW */, IntPtr.Zero);
+        ChangeWindowMessageFilterEx(Handle, WM_WRITE_STATUS, 1 /* MSGFLT_ALLOW */, IntPtr.Zero);
         // Explorer (not elevated) announces a restarted taskbar with "TaskbarCreated"; Windows keeps that from an
         // elevated GearTray unless it's let through, and the tray icon would then stay gone until GearTray restarts.
         // Let through for this window and for the tray icon's own (process-wide; that window belongs to WinForms).
@@ -211,6 +218,12 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
             string arg = cds->lpData != IntPtr.Zero && cds->cbData > 0 ? new string((char*)cds->lpData, 0, cds->cbData / 2) : "";
             try { m.Result = _onCommand?.Invoke((int)cds->dwData, arg) ?? UnknownCommand; }
             catch (Exception ex) { Log.Error("Command from the command line", ex); m.Result = FileProblem; }
+            return;
+        }
+        else if (m.Msg == WM_WRITE_STATUS)
+        {
+            try { m.Result = _onCommand?.Invoke(CommandWriteStatus, "") ?? UnknownCommand; }
+            catch (Exception ex) { Log.Error("Status for the command line", ex); m.Result = FileProblem; }
             return;
         }
         else if ((uint)m.Msg == WM_TASKBARCREATED && WM_TASKBARCREATED != 0) TaskbarCreated?.Invoke();
@@ -250,6 +263,22 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
                 return System.Runtime.InteropServices.Marshal.GetLastWin32Error() == 5 /* access denied */ ? Refused : NoAnswer;
             return (int)result;
         }
+    }
+
+    /// <summary>
+    /// --status: ask the running GearTray to write status.json, and wait for it (StatusInDataFolder or
+    /// StatusInUserFolder says where), or NotRunning, NoAnswer, or what an older GearTray answers (0).
+    /// </summary>
+    public static int RequestStatus(out int pid)
+    {
+        pid = 0;
+        var h = FindWindowW(null, Caption);
+        if (h == IntPtr.Zero) return NotRunning;
+        GetWindowThreadProcessId(h, out uint p);
+        pid = (int)p;
+        if (SendMessageTimeoutPlain(h, WM_WRITE_STATUS, IntPtr.Zero, IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, 10_000, out IntPtr result) == IntPtr.Zero)
+            return System.Runtime.InteropServices.Marshal.GetLastWin32Error() == 5 ? Refused : NoAnswer;
+        return (int)result;
     }
 
     /// <summary>

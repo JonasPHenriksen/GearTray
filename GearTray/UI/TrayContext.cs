@@ -1182,9 +1182,62 @@ public sealed class TrayContext : ApplicationContext
                 Log.Info($"Settings to import from {path} (from the command line)");
                 RestartWithSettings(imported);
                 return DeviceChangeWindow.Done;
+            case DeviceChangeWindow.CommandWriteStatus:
+                try
+                {
+                    SafeFile.Write(StatusFile, System.Text.Json.JsonSerializer.Serialize(Status(), StatusJson));
+                    return Log.Directory == Elevation.DataDir ? DeviceChangeWindow.StatusInDataFolder : DeviceChangeWindow.StatusInUserFolder;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Log.Warn("status.json: " + ex.Message);
+                    return DeviceChangeWindow.FileProblem;
+                }
             default:
                 return DeviceChangeWindow.UnknownCommand;
         }
+    }
+
+    /// <summary>
+    /// --status writes here: next to the settings, in GearTray's own folder (only it writes there, every program may
+    /// read it). A fixed place, so a command line without admin rights can ask for it without naming a path.
+    /// </summary>
+    public static string StatusFile => Path.Combine(Log.Directory, "status.json");
+    private static readonly System.Text.Json.JsonSerializerOptions StatusJson = new() { WriteIndented = true };
+
+    /// <summary>What GearTray knows right now, from what it already has: nothing here reads a device.</summary>
+    private StatusReport Status()
+    {
+        var devices = new List<StatusDevice>();
+        foreach (var d in Devices.Devices)
+        {
+            BatteryInfo? battery = d switch
+            {
+                RogOmniMouse => _mouseBattery,
+                ArctisNovaProWireless => HeadsetBattery,
+                WacomIntuos => _tabletBattery,
+                _ => null,
+            };
+            string? note = d switch
+            {
+                RogOmniMouse when _mouseAsleep => "asleep: the battery is the last reading",
+                ArctisNovaProWireless when _headset?.SpareBatteryPercent is int spare => $"spare battery {spare}%",
+                _ => null,
+            };
+            devices.Add(d.Connected
+                ? new StatusDevice(d.Name, d.Kind.ToString(), true, d.Detail, d.Problem, battery?.Percent, battery?.Charging, note)
+                : new StatusDevice(d.Name, d.Kind.ToString(), false, null, d.Problem, null, null, null));
+        }
+        foreach (var (slot, battery) in _controllers)
+        {
+            bool wireless = battery is { Wireless: true };
+            devices.Add(new StatusDevice(ControllerName(slot), "Controller", true, wireless ? "wireless" : "by cable", null,
+                wireless ? battery!.ApproxPercent : null, null, wireless ? "Windows reports four battery steps, so the percentage is approximate" : null));
+        }
+        using var me = System.Diagnostics.Process.GetCurrentProcess();
+        return new StatusReport(
+            Application.ProductVersion, me.Id, Elevation.IsAdmin, me.StartTime, DateTime.Now, SettingsStore.FilePath, devices,
+            Sampler.Latest?.Stats?.CpuTemp, CpuTemperature.Status, GameModeActive, CurrentGame, ActiveProfile?.Name, PenActive);
     }
 
     private AppSettings? _importOnExit;
