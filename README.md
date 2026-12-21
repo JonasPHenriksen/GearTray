@@ -349,9 +349,11 @@ it to get them. GearTray:
   `.csproj`): the logon task hands it your environment variables, and these two
   could have loaded other code into it;
 - takes imported settings only from a file you pick in its own window
-  (General tab, Import settings), after asking. A settings file can hold
-  macros, which GearTray types with admin rights, so import only files you
-  exported yourself;
+  (General tab, Import settings), after asking, or from `--import-settings`
+  on a command line that has admin rights too: Windows keeps that message
+  from programs without them, and GearTray doesn't let it through. A settings
+  file can hold macros, which GearTray types with admin rights, so import only
+  files you exported yourself;
 - doesn't act on keys sent by programs without admin rights (Windows marks
   them): they don't start key or text macros, aren't remapped and aren't
   recorded into a macro, since what GearTray types in answer would reach
@@ -437,6 +439,10 @@ whole test run).
                                      user told
 --install-startup / --uninstall-startup
 --uninstall                          remove GearTray (what Installed apps runs)
+--export-settings FILE               the running GearTray writes its settings to FILE, as Export settings does (with none
+                                     running, the installed GearTray's saved settings are copied)
+--import-settings FILE               the running GearTray takes FILE's settings and restarts with them, as Import settings
+                                     does; this waits for the new GearTray
 --open-test PATH                     open PATH through the desktop's Explorer, as the Open buttons do with admin rights
 --write-icon FILE.ico [PREVIEW.png]  write the app icon (and a sheet of all its sizes) from the logo drawing
 --theme-preview FILE.png             a sample window and menu in the light and the dark look, captured from the screen
@@ -465,6 +471,11 @@ real history refuse while GearTray runs, since it would write over their
 change or into the same files. `--history-sample DIR` writes only into a new
 or empty folder, or one holding an earlier sample (it leaves
 `geartray-sample.txt` there). `--startup-check` needs admin rights and says so.
+`--export-settings` and `--import-settings` ask the running GearTray, so
+scripts and tests can move settings without operating its window. The
+installed GearTray has admin rights, so they need a command line with admin
+rights too, and say so otherwise. An import is checked before it is handed
+over: a file that isn't GearTray's settings is refused and nothing restarts.
 `--kb-keys-test`, `--kb-frame-test` and `--kb-exit-test` put the saved
 keyboard look back afterwards, and `--mouse-button-test` what the wheel click
 did before. `--tablet` and `--tablet-drive` switch the tablet to the reports

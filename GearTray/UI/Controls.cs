@@ -127,11 +127,23 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     private const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
     private const int WM_SHOW_SETTINGS = 0x8000 + 0x47; // WM_APP + 0x47
     private const int WM_EXIT = 0x8000 + 0x48;          // from an (elevated) installer replacing the exe
+    private const int WM_COPYDATA = 0x004A;             // a command with an argument, from the command line
     private static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
     private readonly Action _onChange, _onShow, _onExit;
     private readonly Action<bool> _onDisplay;
     private readonly Action<bool>? _onSessionEnd;
+    private readonly Func<int, string, int>? _onCommand;
     private readonly IntPtr _powerNotify;
+
+    /// <summary>Commands the command line sends the running GearTray (--export-settings, --import-settings).</summary>
+    public const int CommandExportSettings = 1, CommandImportSettings = 2;
+    /// <summary>What the running GearTray answers; below zero, what SendCommand found before it could ask.</summary>
+    public const int Done = 1, FileProblem = 2, NotSettings = 3, UnknownCommand = 4, NotRunning = -1, Refused = -2, NoAnswer = -3;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr w, ref COPYDATASTRUCT l, uint flags, uint timeoutMs, out IntPtr result);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
@@ -161,16 +173,24 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     /// Windows is about to shut down, restart or sign out: called with false when it asks (it may still be cancelled),
     /// then with true when it's certain. Windows ends the process soon after, without a normal exit.
     /// </param>
-    public DeviceChangeWindow(Action onChange, Action onShow, Action<bool> onDisplay, Action onExit, Action<bool>? onSessionEnd = null)
+    /// <param name="onCommand">
+    /// A command from the command line (CommandExportSettings, CommandImportSettings) with its argument; returns the
+    /// answer (Done, FileProblem, NotSettings, UnknownCommand). Runs on this window's thread, the UI thread.
+    /// </param>
+    public DeviceChangeWindow(Action onChange, Action onShow, Action<bool> onDisplay, Action onExit, Action<bool>? onSessionEnd = null,
+                              Func<int, string, int>? onCommand = null)
     {
         _onChange = onChange;
         _onShow = onShow;
         _onDisplay = onDisplay;
         _onExit = onExit;
         _onSessionEnd = onSessionEnd;
+        _onCommand = onCommand;
         CreateHandle(new CreateParams { Caption = Caption });
         // Let a non-elevated second launch reach this (possibly elevated) window. WM_EXIT stays blocked for
-        // non-elevated senders: only an installer running as administrator may close an elevated GearTray.
+        // non-elevated senders: only an installer running as administrator may close an elevated GearTray. So does
+        // WM_COPYDATA: an imported settings file can hold macros an elevated GearTray types, so only a command line
+        // with admin rights may hand it one.
         ChangeWindowMessageFilterEx(Handle, WM_SHOW_SETTINGS, 1 /* MSGFLT_ALLOW */, IntPtr.Zero);
         // Explorer (not elevated) announces a restarted taskbar with "TaskbarCreated"; Windows keeps that from an
         // elevated GearTray unless it's let through, and the tray icon would then stay gone until GearTray restarts.
@@ -185,6 +205,14 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
         if (m.Msg == WM_DEVICECHANGE) _onChange();
         else if (m.Msg == WM_SHOW_SETTINGS) _onShow();
         else if (m.Msg == WM_EXIT) _onExit();
+        else if (m.Msg == WM_COPYDATA && m.LParam != IntPtr.Zero)
+        {
+            var cds = (COPYDATASTRUCT*)m.LParam;
+            string arg = cds->lpData != IntPtr.Zero && cds->cbData > 0 ? new string((char*)cds->lpData, 0, cds->cbData / 2) : "";
+            try { m.Result = _onCommand?.Invoke((int)cds->dwData, arg) ?? UnknownCommand; }
+            catch (Exception ex) { Log.Error("Command from the command line", ex); m.Result = FileProblem; }
+            return;
+        }
         else if ((uint)m.Msg == WM_TASKBARCREATED && WM_TASKBARCREATED != 0) TaskbarCreated?.Invoke();
         else if (m.Msg == WM_QUERYENDSESSION) _onSessionEnd?.Invoke(false);           // DefWindowProc answers "yes, go ahead"
         else if (m.Msg == WM_ENDSESSION && m.WParam != IntPtr.Zero) _onSessionEnd?.Invoke(true);
@@ -202,6 +230,26 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     {
         var h = FindWindowW(null, Caption);
         return h != IntPtr.Zero && PostMessageW(h, WM_SHOW_SETTINGS, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// Hand the running GearTray a command and wait for its answer (Done, FileProblem, NotSettings, UnknownCommand), or
+    /// NotRunning, Refused (Windows kept it away: GearTray has admin rights and this process doesn't) or NoAnswer.
+    /// </summary>
+    public static unsafe int SendCommand(int command, string arg, out int pid)
+    {
+        pid = 0;
+        var h = FindWindowW(null, Caption);
+        if (h == IntPtr.Zero) return NotRunning;
+        GetWindowThreadProcessId(h, out uint p);
+        pid = (int)p;
+        fixed (char* text = arg)
+        {
+            var cds = new COPYDATASTRUCT { dwData = command, cbData = arg.Length * 2, lpData = (IntPtr)text };
+            if (SendMessageTimeoutW(h, WM_COPYDATA, IntPtr.Zero, ref cds, 0x0002 /* SMTO_ABORTIFHUNG */, 30_000, out IntPtr result) == IntPtr.Zero)
+                return System.Runtime.InteropServices.Marshal.GetLastWin32Error() == 5 /* access denied */ ? Refused : NoAnswer;
+            return (int)result;
+        }
     }
 
     /// <summary>

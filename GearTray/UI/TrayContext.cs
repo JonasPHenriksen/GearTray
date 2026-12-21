@@ -135,7 +135,7 @@ public sealed class TrayContext : ApplicationContext
                 _rescanTimer.Stop();
                 _rescanTimer.Start();
                 if (Settings.Controller.LightCustom) { _lightTimer.Stop(); _lightTimer.Start(); }
-            }, ShowSettings, OnDisplayState, () => { Log.Info("Exiting for an update"); ExitThread(); }, OnSessionEnd);
+            }, ShowSettings, OnDisplayState, () => { Log.Info("Exiting for an update"); ExitThread(); }, OnSessionEnd, OnCommand);
             _deviceWatcher.TaskbarCreated += () =>
             {
                 // WinForms adds its icon back on the same message (let through above); doing it here too makes sure.
@@ -1143,6 +1143,48 @@ public sealed class TrayContext : ApplicationContext
     public void SaveSettingsIfPending()
     {
         if (_saveTimer.Enabled) SaveSettings();
+    }
+
+    /// <summary>
+    /// --export-settings and --import-settings from the command line: what the General tab's buttons do, without the
+    /// window (for scripts and tests). Windows only lets a command line with the same rights or more reach this.
+    /// </summary>
+    private int OnCommand(int command, string path)
+    {
+        switch (command)
+        {
+            case DeviceChangeWindow.CommandExportSettings:
+                try
+                {
+                    SaveSettingsIfPending();
+                    SettingsStore.Export(Settings, path);
+                    Log.Info($"Settings exported to {path} (from the command line)");
+                    return DeviceChangeWindow.Done;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    Log.Warn($"Settings export to {path} (from the command line): {ex.Message}");
+                    return DeviceChangeWindow.FileProblem;
+                }
+            case DeviceChangeWindow.CommandImportSettings:
+                AppSettings imported;
+                try { imported = SettingsStore.Import<AppSettings>(path); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    Log.Warn($"Settings import from {path} (from the command line): {ex.Message}");
+                    return DeviceChangeWindow.FileProblem;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException)
+                {
+                    Log.Warn($"Settings import from {path} (from the command line): it isn't a GearTray settings file");
+                    return DeviceChangeWindow.NotSettings;
+                }
+                Log.Info($"Settings to import from {path} (from the command line)");
+                RestartWithSettings(imported);
+                return DeviceChangeWindow.Done;
+            default:
+                return DeviceChangeWindow.UnknownCommand;
+        }
     }
 
     private AppSettings? _importOnExit;

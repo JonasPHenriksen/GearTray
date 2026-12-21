@@ -25,7 +25,11 @@ namespace GearTray;
 ///   --tablet-test                             offline checks of the pen report and the tablet-to-screen mapping
 ///   --tablet-drive [SECONDS]                  the pen moves the cursor for a while, as the tray has it (saved settings)
 ///   --install-startup / --uninstall-startup   (must run elevated)
-///   --open-test PATH                          open PATH through the desktop's Explorer, as the Open buttons do with admin rights
+///   --export-settings FILE                    the running GearTray writes its settings to FILE (Export settings); without
+///                                             one running, the installed GearTray's saved settings are copied
+///   --import-settings FILE                    the running GearTray takes FILE's settings and restarts (Import settings);
+///                                             with an elevated GearTray, only from an elevated command line
+///   --open-test PATH                         open PATH through the desktop's Explorer, as the Open buttons do with admin rights
 ///   --write-icon FILE.ico [PREVIEW.png]       write GearTray.ico (and a preview sheet) from the logo drawing
 ///   --theme-preview FILE.png                  sample window in the light and the dark look, captured from the screen
 ///   --weather PLACE                           look a place up and print its weather now (Open-Meteo)
@@ -44,7 +48,8 @@ internal static class Cli
          "--mouse-button-test", "--kb-keys-test", "--kb-exit-test", "--screen-data", "--screen-speed", "--fps-test", "--fps-watch", "--cpu-temp", "--xbox", "--xbox-light", "--xbox-light-test",
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
-         "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive"];
+         "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive",
+         "--export-settings", "--import-settings"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -302,6 +307,10 @@ internal static class Cli
                 }
                 case "--recovery-test":
                     return RecoveryTest();
+                case "--export-settings":
+                case "--import-settings":
+                    if (rest.Count < 2) return Usage(cmd);
+                    return SettingsFile(cmd == "--import-settings", Path.GetFullPath(rest[1]));
                 case "--settings-test":
                 {
                     // A broken settings file: set aside (not overwritten), the last start's copy used, the user told.
@@ -638,6 +647,84 @@ internal static class Cli
         }
         lock (gate) Console.WriteLine($"{reports} pen reports ({reports / Math.Max(1, seconds)} a second), {tipDowns} touches; battery {Fmt(t.ReadBattery())}");
         return 0;
+    }
+
+    /// <summary>
+    /// --export-settings / --import-settings: the running GearTray does what its Export and Import buttons do, so scripts
+    /// and tests needn't operate its window. An import is checked here first (to say exactly what's wrong), then by
+    /// GearTray, which restarts with it; this waits for the new GearTray and says so.
+    /// </summary>
+    private static int SettingsFile(bool import, string path)
+    {
+        string name = Path.GetFileName(path);
+        if (import)
+        {
+            try { SettingsStore.Import<AppSettings>(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.WriteLine($"{name} can't be read: {ex.Message}");
+                return 1;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException)
+            {
+                Console.WriteLine($"{name} isn't a GearTray settings file.");
+                return 1;
+            }
+        }
+        int answer = UI.DeviceChangeWindow.SendCommand(
+            import ? UI.DeviceChangeWindow.CommandImportSettings : UI.DeviceChangeWindow.CommandExportSettings, path, out int pid);
+        switch (answer)
+        {
+            case UI.DeviceChangeWindow.NotRunning when !import:
+            {
+                // Nothing running to ask: the saved settings as they are, the installed GearTray's if there are any.
+                string installed = Path.Combine(Elevation.DataDir, "settings.json");
+                string saved = File.Exists(installed) ? installed : SettingsStore.FilePath;
+                if (!File.Exists(saved)) { Console.WriteLine("GearTray isn't running and has no saved settings."); return 1; }
+                SettingsStore.Export(SettingsStore.Import<AppSettings>(saved), path);
+                Console.WriteLine($"GearTray isn't running: its saved settings ({saved}) are copied to {path}.");
+                return 0;
+            }
+            case UI.DeviceChangeWindow.NotRunning:
+                Console.WriteLine("GearTray isn't running: start it, then import.");
+                return 1;
+            case UI.DeviceChangeWindow.Refused:
+                Console.WriteLine("The running GearTray has admin rights, so it only takes this from a command line with admin rights (run it as administrator).");
+                return 1;
+            case UI.DeviceChangeWindow.NoAnswer:
+                Console.WriteLine("The running GearTray didn't answer within 30 s.");
+                return 1;
+            case UI.DeviceChangeWindow.FileProblem:
+                Console.WriteLine($"GearTray couldn't {(import ? "read" : "write")} {path}; its log says why.");
+                return 1;
+            case UI.DeviceChangeWindow.NotSettings:
+                Console.WriteLine($"GearTray says {name} isn't a GearTray settings file.");
+                return 1;
+            case UI.DeviceChangeWindow.Done when !import:
+                Console.WriteLine($"The running GearTray (process {pid}) exported its settings to {path}.");
+                return 0;
+            case UI.DeviceChangeWindow.Done:
+                break;
+            default:
+                Console.WriteLine($"The running GearTray answered {answer}: an older version without this command?");
+                return 1;
+        }
+
+        Console.WriteLine($"The running GearTray (process {pid}) took the settings in {name} and restarts with them.");
+        try
+        {
+            using var old = System.Diagnostics.Process.GetProcessById(pid);
+            if (!old.WaitForExit(30_000)) { Console.WriteLine("It hasn't exited after 30 s."); return 1; }
+        }
+        catch (ArgumentException) { } // gone already
+        for (int i = 0; i < 60; i++)
+        {
+            Thread.Sleep(500);
+            var started = System.Diagnostics.Process.GetProcessesByName("GearTray").FirstOrDefault(p => p.Id != pid && p.Id != Environment.ProcessId);
+            if (started is not null) { Console.WriteLine($"GearTray runs again (process {started.Id}) with the imported settings."); return 0; }
+        }
+        Console.WriteLine("It exited, but no new GearTray started within 30 s.");
+        return 1;
     }
 
     /// <summary>

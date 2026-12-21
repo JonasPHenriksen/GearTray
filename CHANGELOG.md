@@ -19,6 +19,12 @@ GearTray builds as one exe with .NET included, and settings move as a file.
   after installing on a new PC. Import refuses a file that isn't GearTray's
   settings, asks first, and restarts GearTray to use them. The new GearTray
   waits until the old one has let go of the devices.
+- **Export and import from the command line.** `--export-settings FILE` and
+  `--import-settings FILE` ask the running GearTray to do what the two buttons
+  do, so scripts and tests needn't operate its window. An elevated GearTray
+  takes them only from a command line with admin rights (Windows keeps the
+  message from other programs), since imported settings can hold macros it
+  types.
 
 ## 0.22.0 (2026-12-20)
 
