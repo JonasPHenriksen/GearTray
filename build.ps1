@@ -7,10 +7,11 @@
   build.bat               asks each question
   build.bat -Yes          yes to every question (unattended)
   build.bat -NoOptional   yes to what the build needs, no to everything optional (CPU temperature, installing)
+  build.bat -Check        also runs every offline check after the build (GearTray.exe --self-test); stops if one fails
 
   Kept to ASCII: Windows PowerShell 5.1 reads a script without a byte-order mark in the PC's ANSI code page.
 #>
-param([switch]$Yes, [switch]$NoOptional)
+param([switch]$Yes, [switch]$NoOptional, [switch]$Check)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue' # Windows PowerShell's progress bar slows downloads to a crawl
@@ -247,6 +248,14 @@ function Main {
     Invoke-Build $dotnet
     $file = Get-Item $Exe
     Say "Built publish\GearTray.exe: $($file.VersionInfo.ProductVersion), $([math]::Round($file.Length / 1MB)) MB."
+
+    if ($Check) {
+        Step 'Checks'
+        $out = Join-Path $Publish 'self-test.txt'
+        $process = Start-Process -FilePath $Exe -ArgumentList '--self-test', '--out', "`"$out`"" -Wait -PassThru
+        if (Test-Path $out) { Get-Content $out | Where-Object { $_ -notmatch '^>>>' } | ForEach-Object { Say $_ }; Remove-Item $out -Force }
+        if ($process.ExitCode -ne 0) { throw 'A check failed (see above), so nothing more was done.' }
+    }
 
     Step 'CPU temperature (optional)'
     Set-CpuTemperature

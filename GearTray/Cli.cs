@@ -25,6 +25,10 @@ namespace GearTray;
 ///   --tablet-test                             offline checks of the pen report and the tablet-to-screen mapping
 ///   --tablet-drive [SECONDS]                  the pen moves the cursor for a while, as the tray has it (saved settings)
 ///   --install-startup / --uninstall-startup   (must run elevated)
+///   --self-test                               every offline check in turn (no device, no admin rights, nothing typed or
+///                                             shown, only temp folders written), then a summary; exit code 0 = all passed
+///   --setting [NAME [VALUE]]                  the settings, one setting, or a change to one (the running GearTray restarts
+///                                             with it; with an elevated GearTray, only from an elevated command line)
 ///   --status [json]                           what the running GearTray knows now: devices, batteries, CPU temperature, game
 ///                                             mode (json: status.json as it is); needs no admin rights
 ///   --export-settings FILE                    the running GearTray writes its settings to FILE (Export settings); without
@@ -51,7 +55,7 @@ internal static class Cli
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
          "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive",
-         "--export-settings", "--import-settings", "--status"];
+         "--export-settings", "--import-settings", "--status", "--self-test", "--setting"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -315,6 +319,10 @@ internal static class Cli
                     return SettingsFile(cmd == "--import-settings", Path.GetFullPath(rest[1]));
                 case "--status":
                     return Status(json: rest.Count > 1 && rest[1].Equals("json", StringComparison.OrdinalIgnoreCase));
+                case "--self-test":
+                    return SelfTest();
+                case "--setting":
+                    return Setting(rest.Count > 1 ? rest[1] : null, rest.Count > 2 ? string.Join(" ", rest.Skip(2)) : null);
                 case "--settings-test":
                 {
                     // A broken settings file: set aside (not overwritten), the last start's copy used, the user told.
@@ -651,6 +659,196 @@ internal static class Cli
         }
         lock (gate) Console.WriteLine($"{reports} pen reports ({reports / Math.Max(1, seconds)} a second), {tipDowns} touches; battery {Fmt(t.ReadBattery())}");
         return 0;
+    }
+
+    /// <summary>
+    /// What --self-test runs: the checks that need no device and no admin rights, type nothing, show nothing on screen
+    /// and write only into temp folders, so they can run any time, also next to the installed GearTray. Checks that need
+    /// hardware, type keys or flash the screen stay separate (see the README's command list).
+    /// </summary>
+    private static readonly (string Command, string What)[] SelfTests =
+    [
+        ("--settings-test", "settings file: broken files, backup, export and import"),
+        ("--tablet-test", "tablet: pen reports and the tablet-to-screen mapping"),
+        ("--screen-keys-test", "screen keys: held keys, numbering, closing gaps"),
+        ("--shortcut-test", "the Shortcuts list and the key handling"),
+        ("--busy-test", "what was busy, memory nearly full, the startup list's rules"),
+        ("--history-gaps-test", "history: locked files, crashes, sleep"),
+        ("--history-repair-test", "history repair on a made-up history"),
+        ("--endsession-test", "history saved when Windows shuts down"),
+        ("--audio-test", "the audio meter reads the playback device"),
+    ];
+
+    /// <summary>
+    /// --self-test: each check in a process of its own (a check that hangs or crashes can't take the others along, and
+    /// none sees another's leftovers), each with a time limit; a line per check and a summary. Exit code 0: all passed.
+    /// </summary>
+    private static int SelfTest()
+    {
+        string dir = Directory.CreateTempSubdirectory("geartray-self-test-").FullName;
+        // Run as GearTray.exe, or as "dotnet GearTray.dll" from a build folder: then the dll goes first.
+        string exe = Environment.ProcessPath!;
+        string prefix = Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            ? $"\"{Path.Combine(AppContext.BaseDirectory, "GearTray.dll")}\" " : "";
+        Console.WriteLine($"GearTray {Application.ProductVersion}: {SelfTests.Length} offline checks");
+        int failed = 0;
+        var all = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var (command, what) in SelfTests)
+        {
+            string output = Path.Combine(dir, command.TrimStart('-') + ".txt");
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, $"{prefix}{command} --out \"{output}\"")
+                { UseShellExecute = false, CreateNoWindow = true })!;
+            bool ended = p.WaitForExit(180_000);
+            if (!ended) try { p.Kill(entireProcessTree: true); } catch (Exception) { }
+            bool ok = ended && p.ExitCode == 0;
+            if (!ok) failed++;
+            string why = !ended ? ", stopped after 180 s" : ok ? "" : $", exit code {p.ExitCode}";
+            Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  {command,-22} {what} ({watch.Elapsed.TotalSeconds:0.0} s{why})");
+            if (!ok && File.Exists(output))
+                foreach (string line in File.ReadLines(output).Where(l => l.Trim().Length > 0).TakeLast(15))
+                    Console.WriteLine("        " + line);
+        }
+        if (failed == 0)
+        {
+            Console.WriteLine($"All {SelfTests.Length} checks passed ({all.Elapsed.TotalSeconds:0} s).");
+            try { Directory.Delete(dir, recursive: true); } catch (Exception) { }
+            return 0;
+        }
+        Console.WriteLine($"{failed} of {SelfTests.Length} checks failed; each check's whole output is in {dir}.");
+        return 1;
+    }
+
+    private static readonly System.Text.Json.JsonSerializerOptions ShowJson = new()
+        { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>
+    /// --setting: the settings window's settings without the window. No name: every setting and its value. A name, as
+    /// settings.json has it (dots between levels, a number for a list item: Tablet.LeftHanded,
+    /// KeyboardFeatures.Macros.0.Name; any case): its value. A name and a value: the change, handed to the running
+    /// GearTray as an import, so it restarts with it. Reading needs no admin rights (anyone may read the saved
+    /// settings); a change to an elevated GearTray needs an elevated command line, as --import-settings does.
+    /// </summary>
+    private static int Setting(string? name, string? value)
+    {
+        string installed = Path.Combine(Elevation.DataDir, "settings.json");
+        string source = File.Exists(installed) ? installed : SettingsStore.FilePath;
+        System.Text.Json.Nodes.JsonNode Read() => System.Text.Json.Nodes.JsonNode.Parse(
+            File.Exists(source) ? File.ReadAllText(source) : SettingsStore.ToJson(new AppSettings()))!;
+        var root = Read();
+
+        if (name is null)
+        {
+            Console.WriteLine($"Settings in {(File.Exists(source) ? source : "GearTray's defaults (nothing saved yet)")}:");
+            foreach (var (path, text) in SettingLeaves(root, "")) Console.WriteLine($"  {path} = {text}");
+            return 0;
+        }
+        if (!FindSetting(root, name, out var parent, out string key, out var node, out string full))
+        {
+            Console.WriteLine($"There's no setting {name}. \"--setting\" alone lists them all.");
+            return 1;
+        }
+        if (value is null)
+        {
+            Console.WriteLine(node is System.Text.Json.Nodes.JsonObject or System.Text.Json.Nodes.JsonArray
+                ? $"{full} =\n{node.ToJsonString(ShowJson)}" : $"{full} = {ShowSetting(node)}");
+            return 0;
+        }
+
+        // The new value, taken the way the setting is kept: text stays text (no quotes needed), the rest is JSON.
+        System.Text.Json.Nodes.JsonNode? next;
+        if (value == "null") next = null;
+        else if (node?.GetValueKind() == System.Text.Json.JsonValueKind.String) next = System.Text.Json.Nodes.JsonValue.Create(value);
+        else
+        {
+            try { next = System.Text.Json.Nodes.JsonNode.Parse(value); }
+            catch (System.Text.Json.JsonException) { next = System.Text.Json.Nodes.JsonValue.Create(value); }
+        }
+        string before = ShowSetting(node);
+        if (parent is System.Text.Json.Nodes.JsonObject obj) obj[key] = next;
+        else ((System.Text.Json.Nodes.JsonArray)parent)[int.Parse(key, CultureInfo.InvariantCulture)] = next;
+
+        string dir = Directory.CreateTempSubdirectory("geartray-setting-").FullName;
+        string changed = Path.Combine(dir, "settings.json");
+        try
+        {
+            File.WriteAllText(changed, root.ToJsonString(ShowJson));
+            try { SettingsStore.Import<AppSettings>(changed); }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException)
+            {
+                string takes = node?.GetValueKind() switch
+                {
+                    System.Text.Json.JsonValueKind.Number => "a number",
+                    System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False => "true or false",
+                    System.Text.Json.JsonValueKind.String => "text (one of its known values, if it has a fixed set)",
+                    System.Text.Json.JsonValueKind.Object => "a group of settings, as JSON",
+                    System.Text.Json.JsonValueKind.Array => "a list, as JSON",
+                    _ => "another kind of value",
+                };
+                Console.WriteLine($"\"{value}\" doesn't fit {full}: it takes {takes} (it's {before} now).");
+                return 1;
+            }
+            Console.WriteLine($"Asking GearTray to change {full} from {before} to {ShowSetting(next)}.");
+            int code = SettingsFile(import: true, changed);
+            if (code != 0) return code;
+            // What the restarted GearTray has saved.
+            if (FindSetting(Read(), full, out _, out _, out var now, out _))
+                Console.WriteLine($"{full} is {ShowSetting(now)} in {source} now.");
+            return 0;
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (Exception) { }
+        }
+    }
+
+    private static string ShowSetting(System.Text.Json.Nodes.JsonNode? node) => node is null ? "null" : node.ToJsonString(ShowJson);
+
+    /// <summary>Every setting as "Path = value"; a long list of plain values (the keyboard's colors) on one line, shortened.</summary>
+    private static IEnumerable<(string Path, string Text)> SettingLeaves(System.Text.Json.Nodes.JsonNode? node, string path)
+    {
+        switch (node)
+        {
+            case System.Text.Json.Nodes.JsonObject o:
+                foreach (var (name, child) in o)
+                    foreach (var leaf in SettingLeaves(child, path.Length == 0 ? name : $"{path}.{name}")) yield return leaf;
+                break;
+            case System.Text.Json.Nodes.JsonArray a when a.Count == 0 || a.All(x => x is null or System.Text.Json.Nodes.JsonValue):
+                string items = string.Join(", ", a.Take(6).Select(ShowSetting));
+                yield return (path, a.Count <= 6 ? $"[{items}]" : $"[{items}, … {a.Count} in all]");
+                break;
+            case System.Text.Json.Nodes.JsonArray a:
+                for (int i = 0; i < a.Count; i++)
+                    foreach (var leaf in SettingLeaves(a[i], $"{path}.{i}")) yield return leaf;
+                break;
+            default:
+                yield return (path, ShowSetting(node));
+                break;
+        }
+    }
+
+    /// <summary>A setting by its path (any case); the parent, the key in it, the node, and the path as settings.json spells it.</summary>
+    private static bool FindSetting(System.Text.Json.Nodes.JsonNode root, string path, out System.Text.Json.Nodes.JsonNode parent,
+        out string key, out System.Text.Json.Nodes.JsonNode? node, out string full)
+    {
+        parent = root; key = ""; node = root; full = "";
+        var spelled = new List<string>();
+        foreach (string part in path.Split('.'))
+        {
+            if (node is System.Text.Json.Nodes.JsonObject o
+                && o.Select(p => p.Key).FirstOrDefault(k => k.Equals(part, StringComparison.OrdinalIgnoreCase)) is string match)
+            {
+                parent = o; key = match; node = o[match];
+            }
+            else if (node is System.Text.Json.Nodes.JsonArray a && int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out int i) && i < a.Count)
+            {
+                parent = a; key = part; node = a[i];
+            }
+            else return false;
+            spelled.Add(key);
+        }
+        full = string.Join(".", spelled);
+        return spelled.Count > 0;
     }
 
     /// <summary>

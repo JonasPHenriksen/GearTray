@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.25.0 (2026-12-21)
+
+Easier to change, check and verify, also for coding agents.
+
+- **`--self-test`** runs every offline check in turn, each in its own process
+  with a time limit: the settings file, the tablet, screen keys, the Shortcuts
+  list, "what was busy", the history's gaps, repair and shutdown saving, and
+  the audio meter. It prints PASS or FAIL for each and a summary; exit code 0
+  means all passed. `build.bat -Check` runs it after the build and stops if a
+  check fails.
+- **`--setting`** gives the settings window's settings without the window:
+  alone it lists them all, with a name it shows one (`Tablet.LeftHanded`), and
+  with a name and a value it changes that one. The running GearTray restarts
+  with the change. A value that doesn't fit the setting is refused first.
+  Reading needs no admin rights; a change to the installed GearTray needs a
+  command line with them.
+- **`AGENTS.md`** (and `CLAUDE.md`, which points to it) tells coding agents
+  how to build, check and verify GearTray, and what they must leave to a
+  person: admin prompts, pushing, changing devices.
+
 ## 0.24.0 (2026-12-21)
 
 - **`--status`.** Asks the running GearTray what it knows right now and shows

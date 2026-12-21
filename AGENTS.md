@@ -1,0 +1,113 @@
+# Working on GearTray (for coding agents)
+
+GearTray is a Windows tray app (C#, .NET 10, WinForms) for one desk's
+peripherals. `README.md` says what it does and how it talks to each device,
+`CHANGELOG.md` what changed when. This file is how to build, check and verify
+a change.
+
+## Ground rules
+
+- Everything stays inside this folder: the .NET SDK in `.dotnet\`, NuGet's
+  files in `.nuget\`, git in `.mingit\` (run it through `git.bat`). Never
+  install an SDK, git or anything else system-wide. The one exception is the
+  PawnIO driver for the CPU temperature, and only when the person agrees
+  (`build.bat` asks).
+- A person approves every admin (UAC) prompt. Installing GearTray, and changing
+  the installed GearTray's settings from a command line, need one. Never try to
+  get around a prompt.
+- The repository is public. Never commit settings exports, `status.json`, logs,
+  history, `publish\` or `.mingit\` (it holds the deploy key), and no personal
+  details: names, places, IP addresses, serial numbers. Push only when the
+  person says so.
+- Devices get only the commands of the open-source projects the README credits
+  for them. Don't invent new ones.
+- The installed GearTray runs with admin rights, so anything it reads from a
+  place other programs can change is a risk. The README's "Running with admin
+  rights" lists the rules; keep to them.
+
+## Conventions
+
+- Files are stored as written, with LF endings (`.gitattributes`: `* -text`).
+  Batch files use no labels (cmd can miss them in a file with LF endings).
+  `build.ps1` stays ASCII (Windows PowerShell 5.1 reads it in the PC's ANSI
+  code page).
+- A change users will notice bumps `<Version>` in `GearTray/GearTray.csproj`
+  (minor for a feature, patch for a fix) and gets a `CHANGELOG.md` entry; keep
+  `README.md` in step with what the program does. Commit messages read
+  `X.Y.Z: what changed`.
+- Code comments, docs and UI text: plain, concrete sentences that say what
+  happens and why, like the existing ones.
+
+## Build and check
+
+```bat
+build.bat -NoOptional -Check
+```
+
+This builds `publish\GearTray.exe`, one exe with .NET included. On first use it
+downloads the SDK into `.dotnet\` and the packages into `.nuget\`. Then it runs
+every offline check (`--self-test`), and it stops if one fails. `-NoOptional`
+answers no to the optional steps (CPU temperature, installing). Plain
+`build.bat` asks each question, and `-Yes` says yes to everything, which
+includes installing (one admin prompt). Keep the folder's path under about 90
+characters unless Windows' long paths are on.
+
+`GearTray.exe` is a Windows (GUI) program: PowerShell's `&` doesn't wait for
+it, and its console output goes nowhere. Start it with `Start-Process -Wait`
+and send the output to a file with `--out`:
+
+```powershell
+$p = Start-Process publish\GearTray.exe -ArgumentList '--self-test', '--out', "$env:TEMP\gt.txt" -Wait -PassThru
+Get-Content "$env:TEMP\gt.txt"; $p.ExitCode
+```
+
+Several commands can run in one go, separated by `;;`.
+
+- `--self-test` runs the offline checks, each in its own process with a time
+  limit, and prints PASS or FAIL for each; exit code 0 means all passed. A new
+  check that needs no device and no admin rights, types nothing, shows nothing
+  on screen and writes only into temp folders belongs in `SelfTests` in
+  `GearTray/Cli.cs`.
+- Checks that need the devices, admin rights or the desktop (they type keys,
+  flash the screen or change the display setup) are listed in the README's
+  command list. Run those only while the person is there and agrees.
+- `--screenshot DIR` renders every settings tab and section to PNG files
+  without touching the installed GearTray. Use it to look at a UI change.
+
+## Verify against the running GearTray
+
+- `--status json`: what the running GearTray sees right now: devices and
+  whether they're connected (or why not), batteries, controllers, CPU
+  temperature, game mode, program profile, tablet driver. Needs no admin
+  rights and reads no device.
+- `--setting` lists every setting, `--setting NAME` shows one (as
+  `settings.json` names it, for example `Tablet.LeftHanded`), and neither needs
+  admin rights. `--setting NAME VALUE` changes one: the running GearTray
+  restarts with it, and the installed one takes that only from a command line
+  with admin rights.
+- `--export-settings FILE` and `--import-settings FILE` move all settings at
+  once, with the same rights rules.
+- The settings window is hard to drive with UI Automation: the dark tab strip
+  shows no tab items, and pressing a button that opens a dialog with Invoke
+  blocks every later request to the app until the dialog closes. Use the
+  commands above.
+- Most mouse and headset settings (DPI, EQ and so on) live in the devices, not
+  in `settings.json`. The device commands (`--mouse`, `--headset`,
+  `--kb-light` and the rest) read and change them directly, beside the running
+  GearTray, which shows a change after Reload or when its window opens again.
+  Ask the person before changing a device.
+
+## Install (a person approves)
+
+Run `build.bat` and answer yes to installing, or run
+`publish\GearTray.exe --install-startup` as administrator. It replaces the
+running GearTray; `--status` then shows the new version. The installed
+GearTray keeps its settings and log in `C:\Program Files\GearTray\Data`
+(anyone can read them, only administrators can change them).
+
+## Where things are
+
+The README's "Source layout" lists the folders. The command line is
+`GearTray/Cli.cs`; the tray, which also answers `--status` and the settings
+commands, is `GearTray/UI/TrayContext.cs`. The hidden window that receives
+those requests is `DeviceChangeWindow` in `GearTray/UI/Controls.cs`.

@@ -8,7 +8,8 @@ directly, using the byte-level protocols worked out by open-source projects
 and the controller APIs that ship with Windows. It sends nothing those
 projects don't send.
 
-MIT licensed; the version history is in `CHANGELOG.md`.
+MIT licensed; the version history is in `CHANGELOG.md`, and `AGENTS.md` is
+the guide for coding agents working on it (how to build, check and verify).
 
 ## The devices it knows
 
@@ -282,7 +283,9 @@ included, and asks before it downloads or installs anything:
 config read, and apart from PawnIO nothing is installed machine-wide
 (`global.json` holds the build to a .NET 10 SDK, so a newer major version can't
 build it unnoticed). `build.bat -Yes` answers yes to everything,
-`build.bat -NoOptional` yes to what the build needs and no to the rest. Unless
+`build.bat -NoOptional` yes to what the build needs and no to the rest, and
+`build.bat -Check` also runs every offline check after the build
+(`GearTray.exe --self-test`), stopping if one fails. Unless
 Windows' long paths are turned on, the folder's own path must stay under about
 90 characters: the SDK's deepest files are 160 characters further down, and
 Windows stops at 260.
@@ -442,6 +445,10 @@ whole test run).
                                      user told
 --install-startup / --uninstall-startup
 --uninstall                          remove GearTray (what Installed apps runs)
+--self-test                          every offline check in turn (no device, no admin rights, nothing typed or shown, only
+                                     temp folders written), then a summary; exit code 0 = all passed
+--setting [NAME [VALUE]]             every setting, one (e.g. Tablet.LeftHanded), or a change to one: the running GearTray
+                                     restarts with it; reading needs no admin rights
 --status [json]                      what the running GearTray knows now: devices, batteries, CPU temperature, game mode,
                                      program profile, tablet driver (json: for scripts and agents); no admin rights needed
 --export-settings FILE               the running GearTray writes its settings to FILE, as Export settings does (with none
@@ -480,12 +487,16 @@ or empty folder, or one holding an earlier sample (it leaves
 settings, then shows it. GearTray builds it from what it already has (the
 last battery readings, the device list, the last PC sample), so asking reads
 no device, and any command line may ask: the request carries nothing, and
-GearTray only writes into its own folder. `--export-settings` and
-`--import-settings` ask the running GearTray too, so scripts and tests can
-move settings without operating its window. The
-installed GearTray has admin rights, so they need a command line with admin
-rights too, and say so otherwise. An import is checked before it is handed
-over: a file that isn't GearTray's settings is refused and nothing restarts.
+GearTray only writes into its own folder. `--export-settings`,
+`--import-settings` and a change with `--setting` ask the running GearTray
+too, so scripts and tests can work with its settings without operating its
+window. `--setting` reads the saved settings itself, and anyone may read
+them; a change goes to GearTray as an import, after the value has been
+checked against the setting (a number for a number, a known name for a
+choice). The installed GearTray has admin rights, so exports, imports and
+changes need a command line with admin rights too, and say so otherwise. An
+import is checked before it is handed over: a file that isn't GearTray's
+settings is refused and nothing restarts.
 `--kb-keys-test`, `--kb-frame-test` and `--kb-exit-test` put the saved
 keyboard look back afterwards, and `--mouse-button-test` what the wheel click
 did before. `--tablet` and `--tablet-drive` switch the tablet to the reports

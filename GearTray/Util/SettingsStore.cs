@@ -100,8 +100,10 @@ public static class SettingsStore
     /// Export: the settings into a file of the user's own, the same JSON as settings.json (so a copy of settings.json
     /// imports too). Throws when it can't be written: the user picked the place and is told.
     /// </summary>
-    public static void Export<T>(T settings, string path) =>
-        SafeFile.Write(path, JsonSerializer.Serialize(settings, Options), durable: true);
+    public static void Export<T>(T settings, string path) => SafeFile.Write(path, ToJson(settings), durable: true);
+
+    /// <summary>The settings as settings.json has them.</summary>
+    public static string ToJson<T>(T settings) => JsonSerializer.Serialize(settings, Options);
 
     /// <summary>
     /// Import: the settings in a file the user picked. Any JSON object would read as settings (what it lacks taking

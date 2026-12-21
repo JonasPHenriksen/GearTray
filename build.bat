@@ -18,6 +18,8 @@ REM
 REM   build.bat               asks each question
 REM   build.bat -Yes          yes to everything (unattended)
 REM   build.bat -NoOptional   yes to what the build needs, no to the rest
+REM   build.bat -Check        also runs every offline check after the build
+REM                           (combine: build.bat -NoOptional -Check)
 REM
 REM Settings move between PCs as a file: GearTray's settings window, General
 REM tab, Settings file (Export settings / Import settings).
