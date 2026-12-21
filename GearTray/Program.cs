@@ -10,6 +10,8 @@ internal static class Program
     /// <summary>Started by Windows after this GearTray crashed (see RegisterApplicationRestart below).</summary>
     public static bool RestartedAfterCrash { get; private set; }
     private const string RestartedArg = "--restarted";
+    /// <summary>Started by a GearTray that exits to use imported settings; the argument after it is that one's process id.</summary>
+    private const string RestartAfterArg = "--restart-after";
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern int RegisterApplicationRestart(string? commandLine, int flags);
@@ -43,6 +45,14 @@ internal static class Program
                 // --history DIR: show the Insights tab with the history in DIR (e.g. made by --history-sample).
                 if (args.Length > 3 && args[2].Equals("--history", StringComparison.OrdinalIgnoreCase)) TrayContext.HistoryDirectoryOverride = args[3];
                 return Screenshot(args[1]);
+            }
+
+            // The GearTray that started this one is exiting: it has to let go of the devices and the single-instance lock
+            // first (else this start would only open its window and end).
+            if (first == RestartAfterArg)
+            {
+                if (args.Length > 1 && int.TryParse(args[1], out int pid)) WaitForExit(pid);
+                return RunTray(fromStartupTask: false);
             }
 
             // A mistyped command must not end up in tray mode (that opens the running GearTray's window and returns 0).
@@ -119,6 +129,31 @@ internal static class Program
         form.Show();
         Application.Run(tray);
         return 0;
+    }
+
+    /// <summary>
+    /// Starts this exe again, as this GearTray exits (imported settings): the new one waits until this process has
+    /// ended. Started directly, so it has the same rights as this one (with admin rights, no UAC prompt).
+    /// </summary>
+    public static void StartAgainAfterExit()
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!,
+                $"{RestartAfterArg} {Environment.ProcessId}") { UseShellExecute = false });
+        }
+        catch (Exception ex) { Log.Error("GearTray couldn't start itself again", ex); }
+    }
+
+    private static void WaitForExit(int pid)
+    {
+        try
+        {
+            using var p = System.Diagnostics.Process.GetProcessById(pid);
+            if (!p.WaitForExit(30_000)) Log.Warn($"The GearTray before this one (process {pid}) hasn't exited after 30 s");
+        }
+        catch (ArgumentException) { } // already gone
+        catch (InvalidOperationException) { }
     }
 
     public static bool AcquireInstanceLock()

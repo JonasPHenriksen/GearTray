@@ -69,6 +69,15 @@ internal sealed class GeneralTab : SettingsTab
             files.Note($"With admin rights, GearTray keeps its settings and log in {Log.Directory}, where only administrators " +
                        "can change them. They open with your normal rights, so you can read them there but not edit them.");
 
+        var settingsFile = AddSection("settingsfile", "Settings file");
+        settingsFile.Span(Section.Line(
+            Ui.Button("Export settings…", (_, _) => ExportSettings()),
+            Ui.Button("Import settings…", (_, _) => ImportSettings())));
+        settingsFile.Note("Export saves all of GearTray's settings into a file you keep: keyboard lighting, macros and screen keys, shortcuts, " +
+                          "program profiles, the tablet, the base-station screen (weather place included), notifications and what the history " +
+                          "records. Import puts them back, for example after installing GearTray on a new PC, and restarts GearTray to use them. " +
+                          "Most mouse and headset settings (DPI, EQ and so on) are kept in the devices themselves, so they aren't in the file.");
+
         var about = AddSection("about", "About");
         about.Note($"GearTray {Application.ProductVersion}. Device protocols follow these open-source projects: G-Helper and libratbag (ROG mouse), " +
                    "OpenRazer and OpenRGB (Razer keyboard), HeadsetControl, Linux-Arctis-Manager, arctis-omni-linux and ggoled (Arctis headset), " +
@@ -115,6 +124,61 @@ internal sealed class GeneralTab : SettingsTab
     }
 
     public override Task LoadAsync() => Task.CompletedTask;
+
+    private static string Documents => Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+
+    /// <summary>All settings into a file the user picks (the same JSON as settings.json).</summary>
+    private void ExportSettings()
+    {
+        using var dlg = new SaveFileDialog
+        {
+            Title = "Export GearTray's settings",
+            Filter = "GearTray settings (*.json)|*.json",
+            FileName = $"GearTray settings {DateTime.Now:yyyy-MM-dd}.json",
+            InitialDirectory = Documents,
+            OverwritePrompt = true,
+        };
+        if (dlg.ShowDialog(Page.FindForm()) != DialogResult.OK) return;
+        try
+        {
+            Tray.SaveSettingsIfPending(); // a change still waiting goes into the file too
+            SettingsStore.Export(Tray.Settings, dlg.FileName);
+            Log.Info($"Settings exported to {dlg.FileName}");
+            Status($"Settings exported to {dlg.FileName}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn("Settings export: " + ex.Message);
+            Status("The settings couldn't be exported: " + ex.Message);
+        }
+    }
+
+    /// <summary>Settings from a file the user picks, in place of all the current ones (GearTray restarts with them).</summary>
+    private void ImportSettings()
+    {
+        using var dlg = new OpenFileDialog
+        {
+            Title = "Import GearTray's settings",
+            Filter = "GearTray settings (*.json)|*.json|All files (*.*)|*.*",
+            InitialDirectory = Documents,
+        };
+        if (dlg.ShowDialog(Page.FindForm()) != DialogResult.OK) return;
+        AppSettings imported;
+        try { imported = SettingsStore.Import<AppSettings>(dlg.FileName); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            string why = ex is System.Text.Json.JsonException ? "It isn't a GearTray settings file." : ex.Message;
+            Log.Warn($"Settings import from {dlg.FileName}: {ex.Message}");
+            MessageBox.Show(Page.FindForm(), $"{Path.GetFileName(dlg.FileName)} wasn't imported. {why}", "Import settings",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        if (MessageBox.Show(Page.FindForm(),
+                $"Replace all of GearTray's settings with the ones in {Path.GetFileName(dlg.FileName)}?\n\n" +
+                "GearTray restarts to use them. Export the current settings first if you may want them back.",
+                "Import settings", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        Tray.RestartWithSettings(imported);
+    }
 
     /// <summary>Opens it with the user's normal rights, never GearTray's admin rights; else copies the path.</summary>
     private void Open(string path)

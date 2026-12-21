@@ -95,4 +95,28 @@ public static class SettingsStore
         }
         catch (Exception ex) { Log.Error("Could not save settings", ex); }
     }
+
+    /// <summary>
+    /// Export: the settings into a file of the user's own, the same JSON as settings.json (so a copy of settings.json
+    /// imports too). Throws when it can't be written: the user picked the place and is told.
+    /// </summary>
+    public static void Export<T>(T settings, string path) =>
+        SafeFile.Write(path, JsonSerializer.Serialize(settings, Options), durable: true);
+
+    /// <summary>
+    /// Import: the settings in a file the user picked. Any JSON object would read as settings (what it lacks taking
+    /// the defaults), so a file must have at least one of the settings' own top-level names: picking some other JSON
+    /// file by mistake mustn't replace everything with the defaults. Throws, with a message for the user, otherwise.
+    /// </summary>
+    public static T Import<T>(string path) where T : class
+    {
+        string text = File.ReadAllText(path);
+        var known = typeof(T).GetProperties().Select(p => p.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        using (var doc = JsonDocument.Parse(text))
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.EnumerateObject().Any(p => known.Contains(p.Name)))
+                throw new InvalidDataException("It isn't a GearTray settings file.");
+        }
+        return JsonSerializer.Deserialize<T>(text, Options) ?? throw new InvalidDataException("It isn't a GearTray settings file.");
+    }
 }

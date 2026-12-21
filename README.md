@@ -1,7 +1,7 @@
 # GearTray
 
-A small tray app (one ~1.2 MB exe, no dependencies beyond the .NET 10 Desktop
-Runtime) that replaces Armoury Crate, Razer Synapse, SteelSeries GG and the
+A tray app (one exe with .NET included, so there's nothing else to install)
+that replaces Armoury Crate, Razer Synapse, SteelSeries GG and the
 Xbox Accessories app for one desk's peripherals, and is a basic driver for a
 Wacom drawing tablet's pen. It talks to the devices
 directly, using the byte-level protocols worked out by open-source projects
@@ -260,21 +260,36 @@ prompt.
 
 ```bat
 build.bat
-publish\GearTray.exe --install-startup      (run as administrator)
 ```
 
-`build.bat` uses the .NET 10 SDK kept inside this folder: `.dotnet\` is the
-official SDK zip (`dotnet-sdk-10.0.x-win-x64.zip` from
-[dotnet.microsoft.com](https://dotnet.microsoft.com/download/dotnet/10.0))
-unpacked, NuGet's packages and caches go to `.nuget\`, and `nuget.config` is
-the only NuGet config it reads. Both folders are gitignored and nothing is
-installed machine-wide; without `.dotnet\`, a dotnet SDK on PATH builds it
-instead (`global.json` holds it to a .NET 10 SDK, so a newer major version
-can't build it unnoticed). The installed GearTray itself needs only the .NET 10 Desktop Runtime.
+`build.bat` builds `publish\GearTray.exe`, one file of about 100 MB with .NET
+included, and asks before it downloads or installs anything:
 
-To update, run the same two lines; the installer asks the running GearTray to
-exit before replacing it (versions before 0.3.0 have to be exited from the tray
-icon first).
+- the .NET 10 SDK: the official zip from Microsoft
+  (`dotnet-sdk-10.0.x-win-x64.zip`), used only if it matches the SHA-512 in
+  Microsoft's release list, unpacked into `.dotnet\`. A .NET 10 SDK already
+  installed on the PC is used instead when there's no `.dotnet\`;
+- .NET's runtime packages from nuget.org, which go inside the exe, into
+  `.nuget\`;
+- optional, for the CPU temperature on AMD Ryzen: PawnIO's signed
+  `AMDFamily17.bin` next to the exe, and the PawnIO driver, which its own
+  installer puts in system-wide (see below);
+- optional: installing GearTray, or updating it (one admin prompt). That is
+  `publish\GearTray.exe --install-startup` run as administrator, which also
+  works by hand.
+
+`.dotnet\` and `.nuget\` are gitignored, `nuget.config` is the only NuGet
+config read, and apart from PawnIO nothing is installed machine-wide
+(`global.json` holds the build to a .NET 10 SDK, so a newer major version can't
+build it unnoticed). `build.bat -Yes` answers yes to everything,
+`build.bat -NoOptional` yes to what the build needs and no to the rest. Unless
+Windows' long paths are turned on, the folder's own path must stay under about
+90 characters: the SDK's deepest files are 160 characters further down, and
+Windows stops at 260.
+
+To update, run `build.bat` again and say yes to updating: the installer asks
+the running GearTray to exit before replacing it, and its settings stay
+(versions before 0.3.0 have to be exited from the tray icon first).
 
 To remove it, choose **Uninstall** on GearTray in Settings > Apps > Installed
 apps (or run `GearTray.exe --uninstall`). It asks whether your settings and
@@ -292,7 +307,20 @@ The CPU temperature on the stats page needs the PawnIO driver
 the signed `AMDFamily17.bin` from
 [namazso/PawnIO.Modules](https://github.com/namazso/PawnIO.Modules/releases)
 next to `GearTray.exe` (`--install-startup` copies it along). Without them the
-page simply leaves the CPU temperature out.
+page simply leaves the CPU temperature out. `build.bat` offers both: it takes
+the latest releases from those two pages, uses them only if they match the
+SHA-256 GitHub lists for them, runs PawnIO's installer only if it is validly
+signed by namazso.eu, and leaves clicking through it to you. PawnIO is a
+driver, so it is installed system-wide and listed in Installed apps, where it
+can be removed again.
+
+To keep your settings, or take them to another PC, use **Settings file** on
+the General tab. **Export settings** saves all of GearTray's settings into a
+file you choose, the same JSON as `settings.json`. **Import settings** puts
+them back, for example after installing on a new PC, and restarts GearTray to
+use them. It refuses a file that isn't GearTray's settings. Most mouse and
+headset settings are kept in the devices themselves, so they aren't in the
+file.
 
 With admin rights (the installed GearTray) the settings and the log
 (`settings.json`, `log.txt`) are in `C:\Program Files\GearTray\Data`: you can
@@ -320,6 +348,10 @@ it to get them. GearTray:
 - ignores `DOTNET_STARTUP_HOOKS` and `DOTNET_ROOT` (build settings in the
   `.csproj`): the logon task hands it your environment variables, and these two
   could have loaded other code into it;
+- takes imported settings only from a file you pick in its own window
+  (General tab, Import settings), after asking. A settings file can hold
+  macros, which GearTray types with admin rights, so import only files you
+  exported yourself;
 - doesn't act on keys sent by programs without admin rights (Windows marks
   them): they don't start key or text macros, aren't remapped and aren't
   recorded into a macro, since what GearTray types in answer would reach

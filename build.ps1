@@ -1,0 +1,266 @@
+<#
+  GearTray's build, started by build.bat (see the notes there). It makes publish\GearTray.exe: one file with .NET
+  included, so the PC needs nothing else to run it. It asks before it downloads or installs anything. What the build
+  needs stays inside this folder; only the PawnIO driver (optional, for the CPU temperature) is installed system-wide,
+  by its own installer.
+
+  build.bat               asks each question
+  build.bat -Yes          yes to every question (unattended)
+  build.bat -NoOptional   yes to what the build needs, no to everything optional (CPU temperature, installing)
+
+  Kept to ASCII: Windows PowerShell 5.1 reads a script without a byte-order mark in the PC's ANSI code page.
+#>
+param([switch]$Yes, [switch]$NoOptional)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue' # Windows PowerShell's progress bar slows downloads to a crawl
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+$Root = $PSScriptRoot
+$Publish = Join-Path $Root 'publish'
+$Exe = Join-Path $Publish 'GearTray.exe'
+$DotnetDir = Join-Path $Root '.dotnet'
+$NugetDir = Join-Path $Root '.nuget'
+$ProgramFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+$PawnIOKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO'
+
+function Say([string]$text) { Write-Host $text }
+function Step([string]$title) { Write-Host ''; Write-Host "== $title" -ForegroundColor Cyan }
+
+# A yes/no question. $needed: the build can't go on without it (-NoOptional says yes to those only).
+function Ask([string]$question, [bool]$needed, [bool]$default) {
+    if ($Yes) { Say "$question yes (-Yes)"; return $true }
+    if ($NoOptional) { Say "$question $(if ($needed) { 'yes' } else { 'no' }) (-NoOptional)"; return $needed }
+    $choices = if ($default) { '[Y/n]' } else { '[y/N]' }
+    while ($true) {
+        $answer = "$(Read-Host "$question $choices")".Trim().ToLowerInvariant()
+        if ($answer -eq '') { return $default }
+        if ($answer -in 'y', 'yes') { return $true }
+        if ($answer -in 'n', 'no') { return $false }
+        Say 'Please answer y or n.'
+    }
+}
+
+function Get-File([string]$url, [string]$path, [string]$what) {
+    Say "Downloading $what ..."
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path
+}
+
+# A download is used only if it matches the checksum its publisher lists for it.
+function Assert-Hash([string]$path, [string]$algorithm, [string]$expected, [string]$what) {
+    if ((Get-FileHash -Algorithm $algorithm $path).Hash -ne $expected) {
+        Remove-Item $path -Force
+        throw "$what doesn't match its published $algorithm checksum: deleted, nothing was used."
+    }
+}
+
+# The latest release's file matching $pattern on GitHub, with the SHA-256 GitHub lists for it.
+function Get-GitHubAsset([string]$repo, [string]$pattern) {
+    $release = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'GearTray-build' } "https://api.github.com/repos/$repo/releases/latest"
+    $asset = $release.assets | Where-Object { $_.name -like $pattern } | Select-Object -First 1
+    if (-not $asset) { throw "There's no $pattern in $repo's latest release ($($release.tag_name))." }
+    $sha = $null
+    if ("$($asset.digest)" -like 'sha256:*') { $sha = $asset.digest.Substring(7) }
+    [pscustomobject]@{ Tag = $release.tag_name; Url = $asset.browser_download_url; Sha256 = $sha }
+}
+
+# .dotnet\ inside this folder, if it has a .NET 10 SDK (global.json holds the build to one).
+function Find-LocalSdk {
+    $exe = Join-Path $DotnetDir 'dotnet.exe'
+    if ((Test-Path $exe) -and (Get-ChildItem (Join-Path $DotnetDir 'sdk') -Directory -Filter '10.*' -ErrorAction SilentlyContinue)) { return $exe }
+    return $null
+}
+
+# A .NET 10 SDK installed on this PC, used as it is (nothing to download).
+function Find-SystemSdk {
+    $cmd = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+    if ($cmd -and ((& $cmd.Source --list-sdks) -match '^10\.')) { return $cmd.Source }
+    return $null
+}
+
+# The SDK's and NuGet's deepest files are about 160 characters below this folder, and Windows stops at 260.
+function Test-PathRoom {
+    $longPaths = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -ErrorAction SilentlyContinue).LongPathsEnabled -eq 1
+    if (-not $longPaths -and $Root.Length -gt 90) {
+        throw "This folder's path is $($Root.Length) characters long, so the .NET SDK's deepest files would pass Windows' " +
+              "260-character limit. Move the folder somewhere shorter (like C:\GearTray or Downloads\GearTray) and run build.bat again."
+    }
+}
+
+# The official SDK zip from Microsoft's release list, checked against the SHA-512 listed there, unpacked into .dotnet\.
+function Install-Sdk {
+    Test-PathRoom
+    if (Test-Path $DotnetDir) { throw "There's a .dotnet folder without a .NET 10 SDK in it. Delete or rename it, then run build.bat again." }
+    $meta = Invoke-RestMethod -UseBasicParsing 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json'
+    $version = $meta.'latest-sdk'
+    $file = $meta.releases | ForEach-Object { $_.sdks } | Where-Object { $_.version -eq $version } | Select-Object -First 1 |
+        ForEach-Object { $_.files } | Where-Object { $_.rid -eq 'win-x64' -and $_.name -like '*.zip' } | Select-Object -First 1
+    if (-not $file) { throw "Microsoft's release list has no win-x64 zip for .NET SDK $version." }
+    $new = Join-Path $Root '.dotnet.new' # renamed to .dotnet only once it's all there
+    if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+    New-Item -ItemType Directory $new | Out-Null
+    $zip = Join-Path $new 'sdk.zip'
+    Get-File $file.url $zip ".NET SDK $version from Microsoft (about 290 MB)"
+    Assert-Hash $zip 'SHA512' $file.hash ".NET SDK $version"
+    Say 'Unpacking it into .dotnet\ ...'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $new)
+    Remove-Item $zip -Force
+    Rename-Item $new '.dotnet'
+}
+
+# dotnet publish with everything NuGet and the SDK write kept inside this folder (as build.bat always did).
+function Invoke-Build([string]$dotnet) {
+    $local = $dotnet -eq (Join-Path $DotnetDir 'dotnet.exe')
+    $vars = [ordered]@{
+        NUGET_PACKAGES = Join-Path $NugetDir 'packages'
+        NUGET_HTTP_CACHE_PATH = Join-Path $NugetDir 'http-cache'
+        NUGET_PLUGINS_CACHE_PATH = Join-Path $NugetDir 'plugins-cache'
+        NUGET_SCRATCH = Join-Path $NugetDir 'scratch'
+        # NuGet writes a default NuGet.Config to %APPDATA%\NuGet whatever config it's given. The one thing it still
+        # writes outside this folder is an empty marker file, %LOCALAPPDATA%\NuGet\Migrations\1.
+        APPDATA = Join-Path $NugetDir 'appdata'
+        DOTNET_CLI_HOME = if ($local) { Join-Path $DotnetDir 'home' } else { Join-Path $NugetDir 'cli-home' }
+        DOTNET_ROOT = Split-Path $dotnet
+        DOTNET_NOLOGO = '1'
+        DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+        DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
+        DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = 'false'
+    }
+    $saved = @{}
+    foreach ($name in $vars.Keys) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, $vars[$name], 'Process')
+    }
+    try {
+        & $dotnet publish (Join-Path $Root 'GearTray\GearTray.csproj') -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:DebugType=none -o $Publish -nologo --disable-build-servers `
+            "-p:RestoreConfigFile=$(Join-Path $Root 'nuget.config')" | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'The build failed (see above).' }
+    }
+    finally {
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    }
+    if (-not (Test-Path $Exe)) { throw 'The build ended without publish\GearTray.exe.' }
+}
+
+# CPU temperature (AMD Ryzen): PawnIO's signed AMD module next to the exe, and the PawnIO driver (system-wide).
+function Set-CpuTemperature {
+    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+    $cpuName = "$($cpu.Name)".Trim()
+    if ($cpu.Manufacturer -ne 'AuthenticAMD') { Say "GearTray reads the CPU temperature of AMD Ryzen CPUs only ($cpuName): nothing to set up."; return }
+    $module = Join-Path $Publish 'AMDFamily17.bin'
+    $needModule = -not (Test-Path $module)
+    $needDriver = -not (Test-Path $PawnIOKey)
+    if (-not $needModule -and -not $needDriver) { Say 'Ready: PawnIO is installed and AMDFamily17.bin is next to GearTray.exe.'; return }
+    Say "GearTray can show the temperature of your $cpuName through the PawnIO driver. That takes:"
+    if ($needModule) { Say '  - AMDFamily17.bin (10 KB, PawnIO''s signed AMD module from github.com/namazso/PawnIO.Modules), next to GearTray.exe in publish\ (inside this folder)' }
+    if ($needDriver) { Say '  - the PawnIO driver (a 3 MB installer from github.com/namazso/PawnIO.Setup), installed SYSTEM-WIDE in C:\Program Files\PawnIO: an admin prompt, then PawnIO''s own installer' }
+    if (-not (Ask 'Set this up?' $false (-not $needDriver))) { Say 'Skipped: GearTray leaves the CPU temperature out.'; return }
+
+    if ($needModule) {
+        $asset = Get-GitHubAsset 'namazso/PawnIO.Modules' '*.zip'
+        $zip = Join-Path $Publish 'pawnio-modules.zip'
+        Get-File $asset.Url $zip "PawnIO's modules $($asset.Tag)"
+        if ($asset.Sha256) { Assert-Hash $zip 'SHA256' $asset.Sha256 "PawnIO's modules" }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $entry = $archive.Entries | Where-Object { $_.Name -eq 'AMDFamily17.bin' } | Select-Object -First 1
+            if (-not $entry) { throw "AMDFamily17.bin isn't in PawnIO's modules $($asset.Tag)." }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $module, $true)
+        }
+        finally { $archive.Dispose(); Remove-Item $zip -Force }
+        Say 'AMDFamily17.bin is next to GearTray.exe (PawnIO checks its signature when it loads it).'
+    }
+
+    if ($needDriver) {
+        $asset = Get-GitHubAsset 'namazso/PawnIO.Setup' 'PawnIO_setup.exe'
+        $setup = Join-Path $Publish 'PawnIO_setup.exe'
+        Get-File $asset.Url $setup "PawnIO's installer $($asset.Tag)"
+        try {
+            if ($asset.Sha256) { Assert-Hash $setup 'SHA256' $asset.Sha256 "PawnIO's installer" }
+            $signature = Get-AuthenticodeSignature $setup
+            if ($signature.Status -ne 'Valid' -or "$($signature.SignerCertificate.Subject)" -notmatch 'CN=namazso\.eu') {
+                throw "PawnIO's installer isn't validly signed by namazso.eu, so it wasn't run."
+            }
+            Say 'Starting PawnIO''s installer: approve the Windows prompt, then click through it.'
+            try { $process = Start-Process -FilePath $setup -Verb RunAs -Wait -PassThru }
+            catch { Say "PawnIO wasn't installed: $($_.Exception.Message)"; return }
+        }
+        finally { Remove-Item $setup -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $PawnIOKey) { Say "PawnIO $((Get-ItemProperty $PawnIOKey).DisplayVersion) is installed." }
+        else { Say "PawnIO doesn't show as installed (its installer ended with $($process.ExitCode)): GearTray leaves the CPU temperature out." }
+    }
+}
+
+# --install-startup: copies the exe (and AMDFamily17.bin) to Program Files and (re)creates the logon task.
+function Install-GearTray {
+    $installed = Test-Path (Join-Path $ProgramFiles 'GearTray\GearTray.exe')
+    $what = if ($installed) { 'Update the installed GearTray' } else { 'Install GearTray' }
+    Say 'GearTray runs from C:\Program Files\GearTray, started with admin rights at sign-in by a logon task (one admin prompt now).'
+    if ($installed) { Say 'The running GearTray is closed, replaced and started again; its settings stay.' }
+    if (-not (Ask "$what now?" $false $true)) { Say 'Not installed. Later: publish\GearTray.exe --install-startup, as administrator.'; return }
+    $out = Join-Path $Publish 'install-output.txt'
+    Remove-Item $out -ErrorAction SilentlyContinue
+    try { $process = Start-Process -FilePath $Exe -ArgumentList '--install-startup', '--out', "`"$out`"" -Verb RunAs -Wait -PassThru }
+    catch { Say "Not installed: $($_.Exception.Message)"; return }
+    if (Test-Path $out) { Get-Content $out | Where-Object { $_ -notmatch '^>>>' } | ForEach-Object { Say "  $_" }; Remove-Item $out -Force }
+    if ($process.ExitCode -ne 0) { throw "Installing failed (exit code $($process.ExitCode))." }
+    & "$env:SystemRoot\System32\schtasks.exe" /Run /TN GearTray | Out-Null
+    if ($LASTEXITCODE -eq 0) { Say 'GearTray is installed and running.' } else { Say 'GearTray is installed; it starts at your next sign-in.' }
+}
+
+function Test-StartedFromExplorer {
+    try {
+        $cmd = Get-CimInstance Win32_Process -Filter "ProcessId = $((Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId)"
+        return (Get-CimInstance Win32_Process -Filter "ProcessId = $($cmd.ParentProcessId)").Name -eq 'explorer.exe'
+    }
+    catch { return $false }
+}
+
+function Main {
+    Say 'GearTray build: publish\GearTray.exe, one file with .NET included.'
+
+    Step '.NET SDK and packages'
+    $dotnet = Find-LocalSdk
+    if (-not $dotnet) {
+        $dotnet = Find-SystemSdk
+        if ($dotnet) { Say "Using the .NET 10 SDK installed on this PC ($dotnet)." }
+    }
+    $needSdk = -not $dotnet
+    $needPackages = -not (Test-Path (Join-Path $NugetDir 'packages\microsoft.windowsdesktop.app.runtime.win-x64'))
+    if ($needSdk -or $needPackages) {
+        Say 'To build GearTray, this needs (it all stays inside this folder; nothing is installed on the PC):'
+        if ($needSdk) { Say '  - the .NET 10 SDK from Microsoft: a 290 MB download, 780 MB unpacked, into .dotnet\' }
+        if ($needPackages) { Say '  - .NET''s runtime packages from nuget.org, which go inside GearTray.exe: about 90 MB, 270 MB unpacked, into .nuget\' }
+        if (-not (Ask 'Download them?' $true $true)) { Say 'Nothing was downloaded, so nothing was built.'; return 1 }
+        if ($needSdk) {
+            Install-Sdk
+            $dotnet = Find-LocalSdk
+            if (-not $dotnet) { throw "The SDK was unpacked, but .dotnet\ has no dotnet.exe with a 10.x SDK." }
+        }
+    }
+    else { Say "Ready: $dotnet, packages in .nuget\." }
+
+    Step 'Build'
+    Invoke-Build $dotnet
+    $file = Get-Item $Exe
+    Say "Built publish\GearTray.exe: $($file.VersionInfo.ProductVersion), $([math]::Round($file.Length / 1MB)) MB."
+
+    Step 'CPU temperature (optional)'
+    Set-CpuTemperature
+
+    Step 'Install (optional)'
+    Install-GearTray
+
+    Say ''
+    Say 'Done. Your settings: GearTray''s settings window, General tab, Settings file (Export settings / Import settings).'
+    return 0
+}
+
+$code = 1
+try { $code = Main | Select-Object -Last 1 }
+catch { Write-Host ''; Write-Host "Build stopped: $($_.Exception.Message)" -ForegroundColor Red; $code = 1 }
+if (Test-StartedFromExplorer) { Read-Host 'Press Enter to close' | Out-Null }
+exit $code

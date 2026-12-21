@@ -23,6 +23,7 @@ git.bat
 # caches. build.bat uses both, so nothing is installed machine-wide.
 # ---------------------------------------------------------------------
 .dotnet/
+.dotnet.new/
 .nuget/
 
 # Windows litter

@@ -1145,6 +1145,21 @@ public sealed class TrayContext : ApplicationContext
         if (_saveTimer.Enabled) SaveSettings();
     }
 
+    private AppSettings? _importOnExit;
+
+    /// <summary>
+    /// Imported settings (General tab) take the place of the current ones by a restart, not in place: every part reads
+    /// its settings as it starts. They're written as GearTray exits, after its own last saves (which would otherwise put
+    /// the old ones back), and a new GearTray then starts once this one is gone.
+    /// </summary>
+    public void RestartWithSettings(AppSettings imported)
+    {
+        if (PreviewOnly) return;
+        Log.Info("Settings imported: GearTray restarts to use them");
+        _importOnExit = imported;
+        _ui.Post(_ => ExitThread(), null); // after the click that asked: exiting closes the window that button is on
+    }
+
     /// <summary>Create or remove the logon task that starts GearTray with admin rights. Prompts for elevation if needed.</summary>
     public bool SetStartup(bool enable)
     {
@@ -1249,6 +1264,11 @@ public sealed class TrayContext : ApplicationContext
         _icon.Dispose();
         _currentIcon?.Dispose();
         Devices.Dispose();
+        if (_importOnExit is { } imported)
+        {
+            SettingsStore.Save(imported); // last: nothing above may write the old settings over it
+            Program.StartAgainAfterExit();
+        }
         Log.Info("GearTray exited");
         base.ExitThreadCore();
     }

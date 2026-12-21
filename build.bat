@@ -1,43 +1,28 @@
 @echo off
-REM Builds GearTray as one small exe in publish\GearTray.exe (the exe itself
-REM needs only the .NET 10 Desktop Runtime).
+REM Builds GearTray as one exe with .NET included: publish\GearTray.exe runs on
+REM any Windows 10/11 PC without installing anything else. The work is done by
+REM build.ps1 next to this file, which asks before it downloads or installs:
 REM
-REM The .NET 10 SDK is kept inside this project, the same way as git: .dotnet\
-REM is the official SDK zip (dotnet-sdk-10.0.x-win-x64.zip) unpacked, and
-REM NuGet's packages and caches go to .nuget\. Both are gitignored, nothing is
-REM installed machine-wide, and nuget.config is the only NuGet config read.
-REM Without .dotnet\, a dotnet SDK on PATH builds it instead.
+REM   - the .NET 10 SDK (the official zip from Microsoft), into .dotnet\
+REM   - .NET's runtime packages from nuget.org, into .nuget\
+REM   - optional, for the CPU temperature on AMD Ryzen: PawnIO's signed
+REM     AMDFamily17.bin next to the exe, and the PawnIO driver, which its own
+REM     installer puts in system-wide (C:\Program Files\PawnIO)
+REM   - optional: installing GearTray (C:\Program Files\GearTray and a logon
+REM     task that starts it with admin rights), or updating it
 REM
-REM To install or update the copy Windows starts at sign-in, exit the running
-REM GearTray first (tray icon > Exit), then run, as administrator:
+REM .dotnet\ and .nuget\ are gitignored and nothing else is installed
+REM machine-wide; nuget.config is the only NuGet config read. A .NET 10 SDK
+REM already installed on the PC is used when .dotnet\ isn't there.
 REM
-REM     publish\GearTray.exe --install-startup
+REM   build.bat               asks each question
+REM   build.bat -Yes          yes to everything (unattended)
+REM   build.bat -NoOptional   yes to what the build needs, no to the rest
 REM
-REM which copies it to C:\Program Files\GearTray and (re)creates the logon task.
-setlocal
+REM Settings move between PCs as a file: GearTray's settings window, General
+REM tab, Settings file (Export settings / Import settings).
 REM No labels: cmd can miss them in a file with LF line endings, as this one
-REM is stored. The quotes keep a ")" in PATH, as in "(x86)", from ending the block.
-set "DOTNET=dotnet"
-if exist "%~dp0.dotnet\dotnet.exe" (
-    set "DOTNET=%~dp0.dotnet\dotnet.exe"
-    set "DOTNET_ROOT=%~dp0.dotnet"
-    set "DOTNET_CLI_HOME=%~dp0.dotnet\home"
-    set "PATH=%~dp0.dotnet;%PATH%"
-)
-set "NUGET_PACKAGES=%~dp0.nuget\packages"
-set "NUGET_HTTP_CACHE_PATH=%~dp0.nuget\http-cache"
-set "NUGET_PLUGINS_CACHE_PATH=%~dp0.nuget\plugins-cache"
-set "NUGET_SCRATCH=%~dp0.nuget\scratch"
-REM NuGet writes a default NuGet.Config to %APPDATA%\NuGet whatever config it
-REM is given; for this build %APPDATA% points into .nuget\ instead. The one
-REM thing it still writes outside this folder is an empty marker file,
-REM %LOCALAPPDATA%\NuGet\Migrations\1, a folder it asks Windows for directly.
-set "APPDATA=%~dp0.nuget\appdata"
-set "DOTNET_NOLOGO=1"
-set "DOTNET_CLI_TELEMETRY_OPTOUT=1"
-set "DOTNET_GENERATE_ASPNET_CERTIFICATE=false"
-set "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false"
-"%DOTNET%" publish "%~dp0GearTray\GearTray.csproj" -c Release -r win-x64 --self-contained false ^
-    -p:PublishSingleFile=true -p:DebugType=none -o "%~dp0publish" -nologo ^
-    --disable-build-servers -p:RestoreConfigFile="%~dp0nuget.config"
+REM is stored.
+setlocal
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1" %*
 endlocal & exit /b %ERRORLEVEL%

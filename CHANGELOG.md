@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.23.0 (2026-12-21)
+
+GearTray builds as one exe with .NET included, and settings move as a file.
+
+- **build.bat does the whole setup.** It builds `publish\GearTray.exe` with
+  .NET inside (about 100 MB), so the PC needs no .NET runtime, and it asks
+  before each download or install. It gets the .NET 10 SDK into `.dotnet\`,
+  checked against the SHA-512 in Microsoft's release list, and .NET's runtime
+  packages into `.nuget\`. For the CPU temperature on AMD Ryzen it can fetch
+  PawnIO's signed `AMDFamily17.bin` next to the exe and run PawnIO's installer,
+  the one thing that goes in system-wide: only if the downloads match GitHub's
+  checksums and the installer is validly signed by namazso.eu. Last, it offers
+  to install or update GearTray. `-Yes` and `-NoOptional` answer for you. The
+  work is in `build.ps1`, which `build.bat` starts.
+- **Export and Import settings.** The General tab's new Settings file block
+  saves all settings into a file you keep, and imports them again, for example
+  after installing on a new PC. Import refuses a file that isn't GearTray's
+  settings, asks first, and restarts GearTray to use them. The new GearTray
+  waits until the old one has let go of the devices.
+
 ## 0.22.0 (2026-12-20)
 
 A Wacom drawing tablet's pen works without Wacom's driver.

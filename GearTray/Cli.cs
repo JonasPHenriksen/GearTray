@@ -325,6 +325,29 @@ internal static class Cli
                         File.Delete(Path.Combine(dir, "settings.json.bak"));
                         loaded = SettingsStore.Load<AppSettings>();
                         Check(loaded.LowBatteryPercent == new AppSettings().LowBatteryPercent && SettingsStore.LoadProblem is not null, "broken and no backup: defaults, and the user is told");
+
+                        // Export and Import (General tab): a file of the user's own, the same JSON as settings.json.
+                        string file = Path.Combine(dir, "my settings.json");
+                        var mine = new AppSettings { LowBatteryPercent = 23 };
+                        mine.Tablet.LeftHanded = true;
+                        mine.HeadsetScreen.WeatherPlace = "Reykjavik";
+                        SettingsStore.Export(mine, file);
+                        var back = SettingsStore.Import<AppSettings>(file);
+                        Check(back.LowBatteryPercent == 23 && back.Tablet.LeftHanded && back.HeadsetScreen.WeatherPlace == "Reykjavik",
+                              "exported settings import back the same");
+                        File.Copy(file, Path.Combine(dir, "settings.json"), overwrite: true);
+                        SettingsStore.UseFolderForTest(dir);
+                        Check(SettingsStore.Load<AppSettings>().LowBatteryPercent == 23, "an exported file works as settings.json");
+                        string Refused(string json)
+                        {
+                            File.WriteAllText(file, json);
+                            try { SettingsStore.Import<AppSettings>(file); return "imported"; }
+                            catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException) { return "refused"; }
+                        }
+                        Check(Refused("{ \"name\": \"some other program\", \"version\": 3 }") == "refused", "another program's JSON file is refused");
+                        Check(Refused("[1, 2, 3]") == "refused", "JSON that isn't an object is refused");
+                        Check(Refused("not json at all") == "refused", "a file that isn't JSON is refused");
+                        Check(Refused("{ \"LowBatteryPercent\": 31 }") == "imported", "a settings file with only some settings imports (the rest default)");
                     }
                     finally
                     {
