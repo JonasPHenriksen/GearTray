@@ -105,7 +105,9 @@ public sealed class GameDetector : IDisposable
             && string.Equals(program, CurrentProgram, StringComparison.OrdinalIgnoreCase)) return;
         CurrentGame = game;
         CurrentProgram = program;
-        Changed?.Invoke();
+        // Windows calls this directly when a window comes to the front: an exception that got out would end GearTray.
+        try { Changed?.Invoke(); }
+        catch (Exception ex) { Util.Log.Error("The program in front changed", ex); }
     }
 
     private bool IsGame(string path) => IsGamePath(path, _extra, _ignored);

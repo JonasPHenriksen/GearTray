@@ -23,8 +23,7 @@ internal sealed class KeyboardTab : SettingsTab
     private readonly LabeledSlider _brightness = new(0, 100, v => $"{v}%");
     private readonly ComboBox _waveDir = Ui.Combo(new Item<bool>("Left to right", false), new("Right to left", true));
     private readonly ComboBox _speed = Ui.Combo(new Item<int>("Fast", 1), new("Medium", 2), new("Slow", 3));
-    private readonly ComboBox _monitor = Ui.Combo(Screen.AllScreens.Select((s, i) =>
-        new Item<string?>($"Monitor {i + 1}: {s.Bounds.Width}×{s.Bounds.Height}{(s.Primary ? " (main)" : "")}", s.DeviceName)).ToArray());
+    private readonly ComboBox _monitor = Ui.Combo<string?>();
     private readonly ComboBox _ambientStyle = Ui.Combo(new Item<bool>("Keys show the picture's layout", true), new("Whole keyboard in one color", false));
     private readonly LabeledSlider _saturation = new(0, 150, v => $"+{v}%");
     private readonly Label _effectNote;
@@ -42,7 +41,9 @@ internal sealed class KeyboardTab : SettingsTab
     private readonly CheckBox _remapDisable = new() { Text = "Disable the key instead", AutoSize = true };
     private readonly ListBox _macros = new() { Width = 460, Height = 110, IntegralHeight = false };
     private readonly Section _lighting;
-    private readonly Button _admin;
+    private readonly Button _admin, _apply;
+    /// <summary>The lighting as it was filled in: Apply leaves the keyboard's light alone unless it was changed.</summary>
+    private string _lightingShown = "";
 
     public KeyboardTab(SettingsForm form, TrayContext tray) : base(form, tray, "keyboard", "Keyboard")
     {
@@ -50,6 +51,7 @@ internal sealed class KeyboardTab : SettingsTab
         Body.Controls.Add(_admin);
 
         _lighting = AddSection("lighting", "Lighting (keys and underglow)");
+        _effect.Width = _monitor.Width = 280;
         _lighting.Row("Effect", _effect);
         _lighting.Row("Color", _color);
         _lighting.Row("Background", _color2);
@@ -69,13 +71,13 @@ internal sealed class KeyboardTab : SettingsTab
         _brush.BackColorChanged += (_, _) => _painter.Brush = _brush.BackColor;
         perKey.Span(Section.Line(
             Section.Caption("Paint with"), _brush,
-            Ui.Button("Fill keys", (_, _) => { _painter.Fill(_brush.BackColor, underglow: false); Preview(); }),
-            Ui.Button("Fill underglow", (_, _) => { _painter.Fill(_brush.BackColor, keys: false); Preview(); }),
-            Ui.Button("Clear all", (_, _) => { _painter.Fill(Color.Black); Preview(); })));
+            Ui.Button("Fill keys", (_, _) => { _painter.Fill(_brush.BackColor, underglow: false); MarkEdited(); Preview(); }),
+            Ui.Button("Fill underglow", (_, _) => { _painter.Fill(_brush.BackColor, keys: false); MarkEdited(); Preview(); }),
+            Ui.Button("Clear all", (_, _) => { _painter.Fill(Color.Black); MarkEdited(); Preview(); })));
         perKey.Note("Click or drag to paint keys, right-click a key to pick up its color. Choose “Custom” as the effect and press Apply to keep it; " +
                     "while Custom is selected, painting shows on the keyboard right away.");
         _painter.ColorPicked += c => _brush.BackColor = c;
-        _painter.Painted += Preview;
+        _painter.Painted += () => { MarkEdited(); Preview(); };
 
         var off = AddSection("lightsoff", "Turn the lights off");
         off.Row("Automatically", _offDisplay);
@@ -102,7 +104,7 @@ internal sealed class KeyboardTab : SettingsTab
         remap.Row("Key", Section.Line(_remapFrom, Section.Caption("→"), _remapTo, Ui.Button("Add", (_, _) => AddRemap())));
         remap.Row("", _remapDisable);
         remap.Row("Remaps", _remaps);
-        remap.Row("", Ui.Button("Remove selected", (_, _) => { if (_remaps.SelectedItem is not null) _remaps.Items.Remove(_remaps.SelectedItem); }));
+        remap.Row("", Ui.Button("Remove selected", (_, _) => { if (_remaps.SelectedItem is not null) { _remaps.Items.Remove(_remaps.SelectedItem); MarkEdited(); } }));
         remap.Note("Remaps and macros work for any keyboard while GearTray runs. A few games with strict anti-cheat ignore keys sent by software.");
         _remapDisable.CheckedChanged += (_, _) => _remapTo.Enabled = !_remapDisable.Checked;
 
@@ -112,12 +114,15 @@ internal sealed class KeyboardTab : SettingsTab
             Ui.Button("New…", (_, _) => EditMacro(null)),
             Ui.Button("Edit…", (_, _) => { if (_macros.SelectedItem is Macro m) EditMacro(m); }),
             Ui.Button("On / off", (_, _) => ToggleMacro()),
-            Ui.Button("Remove", (_, _) => { if (_macros.SelectedItem is not null) _macros.Items.Remove(_macros.SelectedItem); })));
+            Ui.Button("Remove", (_, _) => { if (_macros.SelectedItem is not null) { _macros.Items.Remove(_macros.SelectedItem); MarkEdited(); } })));
         macros.Note("A macro plays recorded key presses (with their timing) or types a text when you press its trigger key. Press Apply to save changes.");
         _macros.DoubleClick += (_, _) => { if (_macros.SelectedItem is Macro m) EditMacro(m); };
 
-        AddButton("Apply", Apply);
-        AddButton("Reload", LoadAsync);
+        _apply = AddButton("Apply", Apply);
+        _apply.Enabled = false; // until the settings are filled in: applying the empty lists would delete every macro and remap
+        AddButton("Reload", Load);
+        WatchEdits(_lighting, off, gm, sc);
+        _shortcuts.Changed += MarkEdited;
         Tray.GameModeChanged += UpdateGameModeStatus;
     }
 
@@ -129,14 +134,18 @@ internal sealed class KeyboardTab : SettingsTab
         if (dlg.ShowDialog(Form) != DialogResult.OK) return;
         int index = existing is null ? -1 : _macros.Items.IndexOf(existing);
         if (index >= 0) _macros.Items[index] = dlg.Result; else _macros.Items.Add(dlg.Result);
+        MarkEdited();
         Status("Macro ready. Press Apply to use it.");
     }
 
     private void ToggleMacro()
     {
         if (_macros.SelectedItem is not Macro m) return;
+        m = m.Clone(); // the one in use changes at Apply, not before
         m.Enabled = !m.Enabled;
-        _macros.Items[_macros.SelectedIndex] = m; // refresh text
+        _macros.Items[_macros.SelectedIndex] = m;
+        MarkEdited();
+        Status($"Turned {(m.Enabled ? "on" : "off")}. Press Apply to use it.");
     }
 
     private void AddRemap()
@@ -151,18 +160,20 @@ internal sealed class KeyboardTab : SettingsTab
         _remaps.Items.Add(remap);
         _remapFrom.Clear();
         _remapTo.Clear();
+        MarkEdited();
         Status("Added. Press Apply to use it.");
     }
 
     private void UpdateControls()
     {
         var e = Ui.Value<KeyboardEffect>(_effect);
-        bool on = _effect.Enabled;
+        bool on = _effect.Enabled && _effect.SelectedIndex >= 0; // nothing chosen: never set up in GearTray
         _color.Enabled = on && KeyboardLighting.UsesColor.Contains(e);
         _color2.Enabled = on && e == KeyboardEffect.Ripple && Keyboard is { HardwareRipple: false };
         _brightness.Enabled = on && e != KeyboardEffect.Off;
         _waveDir.Enabled = on && e == KeyboardEffect.Wave;
         _speed.Enabled = on && e is KeyboardEffect.Reactive or KeyboardEffect.Starlight or KeyboardEffect.StarlightRandom;
+        if (_effect.SelectedIndex < 0) { _monitor.Enabled = _ambientStyle.Enabled = _saturation.Enabled = false; _effectNote.Text = ""; return; }
         _monitor.Enabled = _ambientStyle.Enabled = _saturation.Enabled = on && e == KeyboardEffect.Ambient;
         _effectNote.Text = e switch
         {
@@ -181,7 +192,7 @@ internal sealed class KeyboardTab : SettingsTab
     /// <summary>While Custom is the selected effect, show paint strokes on the keyboard immediately (not saved).</summary>
     private void Preview()
     {
-        if (Ui.Value<KeyboardEffect>(_effect) != KeyboardEffect.Custom || Keyboard is null) return;
+        if (_effect.SelectedIndex < 0 || Ui.Value<KeyboardEffect>(_effect) != KeyboardEffect.Custom || Keyboard is null) return;
         _previewShown = true;
         Tray.PreviewKeyboardFrame(_painter.Frame(), _brightness.Value);
     }
@@ -207,7 +218,11 @@ internal sealed class KeyboardTab : SettingsTab
             : "Game mode is off.";
     }
 
-    public override async Task LoadAsync()
+    /// <summary>Everything Apply would save as the lighting, to see whether any of it was changed.</summary>
+    private string LightingNow() => string.Join("|", _effect.SelectedIndex, _color.BackColor.ToArgb(), _color2.BackColor.ToArgb(), _brightness.Value,
+        _waveDir.SelectedIndex, _speed.SelectedIndex, _monitor.SelectedIndex, _ambientStyle.SelectedIndex, _saturation.Value, string.Join("", _painter.GetColors()));
+
+    protected override async Task LoadAsync()
     {
         var cfg = Tray.Settings.Keyboard;
         var f = Tray.Settings.KeyboardFeatures;
@@ -226,17 +241,24 @@ internal sealed class KeyboardTab : SettingsTab
         foreach (var m in f.Macros) _macros.Items.Add(m);
         UpdateGameModeStatus();
 
-        Ui.Select(_effect, cfg.Configured ? cfg.Effect : KeyboardEffect.Spectrum);
+        // Never set up: nothing chosen, so applying some other block doesn't replace the keyboard's own effect.
+        if (cfg.Configured) Ui.Select(_effect, cfg.Effect); else _effect.SelectedIndex = -1;
         _color.BackColor = ColorUtil.Parse(cfg.Color);
         _color2.BackColor = ColorUtil.Parse(cfg.Color2);
         _painter.SetColors(cfg.CustomColors);
         _brightness.Value = cfg.Brightness;
         Ui.Select(_waveDir, cfg.WaveRightToLeft);
         Ui.Select(_speed, cfg.Speed);
-        Ui.Select(_monitor, cfg.AmbientMonitor ?? Screen.PrimaryScreen?.DeviceName);
-        if (_monitor.SelectedIndex < 0 && _monitor.Items.Count > 0) _monitor.SelectedIndex = 0;
+        // Numbered left to right, as the screen keys and the Tablet tab number them. The chosen one stays chosen while it's off.
+        _monitor.Items.Clear();
+        int n = 0;
+        foreach (var s in Screen.AllScreens.OrderBy(s => s.Bounds.Left).ThenBy(s => s.Bounds.Top))
+            _monitor.Items.Add(new Item<string?>($"Screen {++n}: {s.Bounds.Width}×{s.Bounds.Height}{(s.Primary ? " (main)" : "")}", s.DeviceName));
+        Ui.Select(_monitor, cfg.AmbientMonitor ?? Screen.PrimaryScreen?.DeviceName, "A screen that's off now (the main one is used)");
         Ui.Select(_ambientStyle, cfg.AmbientFollowPicture);
         _saturation.Value = cfg.AmbientSaturation;
+        _lightingShown = LightingNow();
+        _apply.Enabled = true;
 
         var k = Tray.Devices.Get<RazerHuntsmanElite>();
         _admin.Visible = k is { Connected: false, Problem: not null } && !Elevation.IsAdmin;
@@ -250,7 +272,7 @@ internal sealed class KeyboardTab : SettingsTab
         try
         {
             int brightness = await Tray.Devices.RunAsync(k.GetBrightness);
-            if (!cfg.Configured) _brightness.Value = brightness;
+            if (!cfg.Configured) { _brightness.Value = brightness; _lightingShown = LightingNow(); }
             _painter.Iso = k.IsIso;
             Info.Text = $"Razer Huntsman Elite · {k.Detail}"
                 + (cfg.Configured ? "" : "\nThe keyboard can't report which effect it's showing. Pick one and press Apply.");
@@ -267,7 +289,9 @@ internal sealed class KeyboardTab : SettingsTab
     private async Task Apply()
     {
         var s = Tray.Settings;
-        if (Keyboard is not null && _effect.Enabled)
+        bool relight = Keyboard is not null && _effect.Enabled && _effect.SelectedIndex >= 0 && (LightingNow() != _lightingShown || _previewShown);
+        bool lightsOn = false;
+        if (relight)
         {
             var look = new KeyboardLighting(Ui.Value<KeyboardEffect>(_effect), ColorUtil.Plain(_color.BackColor),
                 _brightness.Value, Ui.Value<bool>(_waveDir), Ui.Value<int>(_speed));
@@ -277,7 +301,7 @@ internal sealed class KeyboardTab : SettingsTab
             s.Keyboard.AmbientSaturation = _saturation.Value;
             s.Keyboard.Color2 = ColorUtil.ToHex(_color2.BackColor);
             s.Keyboard.CustomColors = _painter.GetColors();
-            if (look.Effect != KeyboardEffect.Off) s.LightsOff = false;
+            lightsOn = s.LightsOff && look.Effect != KeyboardEffect.Off;
         }
         var f = s.KeyboardFeatures;
         f.LightsOffWhenDisplayOff = _offDisplay.Checked;
@@ -296,11 +320,15 @@ internal sealed class KeyboardTab : SettingsTab
         f.Remaps = _remaps.Items.Cast<KeyRemap>().ToList();
         f.Macros = _macros.Items.Cast<Macro>().ToList();
         Tray.SaveSettings();
+        Applied();
         _previewShown = false;
-        Tray.ApplyKeyboardLook(persist: true);
+        if (lightsOn) await Tray.SetLightsOffAsync(false); // the mouse's light comes back too, and the keyboard's new look is shown
+        else Tray.ApplyKeyboardLook(persist: relight);
         Tray.ApplyInputFeatures();
+        await Load();
         Status("Saved.");
         await Task.Delay(1200);
+        if (_effect.IsDisposed) return;
         UpdateControls();
         UpdateGameModeStatus();
     }

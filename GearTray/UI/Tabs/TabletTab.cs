@@ -22,7 +22,7 @@ internal sealed class TabletTab : SettingsTab
     private readonly ComboBox _lower = ButtonCombo(), _upper = ButtonCombo();
     private readonly Label _driverNote;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 50 };
-    private bool _loading;
+    private bool _loading = true; // until the settings are filled in: a click before that would save the empty boxes
 
     public TabletTab(SettingsForm form, TrayContext tray) : base(form, tray, "tablet", "Tablet")
     {
@@ -53,7 +53,7 @@ internal sealed class TabletTab : SettingsTab
         _lower.SelectedIndexChanged += (_, _) => Changed();
         _upper.SelectedIndexChanged += (_, _) => Changed();
         _timer.Tick += (_, _) => ShowLive();
-        AddButton("Refresh", LoadAsync);
+        AddButton("Refresh", Load);
     }
 
     private static ComboBox ButtonCombo() => Ui.Combo(
@@ -66,7 +66,7 @@ internal sealed class TabletTab : SettingsTab
 
     private WacomIntuos? Tablet => Tray.Devices.Get<WacomIntuos>();
 
-    public override Task LoadAsync()
+    protected override Task LoadAsync()
     {
         _loading = true;
         try

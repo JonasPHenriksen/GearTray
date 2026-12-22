@@ -1,5 +1,87 @@
 # Changelog
 
+## 0.26.0 (2026-12-22)
+
+Getting ready for 1.0.0: a review of all the code, and the fixes for what it
+found.
+
+- **No program can get admin rights through GearTray's start any more.** The
+  logon task started GearTray with your environment variables, and .NET loads a
+  library some of them name (its profiler settings, and `DOTNET_GCPath`), so
+  any program running as you could have had its code loaded with admin rights.
+  The task now runs a short step as Windows' SYSTEM account, which starts
+  GearTray for you with a short list of variables only administrators can
+  change. The log says "clean environment" at each such start. Installing
+  replaces the old task. When GearTray can't be started this way, it says so
+  and offers to open without admin rights.
+- **More for a program with admin rights.** A change made with `--setting` no
+  longer passes through `%TEMP%`, where another program could have swapped it
+  for one with a macro. Import settings shows every macro and key remap in the
+  file, whole, before it takes them. The `Data` folder can be read by you and
+  administrators, no longer by every account and Store app on the PC. Windows'
+  libraries are loaded from Windows' folder only. A window that only pretends
+  to be GearTray's no longer gets its messages.
+- **The keyboard hook works in GearTray's own windows.** Since 0.16.0 Windows
+  didn't call it there: recorded macros stayed empty, and blocked shortcuts and
+  remaps didn't count while the settings window was in front. (Windows leaves
+  out a program's keyboard hook in its own windows if the program also takes
+  raw keyboard input, which the hook's watchdog did.) The watchdog took that
+  for a removed hook and filled the log with "it had stopped being called". A
+  "press a key" box now takes any key as it is, also one that starts a macro or
+  is remapped, and Print Screen. The hook's thread goes ahead of busy programs.
+- **Macros.** Recording ends when you switch to another window, instead of
+  taking what you type there. A macro recorded with a key still down lets go of
+  it at the end. "On / off" waits for Apply.
+- **A damaged setting can't stop GearTray.** `null`, a colour that isn't one, a
+  number out of range or an unknown choice in `settings.json` (edited by hand,
+  imported, or set with `--setting`) could keep GearTray from starting, and the
+  backup got the same value. Each is now put right on its own, and the log says
+  which. A settings file another program holds for a moment isn't taken for
+  broken.
+- **Settings window.** Changes you haven't applied stay when a device connects
+  or a program switches something. Apply on the Keyboard tab changes the
+  lighting only if you changed it, and works only once the tab is filled in
+  (before that it would have deleted every macro and remap). The Mouse tab
+  doesn't save one profile's settings into another that a program profile has
+  switched to meanwhile. The list on the General tab can no longer be hidden
+  for good, and keeps its place. Ticking "Start GearTray when I sign in" in a
+  GearTray that isn't installed no longer freezes and closes it. A connected
+  controller shows without Refresh.
+- **Lights.** A keyboard that was never set up in GearTray no longer stays dark
+  after the screen was off. "Keyboard and mouse lights off" ends for both when
+  you set new lighting for either.
+- **Screen keys.** Pressing a second screen key because the first one's screen
+  is dark no longer makes "Keep this screen?" go back to the dark one. An error
+  from Windows in the middle of a switch no longer skips the way back.
+- **Ambient** follows the main screen when its own is turned off, instead of
+  freezing, shows an upright screen the right way round, and goes back to the
+  graphics card's picture after starting on the lock screen.
+- **Base station.** The screen goes dark (or is given back) when Windows shuts
+  down, so no clock stands still on it. After an error it pauses for 5 seconds
+  instead of trying five times a second.
+- **After a game,** the mouse gets its own profile back also when it was asleep
+  or Windows shuts down, and a program's EQ doesn't stay in the base station
+  when something else was saved meanwhile. A device whose connection was lost is
+  tried again every minute. The pen lets go of its button when a UAC prompt came
+  up while it was down.
+- **History.** Network totals count small traffic (0.04 MB/s was rounded to
+  nothing). One power cut is one problem, not two; a blue screen isn't called a
+  game's crash; a session's length doesn't include sleep. Defender's lines write
+  your folder as `%USERPROFILE%` everywhere. Hidden scheduled tasks and
+  programs in folders that only look like Windows' own are noticed. Events
+  aren't missed when the PC's clock was ahead. "Delete all history" doesn't
+  bring the last 30 days back. A file that was deleted meanwhile gets its header
+  again, and compressing can't add rows twice. Notifications that waited for a
+  game to end are kept over a shutdown.
+- **build.bat** says when Microsoft has a newer .NET 10 and offers it: the exe
+  carries .NET inside, so only a new build brings its security fixes. A
+  mistyped switch is an error, a download without a published checksum isn't
+  used, and the exe can't be swapped between building and installing.
+- **Command line.** Commands and tests that fail say so in their exit code.
+  `--help` lists the commands, `--start-installed` starts the installed
+  GearTray without a prompt. `--clean-start-test` and `--ambient-test` are
+  new; `--self-test` runs both, and no longer writes to GearTray's log.
+
 ## 0.25.0 (2026-12-21)
 
 Easier to change, check and verify, also for coding agents.

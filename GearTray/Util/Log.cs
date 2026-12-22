@@ -18,6 +18,12 @@ public static class Log
     public static string Directory { get; } = Elevation.IsAdmin ? Elevation.DataDir : UserDirectory;
     public static string FilePath { get; } = Path.Combine(Directory, "log.txt");
 
+    /// <summary>
+    /// Nothing goes to the log file: for the offline checks, which break things on purpose and mustn't leave alarming lines
+    /// in the installed GearTray's log (or make %APPDATA%\GearTray for them).
+    /// </summary>
+    public static bool NoFile { get; set; }
+
     /// <summary>Also echo log lines to stdout (CLI mode).</summary>
     public static bool Echo { get; set; }
 
@@ -51,7 +57,7 @@ public static class Log
         string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {(Tag is null ? "" : $"({Tag}) ")}{msg}";
         lock (Gate)
         {
-            try
+            if (!NoFile) try
             {
                 System.IO.Directory.CreateDirectory(Directory);
                 var fi = new FileInfo(FilePath);

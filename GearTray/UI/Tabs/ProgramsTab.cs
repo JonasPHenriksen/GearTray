@@ -52,7 +52,7 @@ internal sealed class ProgramsTab : SettingsTab
     {
         Tray.SaveSettings();
         Tray.ApplyProgramProfiles(force: true);
-        _ = LoadAsync();
+        _ = Load();
         Status("Program profiles saved.");
     }
 
@@ -67,7 +67,7 @@ internal sealed class ProgramsTab : SettingsTab
     /// <summary>The tray lives on: without this it would keep the closed window reachable until the profile next changes.</summary>
     public override void Closed() => Tray.ProfileChanged -= ShowNow;
 
-    public override Task LoadAsync()
+    protected override Task LoadAsync()
     {
         _list.Items.Clear();
         foreach (var p in Tray.Settings.ProgramProfiles) _list.Items.Add(p);

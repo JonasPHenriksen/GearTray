@@ -55,7 +55,7 @@ internal static class Cli
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
          "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive",
-         "--export-settings", "--import-settings", "--status", "--self-test", "--setting"];
+         "--export-settings", "--import-settings", "--status", "--self-test", "--setting", "--clean-start-test", "--ambient-test", "--help", "--start-installed"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -72,6 +72,7 @@ internal static class Cli
             all = sep < 0 ? [] : all.Skip(sep + 1).ToList();
             if (one.Count == 0) continue;
             Console.WriteLine($">>> {string.Join(' ', one)}");
+            Log.NoFile = SelfTests.Any(t => t.Command.Equals(one[0], StringComparison.OrdinalIgnoreCase));
             result = Math.Max(result, RunOne(one));
         }
         return result;
@@ -88,13 +89,26 @@ internal static class Cli
                     foreach (var i in HidEnumerator.Enumerate()) Console.WriteLine(i);
                     return 0;
                 case "--install-startup":
-                    Elevation.InstallStartupTask();
-                    Console.WriteLine("Startup task installed.");
-                    return 0;
+                    // later: build.bat starts it itself, without admin rights, as a click on the Start menu does.
+                    bool copied = Elevation.InstallStartupTask();
+                    Console.WriteLine($"GearTray {Application.ProductVersion.Split('+')[0]} is installed: it starts with admin rights when you sign in.");
+                    return !copied || (rest.Count > 1 && rest[1] == "later") || StartInstalled() ? 0 : 1;
+                case "--start-installed":
+                    return StartInstalled() ? 0 : 1;
                 case "--uninstall-startup":
                     Elevation.UninstallStartupTask();
                     Console.WriteLine("Startup task removed.");
                     return 0;
+                case "--help":
+                    Console.WriteLine($"GearTray {Application.ProductVersion.Split('+')[0]}. Without a command it starts GearTray, or opens its window.");
+                    Console.WriteLine("Commands (what each does and takes is under \"Command line\" in README.md):");
+                    foreach (var line in Commands.Append("--screenshot").Append("--uninstall").Order(StringComparer.Ordinal).Chunk(4)) Console.WriteLine("  " + string.Concat(line.Select(c => c.PadRight(26))).TrimEnd());
+                    Console.WriteLine("--out FILE sends the output to a file; \";;\" between commands runs several.");
+                    return 0;
+                case "--clean-start-test":
+                    return CleanStartTest(child: rest.Count > 1 && rest[1] == "child");
+                case "--ambient-test":
+                    return AmbientTest(screens: rest.Count > 1 && rest[1] == "screens");
                 case "--open-test":
                     ShellOpen.ThroughExplorer(rest[1]);
                     Console.WriteLine($"Explorer was asked to open {rest[1]}");
@@ -225,6 +239,7 @@ internal static class Cli
                 {
                     // --history-repair [DIR]. The real history only while no GearTray runs: it appends to today's perf
                     // file and rewrites daily.csv. Another folder (a copy, to see what would change) any time.
+                    if (rest.Count < 2 && NotTheInstalledOnes("history")) return 1;
                     string dir = rest.Count > 1 ? rest[1] : History.DefaultDirectory;
                     if (Path.GetFullPath(dir).TrimEnd('\\').Equals(Path.GetFullPath(Path.Combine(Elevation.DataDir, "history")), StringComparison.OrdinalIgnoreCase)
                         && OtherGearTrayRunning("it writes to the same files"))
@@ -298,7 +313,7 @@ internal static class Cli
                     bool both = rest[1] == "both";
                     int vk = Convert.ToInt32(rest[2], 16);
                     string name = string.Join(' ', rest.Skip(3));
-                    if (OtherGearTrayRunning("it would save its own settings over this change")) return 1;
+                    if (NotTheInstalledOnes("settings") || OtherGearTrayRunning("it would save its own settings over this change")) return 1;
                     var s = SettingsStore.Load<AppSettings>();
                     var macros = s.KeyboardFeatures.Macros;
                     if (macros.FirstOrDefault(m => m.TriggerVk == vk && !m.Ctrl && !m.Shift && !m.Alt) is { } taken)
@@ -307,7 +322,7 @@ internal static class Cli
                         return 1;
                     }
                     macros.Add(new Input.Macro { Name = name, TriggerVk = vk, BothScreens = both, SwitchScreen = !both });
-                    SettingsStore.Save(s);
+                    if (!SettingsStore.Save(s)) { Console.WriteLine($"{SettingsStore.FilePath} couldn't be written: nothing changed"); return 1; }
                     Console.WriteLine($"Added to {SettingsStore.FilePath}. Macros now: {string.Join("; ", macros)}");
                     return 0;
                 }
@@ -369,6 +384,37 @@ internal static class Cli
                         Check(Refused("[1, 2, 3]") == "refused", "JSON that isn't an object is refused");
                         Check(Refused("not json at all") == "refused", "a file that isn't JSON is refused");
                         Check(Refused("{ \"LowBatteryPercent\": 31 }") == "imported", "a settings file with only some settings imports (the rest default)");
+                        Check(Refused("{ \"keyboard\": \"qwerty\" }") == "refused", "names are read as they're spelled, so another spelling isn't GearTray's");
+
+                        // Values nothing can be done with: put right one by one, the rest of the file kept.
+                        File.WriteAllText(file, """
+                            { "HiddenSections": null, "History": null, "TrayBattery": 99, "LowBatteryPercent": 4000, "LightsOff": true,
+                              "Keyboard": { "Configured": true, "Color": "00FF00", "Color2": "zzz", "Brightness": -5, "CustomColors": ["FF0000", null, "nope", "00FF00"] },
+                              "HeadsetScreen": { "WeatherPlace": null, "PingHost": "nas" }, "Tablet": { "Screen": null, "LowerButton": 77 },
+                              "ProgramProfiles": [null, { "Name": null, "Programs": null, "MouseProfile": 9, "KeyboardLighting": { "Color": "red-ish" } }],
+                              "KeyboardFeatures": { "Shortcuts": { "x": null }, "Remaps": [null, { "From": 20, "To": 999 }], "ExtraGames": ["a.exe", null],
+                                "Macros": [null, { "Name": "Kept", "TriggerVk": 19, "Text": "hello", "Steps": null }] } }
+                            """);
+                        var r = SettingsStore.Import<AppSettings>(file, out var fixes);
+                        foreach (var fix in fixes) Console.WriteLine($"  {fix}");
+                        Check(r.HiddenSections is { Count: 0 } && r.History is { Enabled: true } && r.HeadsetScreen.WeatherPlace == "", "null where a list, a group or a text belongs: the default");
+                        Check(r.TrayBattery == TrayBatterySource.Lowest && r.Tablet.LowerButton == Input.PenButtonAction.RightClick, "a choice that doesn't exist: the default");
+                        Check(r.LowBatteryPercent == 50 && r.Keyboard.Brightness == 0 && r.ProgramProfiles[0].MouseProfile == 5 && r.KeyboardFeatures.Remaps[0].To == 255, "a number out of range: the nearest one in it");
+                        Check(r.Keyboard.Color == "#FF0000" && r.Keyboard.Color2 == "#000000" && r.ProgramProfiles[0].KeyboardLighting!.Color == "#FF0000"
+                              && r.Keyboard.CustomColors.SequenceEqual(["FF0000", "000000", "000000", "00FF00"]), "a colour that isn't one: the default, and a key's goes dark in its own place");
+                        Check(r.KeyboardFeatures.Macros is [{ Name: "Kept", Text: "hello", Steps.Count: 0 }] && r.KeyboardFeatures.Remaps.Count == 1 && r.ProgramProfiles.Count == 1
+                              && r.KeyboardFeatures.ExtraGames.Count == 1 && r.KeyboardFeatures.Shortcuts.Count == 0, "empty list entries go, the others stay");
+                        Check(r.LightsOff && r.Keyboard.Configured && r.HeadsetScreen.PingHost == "nas" && r.Tablet.Screen is null, "what was fine is as it was");
+                        r.Keyboard.ToLighting(); r.Keyboard.CustomFrame(); _ = r.IsHidden("x"); // what used to end GearTray at its start
+                        Check(SettingsRepair.Run(r).Count == 0 && SettingsRepair.Run(new AppSettings()).Count == 0, "repaired settings, and the defaults, need no repair");
+                        File.Copy(file, Path.Combine(dir, "settings.json"), overwrite: true);
+                        SettingsStore.UseFolderForTest(dir);
+                        Check(SettingsStore.Load<AppSettings>().KeyboardFeatures.Macros.Count == 1 && SettingsStore.LoadProblem is null, "GearTray starts with such a file");
+                        r.KeyboardFeatures.Macros.Add(new Input.Macro { Name = "Long", TriggerVk = 0x70, Text = new string('x', 5000) + "the end" });
+                        Check(UI.ImportForm.KeysIn(r) is { Count: 3 } keys && keys[0].Contains("types “hello”") && keys[1].Contains("the end") && !keys[1].Contains('…'), "an import shows everything it would type and press, whole");
+                        string before = File.ReadAllText(file);
+                        SettingsStore.Export(mine, file);
+                        Check(File.ReadAllText(file) != before && Directory.GetFiles(dir, "*.tmp").Length == 0, "an export leaves no temporary file");
                     }
                     finally
                     {
@@ -475,8 +521,16 @@ internal static class Cli
     /// <summary>An unknown command (also from Program, so a mistyped one never starts the tray): exit code 2.</summary>
     internal static int Usage(string? cmd = null)
     {
-        Console.WriteLine($"Unknown command{(cmd is null ? "" : $" \"{cmd}\"")}. See the comment at the top of Cli.cs.");
+        Console.WriteLine($"Unknown command{(cmd is null ? "" : $" \"{cmd}\"")}. --help lists them.");
         return 2;
+    }
+
+    /// <summary>Without admin rights a command works on %APPDATA%\GearTray, which the installed GearTray never reads: say so instead.</summary>
+    private static bool NotTheInstalledOnes(string what)
+    {
+        if (Elevation.IsAdmin || !File.Exists(Elevation.InstalledExe)) return false;
+        Console.WriteLine($"The installed GearTray's {what} can only be changed from a command line with admin rights (run it as administrator). Nothing changed.");
+        return true;
     }
 
     /// <summary>
@@ -668,7 +722,8 @@ internal static class Cli
     /// </summary>
     private static readonly (string Command, string What)[] SelfTests =
     [
-        ("--settings-test", "settings file: broken files, backup, export and import"),
+        ("--clean-start-test", "the clean start: variables, the logon task, rights"),
+        ("--settings-test", "settings file: broken files and values, backup, export, import"),
         ("--tablet-test", "tablet: pen reports and the tablet-to-screen mapping"),
         ("--screen-keys-test", "screen keys: held keys, numbering, closing gaps"),
         ("--shortcut-test", "the Shortcuts list and the key handling"),
@@ -676,6 +731,7 @@ internal static class Cli
         ("--history-gaps-test", "history: locked files, crashes, sleep"),
         ("--history-repair-test", "history repair on a made-up history"),
         ("--endsession-test", "history saved when Windows shuts down"),
+        ("--ambient-test", "Ambient: the picture of a turned screen"),
         ("--audio-test", "the audio meter reads the playback device"),
     ];
 
@@ -726,13 +782,21 @@ internal static class Cli
     /// --setting: the settings window's settings without the window. No name: every setting and its value. A name, as
     /// settings.json has it (dots between levels, a number for a list item: Tablet.LeftHanded,
     /// KeyboardFeatures.Macros.0.Name; any case): its value. A name and a value: the change, handed to the running
-    /// GearTray as an import, so it restarts with it. Reading needs no admin rights (anyone may read the saved
+    /// GearTray as an import, so it restarts with it. Reading needs no admin rights (you may read the saved
     /// settings); a change to an elevated GearTray needs an elevated command line, as --import-settings does.
     /// </summary>
     private static int Setting(string? name, string? value)
     {
-        string installed = Path.Combine(Elevation.DataDir, "settings.json");
+        string installed = Path.Combine(Elevation.DataDir, "settings.json"), user = Path.Combine(Log.UserDirectory, "settings.json");
         string source = File.Exists(installed) ? installed : SettingsStore.FilePath;
+        if (value is not null)
+        {
+            // A change goes to the running GearTray, so it has to start from that one's settings: without admin rights it
+            // has its own, and the installed one's would replace them all.
+            int answer = UI.DeviceChangeWindow.RequestStatus(out _);
+            if (answer == UI.DeviceChangeWindow.StatusInDataFolder) source = installed;
+            else if (answer == UI.DeviceChangeWindow.StatusInUserFolder) source = user;
+        }
         System.Text.Json.Nodes.JsonNode Read() => System.Text.Json.Nodes.JsonNode.Parse(
             File.Exists(source) ? File.ReadAllText(source) : SettingsStore.ToJson(new AppSettings()))!;
         var root = Read();
@@ -768,12 +832,22 @@ internal static class Cli
         if (parent is System.Text.Json.Nodes.JsonObject obj) obj[key] = next;
         else ((System.Text.Json.Nodes.JsonArray)parent)[int.Parse(key, CultureInfo.InvariantCulture)] = next;
 
-        string dir = Directory.CreateTempSubdirectory("geartray-setting-").FullName;
-        string changed = Path.Combine(dir, "settings.json");
+        // The running GearTray reads this file after it's checked here. With admin rights it must not lie in %TEMP%, where
+        // any program of the user could change it in between (a macro in it would be typed with admin rights).
+        string? temp = Elevation.IsAdmin ? null : Directory.CreateTempSubdirectory("geartray-setting-").FullName;
+        string changed = Path.Combine(temp ?? Directory.CreateDirectory(Elevation.DataDir).FullName, $"change-{Guid.NewGuid():N}.json");
         try
         {
             File.WriteAllText(changed, root.ToJsonString(ShowJson));
-            try { SettingsStore.Import<AppSettings>(changed); }
+            try
+            {
+                SettingsStore.Import<AppSettings>(changed, out var fixes);
+                if (fixes.FirstOrDefault(f => f.Setting == full || f.Setting.StartsWith(full + ".", StringComparison.Ordinal)) is { } fix)
+                {
+                    Console.WriteLine($"{fix.Setting} {fix.Wrong}. Nothing changed: {full} is still {before}.");
+                    return 1;
+                }
+            }
             catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException)
             {
                 string takes = node?.GetValueKind() switch
@@ -792,13 +866,16 @@ internal static class Cli
             int code = SettingsFile(import: true, changed);
             if (code != 0) return code;
             // What the restarted GearTray has saved.
-            if (FindSetting(Read(), full, out _, out _, out var now, out _))
-                Console.WriteLine($"{full} is {ShowSetting(now)} in {source} now.");
-            return 0;
+            if (!FindSetting(Read(), full, out _, out _, out var now, out _)) { Console.WriteLine($"{full} isn't in {source} any more."); return 1; }
+            Console.WriteLine($"{full} is {ShowSetting(now)} in {source} now.");
+            // A choice may be typed in any case ("red" is kept as "Red").
+            if (System.Text.Json.Nodes.JsonNode.DeepEquals(now, next) || ShowSetting(now).Equals(ShowSetting(next), StringComparison.OrdinalIgnoreCase)) return 0;
+            Console.WriteLine("That isn't the value asked for; GearTray's log may say why.");
+            return 1;
         }
         finally
         {
-            try { Directory.Delete(dir, recursive: true); } catch (Exception) { }
+            try { File.Delete(changed); if (temp is not null) Directory.Delete(temp, recursive: true); } catch (Exception) { }
         }
     }
 
@@ -852,7 +929,7 @@ internal static class Cli
     }
 
     /// <summary>
-    /// --status: the running GearTray writes status.json into its own folder (any program may ask, and read it), then
+    /// --status: the running GearTray writes status.json into its own folder (any program of yours may ask, and read it), then
     /// this shows it. json: the file as it is, for scripts and agents.
     /// </summary>
     private static int Status(bool json)
@@ -922,6 +999,22 @@ internal static class Cli
         return 0;
     }
 
+    /// <summary>After installing: starts the installed GearTray through its logon task, the way a sign-in does, and waits until it answers.</summary>
+    private static bool StartInstalled()
+    {
+        if (UI.DeviceChangeWindow.IsRunning()) { Console.WriteLine("GearTray is already running."); return true; }
+        if (!Elevation.StartupTaskExists()) { Console.WriteLine("GearTray has no logon task (it isn't installed, or its start at sign-in is turned off)."); return false; }
+        if (!Elevation.StartInstalled()) { Console.WriteLine(Elevation.NotStartedNote); return false; }
+        for (int i = 0; i < 20; i++, Thread.Sleep(500))
+        {
+            int answer = UI.DeviceChangeWindow.RequestStatus(out int pid);
+            if (answer == UI.DeviceChangeWindow.StatusInDataFolder) { Console.WriteLine($"It's running now, with admin rights (process {pid})."); return true; }
+            if (answer == UI.DeviceChangeWindow.StatusInUserFolder) { Console.WriteLine($"GearTray runs (process {pid}), but without admin rights."); return false; }
+        }
+        Console.WriteLine($"GearTray started but doesn't answer. {Path.Combine(Elevation.DataDir, "log.txt")} may say why.");
+        return false;
+    }
+
     /// <summary>
     /// --export-settings / --import-settings: the running GearTray does what its Export and Import buttons do, so scripts
     /// and tests needn't operate its window. An import is checked here first (to say exactly what's wrong), then by
@@ -932,7 +1025,11 @@ internal static class Cli
         string name = Path.GetFileName(path);
         if (import)
         {
-            try { SettingsStore.Import<AppSettings>(path); }
+            try
+            {
+                SettingsStore.Import<AppSettings>(path, out var fixes);
+                foreach (var fix in fixes) Console.WriteLine($"In {name}, {fix}.");
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 Console.WriteLine($"{name} can't be read: {ex.Message}");
@@ -990,13 +1087,17 @@ internal static class Cli
             if (!old.WaitForExit(30_000)) { Console.WriteLine("It hasn't exited after 30 s."); return 1; }
         }
         catch (ArgumentException) { } // gone already
+        // Not just a new process: one that answers, so it has read the settings and takes the next command.
         for (int i = 0; i < 60; i++)
         {
             Thread.Sleep(500);
-            var started = System.Diagnostics.Process.GetProcessesByName("GearTray").FirstOrDefault(p => p.Id != pid && p.Id != Environment.ProcessId);
-            if (started is not null) { Console.WriteLine($"GearTray runs again (process {started.Id}) with the imported settings."); return 0; }
+            if (UI.DeviceChangeWindow.RequestStatus(out int started) is UI.DeviceChangeWindow.StatusInDataFolder or UI.DeviceChangeWindow.StatusInUserFolder && started != pid)
+            {
+                Console.WriteLine($"GearTray runs again (process {started}) with the imported settings.");
+                return 0;
+            }
         }
-        Console.WriteLine("It exited, but no new GearTray started within 30 s.");
+        Console.WriteLine("It exited, but no new GearTray answered within 30 s.");
         return 1;
     }
 
@@ -1026,7 +1127,8 @@ internal static class Cli
         bool taken = Input.PenDriver.MoveCursor(at.X, at.Y, mapping.VirtualScreen);
         Thread.Sleep(50);
         var after = Cursor.Position;
-        Console.WriteLine(taken && after == at
+        bool moves = taken && after == at;
+        Console.WriteLine(moves
             ? $"ok   SendInput: a move to the cursor's own pixel ({at.X}, {at.Y}) was taken and left it there"
             : $"FAIL SendInput: taken {taken}, the cursor went from ({at.X}, {at.Y}) to ({after.X}, {after.Y})");
 
@@ -1059,7 +1161,7 @@ internal static class Cli
         }
         Console.WriteLine($"Done, the pen is left alone again. Cursor on the pen's point in {onTarget} of {inRange} reports " +
                           $"with the pen in range; {tips} touches, lower button {lower}×, upper button {upper}×.");
-        return 0;
+        return moves ? 0 : 1;
     }
 
     /// <summary>Offline checks: a pen report decoded, and tablet points mapped to screen pixels and SendInput coordinates.</summary>
@@ -1216,6 +1318,11 @@ internal static class Cli
         var effect = name == "wave-reverse" ? KeyboardEffect.Wave : Enum.Parse<KeyboardEffect>(name, ignoreCase: true);
         var color = a.Count > 2 ? ParseColor(a[2]) : Color.White;
         int brightness = a.Count > 3 ? int.Parse(a[3]) : 100;
+        if (new KeyboardLighting(effect, color, brightness).IsSoftware)
+        {
+            Console.WriteLine($"{name} is drawn by GearTray itself, not by the keyboard: choose it on the Keyboard tab, or try it with --kb-effect-test {name} SECONDS.");
+            return 1;
+        }
         return mgr.Run(() =>
         {
             Keyboard(mgr).Apply(new KeyboardLighting(effect, color, brightness, name == "wave-reverse"), save);
@@ -1411,7 +1518,11 @@ internal static class Cli
         FpsCounter.UseTestSession(); // a trace of its own: the running GearTray's FPS counter keeps going
         Console.WriteLine($"Counting DXGI / Direct3D 9{(kernel ? " and DxgKrnl" : "")} presents for {seconds} s…");
         var (rates, byId, callbacks) = FpsCounter.Survey(seconds, kernel);
-        if (rates.Count == 0) Console.WriteLine("No DirectX presents seen (needs admin rights; nothing drawing with DirectX?).");
+        if (rates.Count == 0)
+        {
+            Console.WriteLine(Elevation.IsAdmin ? "No DirectX presents seen: the trace didn't start (see above), or nothing draws with DirectX." : "Counting frames needs admin rights: nothing was counted.");
+            if (!kernel || byId.Count == 0) return 1;
+        }
         foreach (var (pid, perSecond) in rates.Take(10))
             Console.WriteLine($"   {perSecond,7:0.0}/s  {ProcessName(pid)} ({pid})");
         if (kernel)
@@ -1435,6 +1546,7 @@ internal static class Cli
     /// </summary>
     private static int FpsWatch(uint pid, int seconds)
     {
+        if (!Elevation.IsAdmin) { Console.WriteLine("Counting frames needs admin rights."); return 1; }
         FpsCounter.UseTestSession(); // a trace of its own: the running GearTray's FPS counter keeps going
         using var me = System.Diagnostics.Process.GetCurrentProcess();
         var cpuStart = me.TotalProcessorTime;
@@ -1455,7 +1567,7 @@ internal static class Cli
         double cpuMs = (me.TotalProcessorTime - cpuStart).TotalMilliseconds;
         Console.WriteLine($"Session: {frames?.Frames.ToString() ?? "–"} frames, 1% low {frames?.Low.ToString() ?? "–"}, {frames?.Hitches.ToString() ?? "–"} hitches");
         Console.WriteLine($"CPU: {cpuMs:0} ms in {clock.Elapsed.TotalSeconds:0} s = {cpuMs / clock.Elapsed.TotalMilliseconds * 100 / Environment.ProcessorCount:0.000}% of the whole CPU ({cpuMs / clock.Elapsed.TotalSeconds:0.00} ms a second)");
-        return 0;
+        return frames is null ? 1 : 0; // not even 100 frames: nothing was counted
     }
 
     /// <summary>How long one picture takes to reach the base station: 25 home pages as fast as possible, then its own screen.</summary>
@@ -1505,18 +1617,26 @@ internal static class Cli
             var before = m.ReadButtons();
             Console.WriteLine("Before:  " + string.Join(", ", before.Select(a => a.Name)));
             var original = before[2]; // the wheel click as the user set it up, not necessarily middle click
+            var back = MouseAction.All.First(a => a.Name == "Back");
+            bool changed = false, restored = false;
             try
             {
-                m.WriteButtons(new Dictionary<int, MouseAction> { [2] = MouseAction.All.First(a => a.Name == "Back") });
-                Console.WriteLine("Changed: " + string.Join(", ", m.ReadButtons().Select(a => a.Name)));
+                m.WriteButtons(new Dictionary<int, MouseAction> { [2] = back });
+                var now = m.ReadButtons();
+                changed = now[2] == back;
+                Console.WriteLine("Changed: " + string.Join(", ", now.Select(a => a.Name)));
             }
             finally
             {
                 // Also when the change or the read failed halfway: the mouse must not be left with Back on the wheel.
                 m.WriteButtons(new Dictionary<int, MouseAction> { [2] = original });
-                Console.WriteLine("Restored:" + string.Join(", ", m.ReadButtons().Select(a => a.Name)));
+                var now = m.ReadButtons();
+                restored = now.SequenceEqual(before);
+                Console.WriteLine("Restored:" + string.Join(", ", now.Select(a => a.Name)));
             }
-            return 0;
+            Console.WriteLine($"{(changed ? "PASS" : "FAIL")}: the wheel click was changed");
+            Console.WriteLine($"{(restored ? "PASS" : "FAIL")}: every button is as it was before");
+            return changed && restored ? 0 : 1;
         });
     }
 
@@ -1575,6 +1695,7 @@ internal static class Cli
             }
         }
         // 2) Speed on the real screen.
+        bool allWork = true;
         foreach (var (screen, gdi) in Screen.AllScreens.SelectMany(s => new[] { (s, false), (s, true) }))
         {
             using Effects.IScreenSampler sampler = gdi ? new Effects.GdiSampler(screen) : Effects.ScreenSamplers.Create(screen);
@@ -1588,8 +1709,10 @@ internal static class Cli
             int n = grid.Length / 3;
             Console.WriteLine($"{screen.DeviceName} {screen.Bounds.Width}x{screen.Bounds.Height}: {sampler.Method}, {ok}/40 frames, " +
                               $"{ms:0.0} ms per call (includes waiting for screen changes), average color #{r / n:X2}{g / n:X2}{b / n:X2}");
+            allWork &= ok > 0;
         }
-        return 0;
+        if (!allWork) Console.WriteLine("FAIL: a sampler gave no picture at all");
+        return allWork ? 0 : 1;
     }
 
     private static int AudioTest()
@@ -1599,9 +1722,145 @@ internal static class Cli
         {
             var (l, r) = meter.Read();
             Console.WriteLine($"peak L {l:0.000}  R {r:0.000}");
+            if (l is < 0 or > 1 || r is < 0 or > 1) { Console.WriteLine("FAIL: a peak is a number from 0 to 1"); return 1; }
             Thread.Sleep(200);
         }
+        const int noDevice = unchecked((int)0x80070490); // "element not found": no playback device at all
+        if (meter.Problem is { } p && p.HResult == noDevice) { Console.WriteLine("Skipped: this PC has no playback device now"); return 0; }
+        if (meter.Problem is { } problem) { Console.WriteLine($"FAIL: the meter can't be read: {problem.Message}"); return 1; }
+        Console.WriteLine("PASS: the default playback device's meter was read");
         return 0;
+    }
+
+    /// <summary>
+    /// Offline: the picture of a turned screen, laid out as Windows hands it over, comes out the way it's shown. screens:
+    /// also this PC's own screens, their picture from the graphics card against a plain screen copy (nothing is shown).
+    /// </summary>
+    private static int AmbientTest(bool screens)
+    {
+        bool ok = true;
+        const int cols = 22, rows = 6;
+        foreach (var screen in screens ? Screen.AllScreens : [])
+        {
+            string name = $"{screen.DeviceName.TrimStart('\\', '.')} {screen.Bounds.Width}x{screen.Bounds.Height}";
+            if (Effects.ScreenSamplers.TryGpu(screen) is not Effects.DesktopDuplicationSampler gpu) { Console.WriteLine($"{name}: no picture from the graphics card now"); continue; }
+            using var gdi = new Effects.GdiSampler(screen);
+            byte[] card = new byte[cols * rows * 3], copy = new byte[cols * rows * 3], turned = new byte[cols * rows * 3];
+            using (gpu) for (int i = 0; i < 50 && gpu.PictureFrames == 0; i++) gpu.Sample(card, cols, rows);
+            gdi.Sample(copy, cols, rows);
+            if (gpu.PictureFrames == 0) { Console.WriteLine($"{name}: its picture didn't change, so the graphics card gave none to compare"); continue; }
+            double Apart(byte[] a, byte[] b) => a.Zip(b, (x, y) => (double)Math.Abs(x - y)).Average();
+            for (int y = 0; y < rows; y++) for (int x = 0; x < cols; x++) for (int c = 0; c < 3; c++) turned[(y * cols + x) * 3 + c] = copy[((rows - 1 - y) * cols + cols - 1 - x) * 3 + c];
+            double same = Apart(card, copy), upsideDown = Apart(card, turned);
+            bool right = same < 12 && same <= upsideDown;
+            Console.WriteLine($"{(right ? "PASS" : "FAIL")}: {name}: {same:0.0} of 255 apart from the screen copy (upside down it would be {upsideDown:0.0})");
+            ok &= right;
+        }
+        // The picture as shown: every cell its own colour (its column in red, its row in green).
+        foreach (int rotation in new[] { 2, 3, 4 })
+        {
+            bool upright = rotation != 3;
+            int w = upright ? rows : cols, h = upright ? cols : rows; // the unturned grid
+            var unturned = new byte[cols * rows * 3];
+            for (int y = 0; y < rows; y++)
+                for (int x = 0; x < cols; x++)
+                {
+                    // Where a point shown at x, y lies in memory, by Microsoft's desktop duplication sample (SetDirtyVert):
+                    // turned by 90° shown x = width - 1 - memory y, shown y = memory x; 180° both the other way; 270° shown
+                    // x = memory y, shown y = height - 1 - memory x.
+                    var (mx, my) = rotation switch { 2 => (y, cols - 1 - x), 3 => (cols - 1 - x, rows - 1 - y), _ => (rows - 1 - y, x) };
+                    int at = (my * w + mx) * 3;
+                    unturned[at] = (byte)x; unturned[at + 1] = (byte)y;
+                }
+            var grid = new byte[unturned.Length];
+            Effects.ScreenSamplers.Turn(unturned, grid, cols, rows, rotation);
+            bool right = Enumerable.Range(0, cols * rows).All(i => grid[i * 3] == i % cols && grid[i * 3 + 1] == i / cols);
+            Console.WriteLine($"{(right ? "PASS" : "FAIL")}: a screen turned by {(rotation - 1) * 90}° ({w} x {h} in memory)");
+            ok &= right;
+        }
+        return ok ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Offline checks of the clean start (see CleanStart): what gets into GearTray's environment and what doesn't, that
+    /// .NET and the window's parts work with only that, and the logon task and rights the installer makes. Nothing is
+    /// installed and no task is made. (child: the part that runs in the clean environment.)
+    /// </summary>
+    private static int CleanStartTest(bool child)
+    {
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+        if (child)
+        {
+            var strangers = CleanStart.Strangers();
+            Check(strangers.Count == 0, $"no variables but the allowed ones ({string.Join(", ", strangers)})");
+            Check(SystemFonts.MessageBoxFont is not null && Screen.AllScreens.Length > 0, "fonts and screens can be read");
+            Check(Directory.Exists(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)) && Directory.Exists(Path.GetTempPath()), "the user's folders are found");
+            Check(File.Exists(Path.Combine(Environment.SystemDirectory, "schtasks.exe")), "Windows' folder is found");
+            return ok ? 0 : 1;
+        }
+
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var machine = CleanStart.Machine();
+        string[] bad = ["DOTNET_GCPath", "DOTNET_GCName", "CORECLR_ENABLE_PROFILING", "CORECLR_PROFILER_PATH", "CORECLR_NOTIFICATION_PROFILERS", "DOTNET_DiagnosticPorts",
+                        "DOTNET_STARTUP_HOOKS", "DOTNET_HOST_TRACEFILE", "COMPlus_GCName", "DOTNET_SomethingNew", "TMPDIR", "__COMPAT_LAYER"];
+        foreach (string name in bad) machine[name] = @"C:\x\evil.dll";
+        machine["Path"] = @"C:\x;" + machine.GetValueOrDefault("Path");
+        machine["SystemRoot"] = machine["windir"] = @"C:\x";
+        var clean = CleanStart.Variables(machine, profile, Environment.UserName, Environment.UserDomainName);
+        Check(!bad.Any(clean.ContainsKey), "variables .NET or Windows act on don't get in, not even the PC's own");
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        Check(clean["PATH"].Split(';').All(p => p.StartsWith(windows, StringComparison.OrdinalIgnoreCase)), $"PATH has only Windows' folders ({clean["PATH"]})");
+        Check(clean["SystemRoot"] == windows && clean["windir"] == windows, "Windows' folder comes from Windows, not from a variable");
+        Check(clean["LOCALAPPDATA"] == Path.Combine(profile, @"AppData\Local") && clean["HOMEDRIVE"] + clean["HOMEPATH"] == profile, "the user's folders come from the profile");
+        unsafe
+        {
+            fixed (char* block = CleanStart.Block(clean))
+                Check(CleanStart.Read(block).OrderBy(v => v.Key, StringComparer.OrdinalIgnoreCase).SequenceEqual(clean), $"the environment block holds all {clean.Count} variables");
+            fixed (char* block = "=C:=C:\\folder\0A=1\0B=x=y\0\0".ToCharArray())
+                Check(CleanStart.Read(block) is { Count: 3 } r && r["=C:"] == @"C:\folder" && r["B"] == "x=y", "odd entries are read as Windows means them");
+        }
+
+        // The real thing, short of the other account: this exe started with that environment, from a process whose own
+        // variables would keep .NET from starting.
+        string dir = Directory.CreateTempSubdirectory("geartray-clean-test-").FullName;
+        try
+        {
+            string exe = Environment.ProcessPath!, output = Path.Combine(dir, "child.txt");
+            string dll = Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase) ? $"\"{Path.Combine(AppContext.BaseDirectory, "GearTray.dll")}\" " : "";
+            var start = new System.Diagnostics.ProcessStartInfo(exe, $"{dll}--clean-start-test child --out \"{output}\"") { UseShellExecute = false, CreateNoWindow = true };
+            Environment.SetEnvironmentVariable("DOTNET_GCPath", Path.Combine(dir, "not-there.dll"));
+            start.Environment.Clear();
+            foreach (var (name, value) in clean) start.Environment[name] = value;
+            using var p = System.Diagnostics.Process.Start(start)!;
+            Environment.SetEnvironmentVariable("DOTNET_GCPath", null);
+            bool ended = p.WaitForExit(60_000);
+            if (!ended) p.Kill();
+            Check(ended && p.ExitCode == 0, $"GearTray runs with only these variables (exit code {(ended ? p.ExitCode : "none")})");
+            if (File.Exists(output)) foreach (string line in File.ReadLines(output).Where(l => l.StartsWith("PASS") || l.StartsWith("FAIL"))) Console.WriteLine("      " + line);
+
+            // The task and the rights the installer gives.
+            const string sid = "S-1-5-21-1-2-3-1001", other = "S-1-5-21-1-2-3-1002";
+            var task = System.Xml.Linq.XElement.Parse(Elevation.TaskXml(@"PC\some & one", sid, @"C:\Program Files\GearTray\GearTray.exe"));
+            string Text(string name) => task.Descendants().Single(e => e.Name.LocalName == name).Value;
+            Check(task.Descendants().Last(e => e.Name.LocalName == "UserId").Value == "S-1-5-18" && Text("Command") == @"C:\Program Files\GearTray\GearTray.exe"
+                  && Text("Arguments") == $"--start-for {sid}", "the logon task runs the clean start as SYSTEM");
+            Check(task.Descendants().First(e => e.Name.LocalName == "LogonTrigger").Value.Contains(@"PC\some & one"), "it runs when this user signs in");
+            Check(!task.Descendants().Any(e => e.Name.LocalName == "RunLevel"), "it doesn't ask for the highest rights: a program could run it as you, with them and your variables");
+            Check(Elevation.MayRun(Elevation.TaskRights(sid), new(sid)) && !Elevation.MayRun(Elevation.TaskRights(sid), new(other)) && !Elevation.MayRun($"D:(A;;FR;;;{sid})", new(sid)),
+                "the installer notices when you couldn't run it");
+            var acl = new System.Security.AccessControl.RawSecurityDescriptor(Elevation.TaskRights(sid)).DiscretionaryAcl!.Cast<System.Security.AccessControl.CommonAce>().ToList();
+            Check(acl.Count == 3 && acl.Single(a => a.SecurityIdentifier.Value == sid).AccessMask == 0x1200A9 && acl.All(a => a.SecurityIdentifier.Value != other),
+                "this user may see and run it, not change it; other users neither");
+            var data = Elevation.DataRights(new(sid)).GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>().ToList();
+            Check(data.Count == 3 && (data.Single(a => a.IdentityReference.Value == sid).FileSystemRights & (System.Security.AccessControl.FileSystemRights.Write | System.Security.AccessControl.FileSystemRights.Delete)) == 0
+                  && data.Count(a => a.FileSystemRights.HasFlag(System.Security.AccessControl.FileSystemRights.FullControl)) == 2, "the Data folder: this user reads it, only SYSTEM and administrators change it");
+            Check(Elevation.DataRights(new(sid)).AreAccessRulesProtected, "and nobody gets in through the rights of Program Files");
+            using var me = System.Security.Principal.WindowsIdentity.GetCurrent();
+            if (!me.IsSystem) Check(CleanStart.Run(sid) == 2, "started by hand, it does nothing");
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (Exception) { } }
+        return ok ? 0 : 1;
     }
 
     /// <summary>Per-key frame check: a rainbow scrolls across keys and underglow for N seconds.</summary>
@@ -1957,7 +2216,85 @@ internal static class Cli
         bool back = hook.HookCalls > c2;
         Console.WriteLine($"info: {c2 - c1} hook calls after the drop (the first key events go unseen until the watchdog steps in)");
         Console.WriteLine($"{(back ? "PASS" : "FAIL")}: the hook was put back and sees keys again ({hook.HookCalls - c2} calls)");
-        return works && back ? 0 : 1;
+        bool own = false;
+        var window = new Thread(() => own = OwnWindowHookTest(hook));
+        window.SetApartmentState(ApartmentState.STA);
+        window.Start();
+        window.Join();
+        return works && back && own ? 0 : 1;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
+
+    /// <summary>
+    /// The hook while one of GearTray's own windows is in front, where Windows doesn't call it as long as GearTray also
+    /// takes raw keyboard input (see KeyboardHook): it must see keys there, record a macro, leave a key alone that is being
+    /// chosen in a "press a key" box, and be watched again once another window is in front. A small window opens for a few
+    /// seconds and F23 / F24 (keys nothing uses) are pressed as if typed.
+    /// </summary>
+    private static bool OwnWindowHookTest(Input.KeyboardHook hook)
+    {
+        const int F23 = 0x86, F24 = 0x87;
+        bool ok = true;
+        void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+        void Wait(int ms) { for (long end = Environment.TickCount64 + ms; Environment.TickCount64 < end; Thread.Sleep(5)) Application.DoEvents(); }
+        void Tap(int vk, int times = 1) { for (int i = 0; i < times; i++) { Input.MacroPlayer.Key(vk, false, marked: false); Wait(15); Input.MacroPlayer.Key(vk, true, marked: false); Wait(15); } Wait(150); }
+
+        ApplicationConfiguration.Initialize();
+        var box = new UI.KeyCaptureBox { Location = new Point(20, 50) };
+        var plain = new Button { Text = "GearTray", Location = new Point(210, 48) };
+        using var form = new Form { Text = "GearTray keyboard hook test", Size = new Size(420, 150), TopMost = true, StartPosition = FormStartPosition.CenterScreen };
+        form.Controls.AddRange([plain, box, new Label { Text = "Closes by itself. Please don't type.", AutoSize = true, Location = new Point(20, 18) }]);
+        form.Show();
+        for (int i = 0; i < 20 && GetForegroundWindow() != form.Handle; i++)
+        {
+            Input.MacroPlayer.Key(F24, false); Input.MacroPlayer.Key(F24, true); // whoever sent the last input may come to the front
+            SetForegroundWindow(form.Handle);
+            Wait(100);
+        }
+        if (GetForegroundWindow() != form.Handle) { Check(false, "the test window couldn't be brought to the front: nothing tested there"); return false; }
+        plain.Select();
+        Wait(200);
+
+        int put = hook.Reinstalls, c0 = hook.HookCalls;
+        Check(!hook.Watching, "raw input is off while a GearTray window is in front");
+        Tap(F24, 10);
+        Check(hook.HookCalls - c0 >= 20, $"the hook sees keys in GearTray's own window ({hook.HookCalls - c0} calls for 20 key events)"); // more: a key really typed
+
+        var recorded = new List<(int Vk, bool Up)>();
+        hook.StartRecording((vk, up) => { lock (recorded) recorded.Add((vk, up)); });
+        Tap(F24); Tap(F23);
+        hook.StopRecording();
+        Check(recorded.SequenceEqual([(F24, false), (F24, true), (F23, false), (F23, true)]), $"a macro can be recorded there ({recorded.Count} of 4 key events)");
+
+        // F24 remapped to F23: elsewhere it arrives as F23, in a "press a key" box as itself, and nothing stays held down.
+        hook.Configure(null, [new Input.KeyRemap(F24, F23)], []);
+        box.Select();
+        Wait(100);
+        Tap(F24);
+        Check(box.Vk == F24, $"a remapped key can be chosen in a \"press a key\" box ({Input.KeyNames.Name(box.Vk)})");
+        Input.MacroPlayer.Key(F24, false, marked: false); Wait(50); // pressed in the box …
+        plain.Select(); Wait(100);
+        Input.MacroPlayer.Key(F24, true, marked: false); Wait(100); // … let go outside it
+        Check((GetAsyncKeyState(F24) & 0x8000) == 0 && (GetAsyncKeyState(F23) & 0x8000) == 0, "a key chosen and let go outside the box isn't left held down");
+        Input.MacroPlayer.Key(F24, false, marked: false); Wait(50); // the other way round: held (as F23) before the box …
+        bool asOther = (GetAsyncKeyState(F23) & 0x8000) != 0;
+        box.Select(); Wait(100);
+        Input.MacroPlayer.Key(F24, false, marked: false); Wait(50); // … repeating in it …
+        Input.MacroPlayer.Key(F24, true, marked: false); Wait(100); // … and let go
+        Check(asOther && (GetAsyncKeyState(F24) & 0x8000) == 0 && (GetAsyncKeyState(F23) & 0x8000) == 0, "nor is a remapped one held since before the box was clicked");
+        plain.Select(); Wait(100);
+        hook.Configure(null, [], []);
+
+        form.WindowState = FormWindowState.Minimized; // another window comes to the front
+        Wait(500);
+        if (GetForegroundWindow() != form.Handle) Check(hook.Watching, "the watchdog listens again once another window is in front");
+        Wait(2200);
+        Check(hook.Reinstalls == put, $"the hook wasn't taken for removed ({hook.Reinstalls - put} times put back)");
+        Console.WriteLine($"info: slowest answer {hook.SlowestMs:0.##} ms, {hook.HookErrors} errors");
+        form.Close();
+        return ok;
     }
 
     private static readonly (int Vk, int Screen)[] ScreenKeys = [(0x2C, 1), (0x91, 2), (0x13, 3)]; // Print Screen, Scroll Lock, Pause
@@ -1969,7 +2306,7 @@ internal static class Cli
     /// </summary>
     private static int ScreenKeysSetup()
     {
-        if (OtherGearTrayRunning("it would save its own settings over this change")) return 1;
+        if (NotTheInstalledOnes("settings") || OtherGearTrayRunning("it would save its own settings over this change")) return 1;
         var s = SettingsStore.Load<AppSettings>();
         var macros = s.KeyboardFeatures.Macros;
         bool Plain(Input.Macro m) => !m.Ctrl && !m.Shift && !m.Alt;
@@ -1981,7 +2318,7 @@ internal static class Cli
         var old = macros.Where(m => m.IsScreenAction).ToList();
         foreach (var m in old) macros.Remove(m);
         foreach (var (vk, screen) in ScreenKeys) macros.Add(new Input.Macro { Name = $"Screen {screen}", TriggerVk = vk, Screen = screen });
-        SettingsStore.Save(s);
+        if (!SettingsStore.Save(s)) { Console.WriteLine($"{SettingsStore.FilePath} couldn't be written: nothing changed"); return 1; }
         Console.WriteLine($"Removed: {(old.Count == 0 ? "nothing" : string.Join("; ", old))}");
         Console.WriteLine($"Saved to {SettingsStore.FilePath}. Macros now: {string.Join("; ", macros)}");
         return 0;
@@ -1992,6 +2329,20 @@ internal static class Cli
     {
         bool ok = true;
         void Check(bool cond, string what) { Console.WriteLine($"{(cond ? "PASS" : "FAIL")}: {what}"); ok &= cond; }
+
+        // "Keep this screen?": where it goes back to when nobody answers.
+        Displays.Monitor Mon(uint id) => new($"screen {id}", true, default, id, 60);
+        Displays.Monitor screenA = Mon(1), screenB = Mon(2), screenC = Mon(3);
+        Check(Displays.WayBack([screenB], [screenA], null) is [var first] && first == screenA, "from A to B: back to A");
+        Check(Displays.WayBack([screenA], [screenB], [screenA]) is null, "B was dark and A's key is pressed: A is back, nothing to ask");
+        Check(Displays.WayBack([screenA, screenC], [screenB], [screenA]) is null, "or A together with C");
+        Check(Displays.WayBack([screenC], [screenB], [screenA]) is [var home] && home == screenA, "from the dark B on to C: back to A, not to B");
+
+        // A macro recorded with a key still down lets go of it at the end.
+        Input.MacroStep Down(int vk) => new(vk, false, 0);
+        Input.MacroStep Up(int vk) => new(vk, true, 0);
+        Check(Input.MacroPlayer.LeftDown([Down(0xA0), Down(0x41), Up(0x41)]).SequenceEqual([0xA0]), "a macro that ends with Shift down lets go of Shift");
+        Check(Input.MacroPlayer.LeftDown([Down(0x41), Down(0x41), Up(0x41), Down(0x42), Up(0x42)]).Count == 0, "one that lets go of everything needs nothing");
 
         // held together or tapped one after another; shown 1 s after the last key is let go
         const int W = Input.ScreenChord.Wait;

@@ -24,6 +24,33 @@ internal static class ScreenSamplers
         }
     }
 
+    /// <summary>GPU desktop duplication, or null while it isn't possible (tried again while the slower capture runs).</summary>
+    public static IScreenSampler? TryGpu(Screen screen)
+    {
+        try { return new DesktopDuplicationSampler(screen); }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>
+    /// A grid of a turned screen's picture as it lies in the graphics card's memory, turned the way it's shown (Windows
+    /// hands out the picture unturned). rotation: DXGI's, 2 = 90°, 3 = 180°, 4 = 270°. The unturned grid of a screen
+    /// turned by 90° or 270° has rows columns and cols rows.
+    /// </summary>
+    public static void Turn(ReadOnlySpan<byte> unturned, Span<byte> grid, int cols, int rows, int rotation)
+    {
+        for (int y = 0; y < rows; y++)
+            for (int x = 0; x < cols; x++)
+            {
+                int from = rotation switch
+                {
+                    2 => (cols - 1 - x) * rows + y,
+                    4 => x * rows + (rows - 1 - y),
+                    _ => (rows - 1 - y) * cols + (cols - 1 - x),
+                };
+                unturned.Slice(from * 3, 3).CopyTo(grid[((y * cols + x) * 3)..]);
+            }
+    }
+
     /// <summary>Average a BGRA image into a cols × rows grid of RGB bytes.</summary>
     public static unsafe void Downscale(byte* bgra, int width, int height, int stride, Span<byte> grid, int cols, int rows)
     {
@@ -78,6 +105,7 @@ internal sealed unsafe class DesktopDuplicationSampler : IScreenSampler
     private uint _width, _height, _level, _levelW, _levelH;
     private byte[]? _last;
     private long _openRetryAt;
+    private int _rotation; // DXGI_MODE_ROTATION: 1 = not turned
 
     public string Method => "GPU desktop duplication";
 
@@ -134,7 +162,7 @@ internal sealed unsafe class DesktopDuplicationSampler : IScreenSampler
                     Check(hr, "EnumOutputs");
                     OutputDesc d;
                     ((delegate* unmanaged<IntPtr, OutputDesc*, int>)VT(op)[7])(op, &d); // GetDesc
-                    if (new string(d.DeviceName).Equals(_deviceName, StringComparison.OrdinalIgnoreCase)) { output = op; adapter = ad; break; }
+                    if (new string(d.DeviceName).Equals(_deviceName, StringComparison.OrdinalIgnoreCase)) { output = op; adapter = ad; _rotation = d.Rotation; break; }
                     Release(ref op);
                 }
                 if (output == IntPtr.Zero) Release(ref ad);
@@ -231,7 +259,17 @@ internal sealed unsafe class DesktopDuplicationSampler : IScreenSampler
             Mapped m;
             if (((delegate* unmanaged<IntPtr, IntPtr, uint, uint, uint, Mapped*, int>)VT(_context)[14])(_context, _staging, 0, 1 /* READ */, 0, &m) < 0)
                 return Reuse(grid, cols, rows);
-            try { ScreenSamplers.Downscale(m.Data, (int)_levelW, (int)_levelH, (int)m.RowPitch, grid, cols, rows); }
+            try
+            {
+                if (_rotation is 2 or 3 or 4)
+                {
+                    bool upright = _rotation != 3;
+                    var unturned = new byte[grid.Length];
+                    ScreenSamplers.Downscale(m.Data, (int)_levelW, (int)_levelH, (int)m.RowPitch, unturned, upright ? rows : cols, upright ? cols : rows);
+                    ScreenSamplers.Turn(unturned, grid, cols, rows, _rotation);
+                }
+                else ScreenSamplers.Downscale(m.Data, (int)_levelW, (int)_levelH, (int)m.RowPitch, grid, cols, rows);
+            }
             finally { ((delegate* unmanaged<IntPtr, IntPtr, uint, void>)VT(_context)[15])(_context, _staging, 0); } // Unmap
             _last = grid.ToArray();
             return true;

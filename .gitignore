@@ -24,7 +24,27 @@ git.bat
 # ---------------------------------------------------------------------
 .dotnet/
 .dotnet.new/
+.dotnet.old/
 .nuget/
+
+# ---------------------------------------------------------------------
+# What GearTray writes, wherever it's exported or copied to: settings
+# (macros can hold private text), status, log and history, and pictures
+# of the settings window (they can show the mouse's serial number).
+# ---------------------------------------------------------------------
+GearTray settings*.json
+settings.json*
+settings.unreadable-*.json
+status.json
+held-notifications.json
+windows-shortcuts.json
+screen-order.txt
+log.txt*
+history/
+tab-*.png
+section-*.png
+dialog-*.png
+.claude/
 
 # Windows litter
 Thumbs.db

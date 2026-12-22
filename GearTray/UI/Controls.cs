@@ -164,7 +164,37 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     /// <summary>Raised when Explorer's taskbar has (re)started: tray icons have to be added again.</summary>
     public event Action? TaskbarCreated;
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-    private static extern IntPtr FindWindowW(string? className, string title);
+    private static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string? className, string title);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern unsafe bool QueryFullProcessImageNameW(IntPtr process, uint flags, char* name, ref uint size);
+
+    /// <summary>
+    /// The running GearTray's window, or zero. Any program can give a window this title, and then an update would ask that
+    /// program to exit while GearTray runs on: so the window's program has to be GearTray, the installed one before others.
+    /// </summary>
+    private static unsafe IntPtr FindRunning()
+    {
+        IntPtr other = IntPtr.Zero;
+        char* name = stackalloc char[1024];
+        for (IntPtr h = FindWindowExW(IntPtr.Zero, IntPtr.Zero, null, Caption); h != IntPtr.Zero; h = FindWindowExW(IntPtr.Zero, h, null, Caption))
+        {
+            GetWindowThreadProcessId(h, out uint pid);
+            if (pid == (uint)Environment.ProcessId) continue; // another GearTray than this one
+            IntPtr process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+            if (process == IntPtr.Zero) continue;
+            uint size = 1024;
+            string exe = QueryFullProcessImageNameW(process, 0, name, ref size) ? new string(name, 0, (int)size) : "";
+            CloseHandle(process);
+            if (Elevation.IsInstalledExe(exe.Length > 0 ? exe : "?")) return h;
+            // One run from a build folder, or as "dotnet GearTray.dll".
+            if (other == IntPtr.Zero && Path.GetFileName(exe).ToLowerInvariant() is "geartray.exe" or "dotnet.exe") other = h;
+        }
+        return other;
+    }
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -196,7 +226,7 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
         // non-elevated senders: only an installer running as administrator may close an elevated GearTray. So does
         // WM_COPYDATA: an imported settings file can hold macros an elevated GearTray types, so only a command line
         // with admin rights may hand it one. WM_WRITE_STATUS is let through like WM_SHOW_SETTINGS: it carries nothing,
-        // and only has GearTray write status.json into its own folder, which every program may read.
+        // and only has GearTray write status.json into its own folder.
         ChangeWindowMessageFilterEx(Handle, WM_SHOW_SETTINGS, 1 /* MSGFLT_ALLOW */, IntPtr.Zero);
         ChangeWindowMessageFilterEx(Handle, WM_WRITE_STATUS, 1 /* MSGFLT_ALLOW */, IntPtr.Zero);
         // Explorer (not elevated) announces a restarted taskbar with "TaskbarCreated"; Windows keeps that from an
@@ -238,10 +268,13 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
         base.WndProc(ref m);
     }
 
+    /// <summary>Whether another GearTray runs (its window is there).</summary>
+    public static bool IsRunning() => FindRunning() != IntPtr.Zero;
+
     /// <summary>Ask the already running GearTray to open its settings window.</summary>
     public static bool SignalRunningInstance()
     {
-        var h = FindWindowW(null, Caption);
+        var h = FindRunning();
         return h != IntPtr.Zero && PostMessageW(h, WM_SHOW_SETTINGS, IntPtr.Zero, IntPtr.Zero);
     }
 
@@ -252,7 +285,7 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     public static unsafe int SendCommand(int command, string arg, out int pid)
     {
         pid = 0;
-        var h = FindWindowW(null, Caption);
+        var h = FindRunning();
         if (h == IntPtr.Zero) return NotRunning;
         GetWindowThreadProcessId(h, out uint p);
         pid = (int)p;
@@ -272,7 +305,7 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     public static int RequestStatus(out int pid)
     {
         pid = 0;
-        var h = FindWindowW(null, Caption);
+        var h = FindRunning();
         if (h == IntPtr.Zero) return NotRunning;
         GetWindowThreadProcessId(h, out uint p);
         pid = (int)p;
@@ -287,7 +320,7 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     /// </summary>
     public static bool AskRunningInstanceToExit(int timeoutMs)
     {
-        var h = FindWindowW(null, Caption);
+        var h = FindRunning();
         if (h == IntPtr.Zero) return true;
         GetWindowThreadProcessId(h, out uint pid);
         if (pid == 0 || pid == (uint)Environment.ProcessId) return true;

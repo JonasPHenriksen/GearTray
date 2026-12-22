@@ -233,6 +233,19 @@ public static unsafe class Displays
         return Slots(connected, [.. Mem().Order], out _);
     }
 
+    /// <summary>
+    /// What to go back to when nobody answers "Keep this screen?", or null when there's nothing to ask. Soon after an
+    /// earlier switch that also changed every screen, that's the screens from before the earlier one: pressing the next
+    /// key in the dark isn't a sign that the screen in between could be seen. And once one of those is showing again,
+    /// there's nothing to ask.
+    /// </summary>
+    /// <param name="askedBefore">The screens before the earlier switch, or null when there was none lately.</param>
+    internal static IReadOnlyList<Monitor>? WayBack(IReadOnlyList<Monitor> now, IReadOnlyList<Monitor> before, IReadOnlyList<Monitor>? askedBefore)
+    {
+        var back = askedBefore ?? before;
+        return back.Any(b => now.Any(n => Same(n, b))) ? null : back;
+    }
+
     public static string Describe(IEnumerable<Monitor> monitors) => string.Join(" + ", monitors.Select(m => m.Name));
 
     // ---------- switching ----------
@@ -257,9 +270,8 @@ public static unsafe class Displays
         if (absent.Count > 0) Log.Info($"Screen keys: screen {string.Join(" and ", absent)} isn't connected");
         if (want.Count == 0) return false;
         var before = slots.OfType<Monitor>().Where(m => m.Active).ToList();
-        bool ok = ShowSet(want);
-        AskIfAllChanged(before);
-        return ok;
+        try { return ShowSet(want); }
+        finally { AskIfAllChanged(before); } // also when it failed with an error: something may have changed all the same
     }
 
     /// <summary>
@@ -270,8 +282,18 @@ public static unsafe class Displays
     {
         if (before.Count == 0) return;
         List<Monitor> now;
-        try { now = List().Where(m => m.Active).ToList(); }
-        catch (Exception ex) { Log.Warn($"Screen switch: couldn't read which screens are on: {ex.Message}"); return; }
+        for (int attempt = 1; ; attempt++)
+        {
+            // Windows can refuse this for a moment while screens change (or the lock screen is up). Without the answer
+            // nobody would be asked, and a dark screen would stay: so not after one try.
+            try { now = List().Where(m => m.Active).ToList(); break; }
+            catch (Exception ex)
+            {
+                if (attempt < 10) { Thread.Sleep(500); continue; }
+                Log.Warn($"Screen switch: couldn't read which screens are on: {ex.Message}");
+                return;
+            }
+        }
         if (now.Count > 0 && !before.Any(b => now.Any(n => Same(n, b)))) Switched?.Invoke(now, before);
     }
 
@@ -282,9 +304,8 @@ public static unsafe class Displays
         if (monitors.Count < 2) return null;
         int current = monitors.FindIndex(m => m.Active);
         var next = monitors[(current + 1) % monitors.Count];
-        bool ok = Show(next);
-        AskIfAllChanged(monitors.Where(m => m.Active).ToList());
-        return ok ? next.Name : null;
+        try { return Show(next) ? next.Name : null; }
+        finally { AskIfAllChanged(monitors.Where(m => m.Active).ToList()); }
     }
 
     /// <summary>
@@ -293,8 +314,10 @@ public static unsafe class Displays
     /// </summary>
     public static bool Restore(IReadOnlyList<Monitor> before)
     {
-        if (ShowSet(before)) return true;
-        Log.Warn($"Screen switch: going back to {Describe(before)} failed, turning every screen on instead");
+        string why = "failed";
+        try { if (ShowSet(before)) return true; }
+        catch (InvalidOperationException ex) { why = $"failed ({ex.Message})"; }
+        Log.Warn($"Screen switch: going back to {Describe(before)} {why}, turning every screen on instead");
         return ShowAll();
     }
 
@@ -316,11 +339,13 @@ public static unsafe class Displays
         var clock = Stopwatch.StartNew();
         while (true)
         {
-            var now = List();
-            if (Showing(now, want)) return true;
+            List<Monitor>? now = null;
+            try { now = List(); }
+            catch (InvalidOperationException) { } // Windows is in the middle of the change: not there yet
+            if (now is not null && Showing(now, want)) return true;
             if (clock.ElapsedMilliseconds > ms)
             {
-                Log.Warn($"Screen switch: wanted {Describe(want)}, but {Describe(now.Where(m => m.Active))} showing after {ms / 1000} s");
+                Log.Warn($"Screen switch: wanted {Describe(want)}, but {(now is null ? "Windows doesn't say what is" : Describe(now.Where(m => m.Active)))} showing after {ms / 1000} s");
                 return false;
             }
             Thread.Sleep(200);

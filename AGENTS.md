@@ -8,7 +8,8 @@ a change.
 ## Ground rules
 
 - Everything stays inside this folder: the .NET SDK in `.dotnet\`, NuGet's
-  files in `.nuget\`, git in `.mingit\` (run it through `git.bat`). Never
+  files in `.nuget\`, git in `.mingit\` (run it through `git.bat`; both are only
+  on the owner's PC, not in a clone). Never
   install an SDK, git or anything else system-wide. The one exception is the
   PawnIO driver for the CPU temperature, and only when the person agrees
   (`build.bat` asks).
@@ -49,7 +50,10 @@ downloads the SDK into `.dotnet\` and the packages into `.nuget\`. Then it runs
 every offline check (`--self-test`), and it stops if one fails. `-NoOptional`
 answers no to the optional steps (CPU temperature, installing). Plain
 `build.bat` asks each question, and `-Yes` says yes to everything, which
-includes installing (one admin prompt). Keep the folder's path under about 90
+includes installing (one admin prompt). Each build looks whether Microsoft has
+a newer .NET 10 SDK; `-NoOptional` keeps the one there is and says so. The exe
+carries .NET inside it, so before a release build with the newest (plain
+`build.bat`, or `-Yes`). Keep the folder's path under about 90
 characters unless Windows' long paths are on.
 
 `GearTray.exe` is a Windows (GUI) program: PowerShell's `&` doesn't wait for
@@ -68,6 +72,9 @@ Several commands can run in one go, separated by `;;`.
   check that needs no device and no admin rights, types nothing, shows nothing
   on screen and writes only into temp folders belongs in `SelfTests` in
   `GearTray/Cli.cs`.
+- Changed the keyboard hook? `--kb-hook-test` also covers GearTray's own
+  windows, where Windows treats the hook differently (see the notes in
+  `GearTray/Input/KeyboardHook.cs`). It types keys and opens a small window.
 - Checks that need the devices, admin rights or the desktop (they type keys,
   flash the screen or change the display setup) are listed in the README's
   command list. Run those only while the person is there and agrees.
@@ -101,9 +108,16 @@ Several commands can run in one go, separated by `;;`.
 
 Run `build.bat` and answer yes to installing, or run
 `publish\GearTray.exe --install-startup` as administrator. It replaces the
-running GearTray; `--status` then shows the new version. The installed
-GearTray keeps its settings and log in `C:\Program Files\GearTray\Data`
-(anyone can read them, only administrators can change them).
+running GearTray and starts the new one; `--status` then shows its version. The
+installed GearTray keeps its settings and log in
+`C:\Program Files\GearTray\Data` (the person who installed it can read them,
+only administrators can change them).
+
+The logon task runs GearTray's `--start-for` step as SYSTEM, which starts
+GearTray with a short list of environment variables (`GearTray/Util/CleanStart.cs`,
+and the README's "Running with admin rights"). After installing, the log's
+latest start should say "startup: clean environment". Anything that starts
+GearTray with admin rights another way brings the hole back that this closes.
 
 ## Where things are
 

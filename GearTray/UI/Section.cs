@@ -10,7 +10,8 @@ internal sealed class Section : TableLayoutPanel
     public string Title { get; }
     public string TabTitle { get; }
 
-    public Section(string id, string title, string tabTitle, Action<Section> hide)
+    /// <param name="hide">What the "hide" link does; null: this block has none.</param>
+    public Section(string id, string title, string tabTitle, Action<Section>? hide)
     {
         Id = id;
         Title = title;
@@ -31,9 +32,12 @@ internal sealed class Section : TableLayoutPanel
             Text = "hide", AutoSize = true, Margin = new Padding(0, 1, 0, 0),
             LinkColor = Theme.Dim, ActiveLinkColor = Theme.LinkActive, LinkBehavior = LinkBehavior.HoverUnderline,
         };
-        link.LinkClicked += (_, _) => hide(this);
         header.Controls.Add(label);
-        header.Controls.Add(link);
+        if (hide is not null)
+        {
+            link.LinkClicked += (_, _) => hide(this);
+            header.Controls.Add(link);
+        }
         Controls.Add(header);
         SetColumnSpan(header, 2);
     }
@@ -104,9 +108,9 @@ internal abstract class SettingsTab
         Page.Controls.Add(Bar);
     }
 
-    protected Section AddSection(string id, string title)
+    protected Section AddSection(string id, string title, bool canHide = true)
     {
-        var s = new Section($"{Key}.{id}", title, Title, Form.HideSection);
+        var s = new Section($"{Key}.{id}", title, Title, canHide ? Form.HideSection : null);
         Sections.Add(s);
         Body.Controls.Add(s);
         return s;
@@ -119,8 +123,51 @@ internal abstract class SettingsTab
         return b;
     }
 
-    /// <summary>Read the devices and fill the controls.</summary>
-    public abstract Task LoadAsync();
+    /// <summary>Read the devices and fill the controls (through Load, which keeps track of unapplied changes).</summary>
+    protected abstract Task LoadAsync();
+
+    /// <summary>Something in this tab was changed and not applied yet. Only for blocks given to WatchEdits.</summary>
+    public bool Edited { get; private set; }
+    private bool _filling;
+
+    /// <summary>LoadAsync; what it fills in doesn't count as changes, and earlier unapplied ones are gone.</summary>
+    public async Task Load()
+    {
+        _filling = true;
+        try { await LoadAsync(); }
+        finally { _filling = false; Edited = false; }
+    }
+
+    protected void MarkEdited() { if (!_filling) Edited = true; }
+
+    /// <summary>The changes are stored: what still follows (the tray telling the window about them) mustn't find them unapplied.</summary>
+    protected void Applied() => Edited = false;
+
+    /// <summary>
+    /// Counts changes to these blocks' inputs as unapplied until the next Load: for the tabs with an Apply button, so
+    /// that a device coming or going doesn't fill everything in again over them.
+    /// </summary>
+    protected void WatchEdits(params Section[] sections)
+    {
+        foreach (var s in sections) Watch(s);
+
+        void Watch(Control root)
+        {
+            foreach (Control c in root.Controls)
+                switch (c)
+                {
+                    case ComboBox x: x.SelectedIndexChanged += (_, _) => MarkEdited(); break;
+                    case CheckBox x: x.CheckedChanged += (_, _) => MarkEdited(); break;
+                    case RadioButton x: x.CheckedChanged += (_, _) => MarkEdited(); break;
+                    case NumericUpDown x: x.ValueChanged += (_, _) => MarkEdited(); break;
+                    case TrackBar x: x.ValueChanged += (_, _) => MarkEdited(); break;
+                    case TextBox x: x.TextChanged += (_, _) => MarkEdited(); break;
+                    case Button { Text.Length: 0 } x: x.BackColorChanged += (_, _) => MarkEdited(); break; // a colour button: its colour is the setting
+                    case Button: break; // any other gets the window's colours, which change with the tab or the look
+                    default: Watch(c); break;
+                }
+        }
+    }
     /// <summary>The tab became the visible one.</summary>
     public virtual void Activated() { }
     /// <summary>Another tab was selected or the window is closing.</summary>

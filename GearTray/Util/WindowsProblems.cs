@@ -34,8 +34,7 @@ public static class WindowsProblems
         var found = new List<(DateTime Time, string Kind, string Text)>();
         foreach (var (log, filter) in new[] { ("System", SystemFilter), ("Application", ApplicationFilter) })
         {
-            string utc = since.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
-            var query = new EventLogQuery(log, PathType.LogName, $"*[System[TimeCreated[@SystemTime>'{utc}'] and ({filter})]]");
+            var query = new EventLogQuery(log, PathType.LogName, $"*[System[{After(since)} and ({filter})]]");
             try
             {
                 using var reader = new EventLogReader(query);
@@ -48,14 +47,43 @@ public static class WindowsProblems
             }
             catch (Exception ex) { Log.Warn($"Windows event log ({log}): {ex.Message}"); }
         }
-        var newest = since;
-        foreach (var (time, kind, text) in found.OrderBy(f => f.Time))
-        {
-            write(time, kind, text);
-            if (time > newest) newest = time;
-        }
-        return newest;
+        return Report(found, since, write);
     }
+
+    /// <summary>
+    /// Writes what was found, oldest first and without repeats; the newest time seen is where the next reading starts. A
+    /// repeat that was left out counts for that too, or the next reading would find it alone and write it after all.
+    /// </summary>
+    internal static DateTime Report(List<(DateTime Time, string Kind, string Text)> found, DateTime since, Action<DateTime, string, string> write)
+    {
+        foreach (var (time, kind, text) in WithoutRepeats(found)) write(time, kind, text);
+        return found.Select(f => f.Time).Append(Mark(since)).Max();
+    }
+
+    /// <summary>
+    /// The part of a query for "after since, up to now". Up to now, because the newest time seen is where the next reading
+    /// starts: an event stamped ahead of time (the clock was wrong for a while, as it often is while Windows is set up)
+    /// would otherwise hide everything until that time. It's read once the clock gets there.
+    /// </summary>
+    private static string After(DateTime since)
+    {
+        static string Utc(DateTime t) => t.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+        return $"TimeCreated[@SystemTime>'{Utc(Mark(since))}' and @SystemTime<='{Utc(DateTime.Now)}']";
+    }
+
+    /// <summary>A mark ahead of the clock (from before it was set right) counts as now.</summary>
+    internal static DateTime Mark(DateTime since) => since > DateTime.Now ? DateTime.Now : since;
+
+    private const string PowerLoss = "Unexpected restart or power loss (Windows wasn't shut down cleanly: a crash, freeze or power cut)";
+    private const string WasUnexpected = "The previous shutdown was unexpected";
+
+    /// <summary>
+    /// Oldest first. At the start after a crash or power cut two parts of Windows each report it; it's one problem, so the
+    /// second report (which says less) is left out when the first is there.
+    /// </summary>
+    internal static List<(DateTime Time, string Kind, string Text)> WithoutRepeats(List<(DateTime Time, string Kind, string Text)> found) =>
+        found.Where(f => f.Text != WasUnexpected || !found.Any(o => o.Text == PowerLoss && (o.Time - f.Time).Duration() < TimeSpan.FromMinutes(10)))
+            .OrderBy(f => f.Time).ToList();
 
     [ThreadStatic] private static Func<string, bool>? _isGame;
 
@@ -71,9 +99,9 @@ public static class WindowsProblems
         switch (provider)
         {
             case "Microsoft-Windows-Kernel-Power":
-                return ("shutdown", "Unexpected restart or power loss (Windows wasn't shut down cleanly: a crash, freeze or power cut)");
+                return ("shutdown", PowerLoss);
             case "EventLog":
-                return ("shutdown", "The previous shutdown was unexpected");
+                return ("shutdown", WasUnexpected);
             case "Microsoft-Windows-WER-SystemErrorReporting":
                 return ("crash", "Blue screen: " + FirstLines(e, 1));
             case "Microsoft-Windows-WHEA-Logger":
@@ -124,9 +152,8 @@ public static class WindowsProblems
         var found = new List<(DateTime Time, string Text, string? DetectionId)>();
         var acted = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // detections something was done about
         var exclusions = new Dictionary<(DateTime Second, bool Added), List<(string Label, string Item)>>();
-        var newest = since;
-        string utc = since.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
-        var query = new EventLogQuery(DefenderLog, PathType.LogName, $"*[System[TimeCreated[@SystemTime>'{utc}'] and ({DefenderFilter})]]");
+        var newest = Mark(since);
+        var query = new EventLogQuery(DefenderLog, PathType.LogName, $"*[System[{After(since)} and ({DefenderFilter})]]");
         try
         {
             using var reader = new EventLogReader(query);
@@ -183,10 +210,8 @@ public static class WindowsProblems
     {
         var started = new Dictionary<string, (DateTime Time, string Trigger)>(StringComparer.OrdinalIgnoreCase);
         var found = new List<(DateTime Start, string Text)>();
-        var newest = since;
-        string utc = since.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
-        var query = new EventLogQuery(DefenderLog, PathType.LogName,
-            $"*[System[TimeCreated[@SystemTime>'{utc}'] and (EventID=1000 or EventID=1001 or EventID=1002)]]");
+        var newest = Mark(since);
+        var query = new EventLogQuery(DefenderLog, PathType.LogName, $"*[System[{After(since)} and (EventID=1000 or EventID=1001 or EventID=1002)]]");
         try
         {
             using var reader = new EventLogReader(query);
@@ -247,22 +272,23 @@ public static class WindowsProblems
         string path = DefenderPath(d.GetValueOrDefault("Path"));
         string where = path.Length > 0 ? ": " + path : "";
         string process = d.GetValueOrDefault("Process Name") is { Length: > 0 } p && !p.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
-            ? $" (used by {p})" : "";
+            ? $" (used by {HideProfile(p)})" : "";
         switch (id)
         {
             case 1116:
                 return Cut($"Defender found {threat}{severity}{where}{process}", 600);
             case 1117:
             {
+                // By its number (Defender's ThreatDefaultAction values): the name comes in Windows' language.
                 string action = d.GetValueOrDefault("Action Name") ?? "";
-                string did = action.ToLowerInvariant() switch
+                string did = (d.GetValueOrDefault("Action ID") ?? "", action.ToLowerInvariant()) switch
                 {
-                    "quarantine" => "quarantined",
-                    "remove" => "removed",
-                    "clean" => "cleaned",
-                    "block" => "blocked",
-                    "allow" => "found and allowed",
-                    "" => "dealt with",
+                    ("2", _) or (_, "quarantine") => "quarantined",
+                    ("3", _) or (_, "remove") => "removed",
+                    ("1", _) or (_, "clean") => "cleaned",
+                    ("10", _) or (_, "block") => "blocked",
+                    ("6", _) or (_, "allow") => "found and allowed",
+                    (_, "") => "dealt with",
                     _ => $"found ({action})",
                 };
                 return Cut($"Defender {did} {threat}{severity}{where}{process}", 600);
@@ -282,8 +308,11 @@ public static class WindowsProblems
                 return "Defender's scanning for viruses was turned off";
             case 5013:
             {
-                string what = d.Where(kv => !kv.Key.StartsWith("Product", StringComparison.Ordinal) && kv.Value.Length > 0).Select(kv => kv.Value).FirstOrDefault() ?? "";
-                return Cut("Tamper protection stopped a change to Defender's settings" + (what.Length > 0 ? ": " + what : ""), 600);
+                // "Value" is the setting ("HKLM\…\Real-Time Protection\DisableRealtimeMonitoring = 0x1"). An address
+                // among the exclusions stays out, as the history never records network addresses.
+                string what = d.GetValueOrDefault("Value") ?? "";
+                if (what.Contains(@"\Exclusions\IpAddresses\", StringComparison.OrdinalIgnoreCase)) what = "an address excluded from its scans";
+                return Cut("Tamper protection stopped a change to Defender's settings" + (what.Length > 0 ? ": " + HideProfile(what) : ""), 600);
             }
         }
         return null;
@@ -298,6 +327,7 @@ public static class WindowsProblems
         int slash = rest.IndexOf('\\');
         string kind = slash < 0 ? rest : rest[..slash], item = slash < 0 ? "" : rest[(slash + 1)..];
         if (item.StartsWith(@"\\?\", StringComparison.Ordinal)) item = item[4..];
+        item = HideProfile(item);
         return kind.ToLowerInvariant() switch
         {
             "paths" => ("the file or folder", item),
@@ -325,12 +355,19 @@ public static class WindowsProblems
         return string.Join("; ", parts);
     }
 
-    private static readonly string Profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
+    /// <summary>The user's profile folder anywhere in a text, by drive letter or as Windows names the disk ("\Device\HarddiskVolume3\Users\name").</summary>
+    private static readonly System.Text.RegularExpressions.Regex? Profile = ProfilePattern(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+
+    private static System.Text.RegularExpressions.Regex? ProfilePattern(string folder)
+    {
+        folder = folder.TrimEnd('\\');
+        if (folder.Length < 4 || folder[1] != ':') return null;
+        return new($@"(?:{folder[0]}:|\\Device\\HarddiskVolume\d+){System.Text.RegularExpressions.Regex.Escape(folder[2..])}(?![^\\""';,*|= ])",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    }
 
     /// <summary>"C:\Users\name\Downloads\x.exe" as "%USERPROFILE%\Downloads\x.exe".</summary>
-    private static string HideProfile(string path) =>
-        Profile.Length > 0 && path.StartsWith(Profile, StringComparison.OrdinalIgnoreCase) && (path.Length == Profile.Length || path[Profile.Length] == '\\')
-            ? "%USERPROFILE%" + path[Profile.Length..] : path;
+    internal static string HideProfile(string path) => Profile?.Replace(path, "%USERPROFILE%") ?? path;
 
     /// <summary>The event's named data fields (Defender names every field; reading them by name survives new versions).</summary>
     private static Dictionary<string, string> Data(EventRecord e)

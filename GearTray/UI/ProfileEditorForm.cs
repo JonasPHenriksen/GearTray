@@ -103,7 +103,7 @@ internal sealed class ProfileEditorForm : Form
             KeyboardLightingSettings? look = null;
             if (_kbChange.Checked)
             {
-                look = current.Clone();
+                look = kb.Clone(); // what the editor doesn't show (speed, direction, the screen to follow) stays this profile's
                 look.Configured = true;
                 look.Effect = Ui.Value<KeyboardEffect>(_kbEffect);
                 look.Color = ColorUtil.ToHex(_kbColor.BackColor);

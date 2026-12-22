@@ -255,6 +255,60 @@ internal static class HistorySample
             h3.Dispose();
             var row = History.ReadSessions(dir).LastOrDefault(r => r.Game == "Sleepy game");
             Check(row is { Minutes: 20 }, $"a session the PC slept through counts 20 minutes, not 8 h 20 min ({row?.Minutes})");
+
+            // (4) a file deleted or emptied while GearTray runs gets its header again: without one no row could be read
+            var h4 = new History(dir, () => cfg, () => [], _ => false);
+            h4.Start();
+            var now = DateTime.Now;
+            string today = Path.Combine(dir, $"perf-{now:yyyy-MM-dd}.csv");
+            foreach (bool delete in new[] { true, false })
+            {
+                h4.OnSample(new PcSample(now, stats, 0.1, 0.01, game));
+                h4.Flush();
+                if (delete) File.Delete(today); else File.WriteAllText(today, "");
+                h4.OnSample(new PcSample(now, stats, 0.1, 0.01, game));
+                h4.Flush();
+                Check(Csv.Rows(today).ToList() is { Count: 1 } one && one[0].Time("time") is not null, $"a file {(delete ? "deleted" : "emptied")} meanwhile starts again with its header");
+            }
+
+            // (5) open.json cut short by a power cut still tells that the run ended unexpectedly
+            File.WriteAllText(Path.Combine(dir, "open.json"), "");
+            var h5 = new History(dir, () => cfg, () => [], _ => false);
+            h5.Start();
+            Check(h5.UnexpectedEndAt is DateTime at && (DateTime.Now - at).Duration() < TimeSpan.FromMinutes(1), "an empty open.json counts as an unexpected end, at the time it was written");
+
+            // (6) small traffic adds up
+            string quiet = Path.Combine(dir, "perf-2026-01-05.csv");
+            var minute = new History(dir, () => cfg, () => [], _ => false);
+            var day = new DateTime(2026, 1, 5, 10, 0, 0);
+            for (int i = 0; i < 180; i++) minute.OnSample(new PcSample(day.AddSeconds(i), stats, 0.04, 0.012, null));
+            minute.Flush();
+            var slow = Csv.Rows(quiet).First();
+            Check(slow.Num("down_mbs") == 0.04 && slow.Num("up_mbs") == 0.012, $"0.04 MB/s isn't rounded away ({slow.Str("down_mbs")}, {slow.Str("up_mbs")})");
+
+            // (7) compressing a file some program keeps open: nothing changes, and later its rows are there once
+            cfg.CompressAfterDays = 1; cfg.KeepDetailDays = 0;
+            int rows = Csv.Rows(quiet).Count();
+            using (new FileStream(quiet, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) // reads along, but doesn't let it be deleted
+            {
+                h5.Cleanup(cfg);
+                h5.Cleanup(cfg);
+                Check(File.Exists(quiet) && !File.Exists(quiet + ".gz"), "a file kept open by another program isn't compressed halfway");
+            }
+            h5.Cleanup(cfg);
+            Check(!File.Exists(quiet) && Csv.Rows(quiet + ".gz").Count() == rows, $"once it's closed it is, with every row once ({Csv.Rows(quiet + ".gz").Count()} of {rows})");
+            // … and one cut short between the two steps is finished
+            File.Move(quiet + ".gz", quiet + ".gz.tmp");
+            File.WriteAllText(quiet + ".gone", "x");
+            h5.Cleanup(cfg);
+            Check(Csv.Rows(quiet + ".gz").Count() == rows && !File.Exists(quiet + ".gone") && !File.Exists(quiet + ".gz.tmp"), "a compression a crash cut short is finished");
+
+            // (8) after "Delete all history" the last 30 days don't come back
+            h5.DeleteAll();
+            var state = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "state.json")))!;
+            Check(new[] { "EventsUntil", "SecurityUntil", "ScansUntil" }.All(k => (DateTime.Now - state[k]!.GetValue<DateTime>()).Duration() < TimeSpan.FromMinutes(1))
+                  && Directory.GetFiles(dir).Length == 1, "after deleting everything, Windows' reports are read from now on");
+            h5.Dispose();
         }
         finally { try { Directory.Delete(dir, recursive: true); } catch (Exception) { } }
         Console.WriteLine(ok ? "PASS: all history gap checks" : "FAIL");
@@ -441,7 +495,9 @@ internal static class HistorySample
         Check(History.SecurityTitle(@"Defender now skips the program C:\x\miner.exe") == "Something was excluded from Defender's scans", "a new exclusion: notified");
         Check(History.SecurityTitle(@"Defender now skips the file C:\x.zip (for now: it was restored or allowed)") is null, "your own restore: no notification");
         Check(History.SecurityTitle("Defender's real-time protection was turned off") == "Defender's protection was turned off", "protection off: notified");
-        Check(History.ProblemTitle("crash") == "A game crashed" && History.ProblemTitle("update") is null, "crashes notify, updates don't");
+        Check(History.ProblemTitle("crash", "game.exe crashed in x.dll") == "A game crashed" && History.ProblemTitle("update", "Installed: x") is null, "crashes notify, updates don't");
+        Check(History.ProblemTitle("crash", "Blue screen: x") == "Windows stopped with a blue screen" && History.ProblemTitle("crash", "GearTray.exe crashed in x.dll") == "GearTray stopped unexpectedly",
+            "a blue screen and GearTray's own crash aren't called a game's");
         Check(!StartupPrograms.IsNotable(new("scheduled task", @"\Microsoft\Windows\UpdateOrchestrator\Schedule Work", @"%systemroot%\system32\usoclient.exe")), "a Windows task: no notification");
         Check(!StartupPrograms.IsNotable(new("service", "BITS", @"%SystemRoot%\System32\svchost.exe hosting %SystemRoot%\System32\qmgr.dll")), "a Windows service: no notification");
         Check(StartupPrograms.IsNotable(new("service", "Evil", @"%SystemRoot%\System32\svchost.exe hosting C:\ProgramData\evil.dll")), "a shared service host running a DLL from elsewhere: notified");
@@ -450,6 +506,49 @@ internal static class HistorySample
         Check(StartupPrograms.IsNotable(new("driver", "vgk", @"\SystemRoot\System32\drivers\vgk.sys")), "a new kernel driver (anti-cheat, say): notified");
         Check(!StartupPrograms.IsNotable(new("driver", "usbxhci2", @"\SystemRoot\System32\DriverStore\FileRepository\x.inf_amd64_0123456789abcdef\x.sys")),
             "a device's driver from the driver store: no notification");
+
+        // Paths that only look like Windows' own, and folders in Windows that any program can write to.
+        string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        foreach (string p in new[] { win + @"Update\x.exe", @"%windir%\..\x.exe", win + @"\Temp\x.exe", win + @"\System32\Tasks\x.exe", win + @"\System32\..\..\x.exe" })
+            Check(StartupPrograms.IsNotable(new("Run key entry", "x (you)", p)), $"{p}: notified");
+        string current = Environment.CurrentDirectory;
+        Environment.CurrentDirectory = Environment.SystemDirectory; // as a GearTray started by "Run as administrator" may have it
+        foreach (string p in new[] { @"%USERPROFILE%\AppData\Roaming\x.exe", "x.exe", @"%ProgramData%\x.exe" })
+            Check(StartupPrograms.IsNotable(new("Run key entry", "x (you)", p)), $"{p}: notified, whatever the current folder is");
+        Environment.CurrentDirectory = current;
+        foreach (string p in new[] { win + @"\System32\x.exe", @"System32\x.exe", @"\SystemRoot\x.exe", @"\??\" + win + @"\x.exe" })
+            Check(!StartupPrograms.IsNotable(new("service", "x", p)), $"{p}: Windows' own");
+
+        // Task files: a hidden one is seen too, and a link leading back up isn't followed.
+        string tasks = Directory.CreateTempSubdirectory("geartray-tasks-test-").FullName;
+        try
+        {
+            string Task(string exe) => $"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Actions><Exec><Command>{exe}</Command></Exec></Actions></Task>";
+            File.WriteAllText(Path.Combine(tasks, "Plain"), Task(@"C:\a\plain.exe"));
+            string hidden = Path.Combine(Directory.CreateDirectory(Path.Combine(tasks, "Sub")).FullName, "Hidden");
+            File.WriteAllText(hidden, Task(@"C:\a\hidden.exe"));
+            File.SetAttributes(hidden, FileAttributes.Hidden | FileAttributes.System);
+            using (var link = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), $"/d /c mklink /J \"{Path.Combine(tasks, "Sub", "Loop")}\" \"{tasks}\"") { CreateNoWindow = true, UseShellExecute = false })!) link.WaitForExit();
+            bool linked = Directory.Exists(Path.Combine(tasks, "Sub", "Loop"));
+            var found = StartupPrograms.Tasks(tasks);
+            Check(linked && found.Count == 2 && found.Any(e => e.Program.EndsWith("hidden.exe")), $"a hidden task is listed, a link in circles isn't followed ({found.Count} tasks)");
+            if (linked) Directory.Delete(Path.Combine(tasks, "Sub", "Loop")); // the link itself, before the rest goes
+        }
+        finally { try { Directory.Delete(tasks, recursive: true); } catch (Exception) { } }
+
+        // Windows' reports: your folder's name stays out, one power cut is one problem, a clock that was ahead hides nothing.
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        Check(WindowsProblems.HideProfile(home + @"\x.exe") == @"%USERPROFILE%\x.exe" && WindowsProblems.HideProfile($@"\Device\HarddiskVolume3{home[2..]}\x.exe") == @"%USERPROFILE%\x.exe"
+              && WindowsProblems.HideProfile($"a \"{home}\" b") == "a \"%USERPROFILE%\" b", "your folder is written as %USERPROFILE%, however Windows names the disk");
+        Check(WindowsProblems.HideProfile(home + @"2\x.exe") == home + @"2\x.exe", "another folder that only starts the same isn't");
+        var boot = new DateTime(2026, 12, 21, 19, 2, 0);
+        const string loss = "Unexpected restart or power loss (Windows wasn't shut down cleanly: a crash, freeze or power cut)", was = "The previous shutdown was unexpected";
+        Check(WindowsProblems.WithoutRepeats([(boot.AddSeconds(8), "shutdown", was), (boot, "shutdown", loss)]).Select(f => f.Text).SequenceEqual([loss]), "one power cut, reported twice by Windows, is one problem");
+        Check(WindowsProblems.WithoutRepeats([(boot, "shutdown", loss), (boot.AddDays(1), "shutdown", was)]).Count == 2, "two on different days are two");
+        var said = new List<string>();
+        var mark = WindowsProblems.Report([(boot, "shutdown", loss), (boot.AddSeconds(5), "shutdown", was)], boot.AddHours(-1), (_, _, text) => said.Add(text));
+        Check(said.Count == 1 && mark == boot.AddSeconds(5), "and the next hourly reading starts after both, so the second doesn't come back alone");
+        Check(WindowsProblems.Mark(DateTime.Now.AddHours(9)) <= DateTime.Now && WindowsProblems.Mark(boot) == boot, "a mark from a clock that was ahead counts as now");
 
         // The Insights table's two cells, from each kind of text.
         var c1 = BusyWatch.Columns("Busy without a game for 42 min (CPU 93%, GPU 2%). Busiest: MsMpEng.exe 88%, firefox.exe 2.1%, dwm.exe 0.8%");

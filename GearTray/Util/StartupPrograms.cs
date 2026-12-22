@@ -52,6 +52,9 @@ public static class StartupPrograms
             added.AddRange(Extra(entries, before));
             removed.AddRange(Extra(before, entries));
         }
+        // An account that isn't signed in now can't be read: its entries aren't gone.
+        foreach (var (part, before) in old?.Parts ?? [])
+            if (part.StartsWith(AccountPart, StringComparison.Ordinal) && !now.ContainsKey(part)) saved.Parts[part] = before;
         var time = DateTime.Now;
         if (old is null)
         {
@@ -127,41 +130,51 @@ public static class StartupPrograms
         }
         // A part's name changes when what it covers does: its next list is then a quiet first one, not a flood of "new".
         Part("run", RunKeys);
+        // Other people's accounts, each a part of its own: Windows only has their keys loaded while they're signed in.
+        foreach (string sid in Registry.Users.GetSubKeyNames().Where(OtherAccount))
+            Part(AccountPart + sid, () => AccountRunKeys(sid, "another account"));
         Part("folders", StartupFolders);
-        Part("tasks2", Tasks);
+        Part("tasks3", () => Tasks(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "Tasks")));
         Part("services2", Services);
         return parts;
     }
 
+    private const string AccountPart = "run ";
     private static string? _me;
+    private static string? Me => _me ??= WindowsIdentity.GetCurrent().User?.Value;
+    private static bool OtherAccount(string sid) =>
+        (sid.StartsWith("S-1-5-21-", StringComparison.Ordinal) || sid.StartsWith("S-1-12-1-", StringComparison.Ordinal) /* work or school */) && !sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) && sid != Me;
+
+    private static List<Entry> AccountRunKeys(string sid, string who)
+    {
+        var list = new List<Entry>();
+        try
+        {
+            using var hive = Registry.Users.OpenSubKey(sid);
+            if (hive is null) return list;
+            AddRunKey(list, hive, @"Software\Microsoft\Windows\CurrentVersion\Run", who);
+            AddRunKey(list, hive, @"Software\Microsoft\Windows\CurrentVersion\RunOnce", who + ", once");
+        }
+        catch (System.Security.SecurityException) when (sid.Length <= 8) { } // a system account's keys, without admin rights
+        return list;
+    }
+
+    private static void AddRunKey(List<Entry> list, RegistryKey root, string path, string where)
+    {
+        using var k = root.OpenSubKey(path);
+        if (k is null) return;
+        foreach (string v in k.GetValueNames())
+            if (k.GetValue(v) is string cmd && cmd.Length > 0) list.Add(new("Run key entry", $"{v} ({where})", Program(cmd)));
+    }
 
     private static List<Entry> RunKeys()
     {
         var list = new List<Entry>();
-        void Key(RegistryKey root, string path, string where)
-        {
-            using var k = root.OpenSubKey(path);
-            if (k is null) return;
-            foreach (string v in k.GetValueNames())
-                if (k.GetValue(v) is string cmd && cmd.Length > 0) list.Add(new("Run key entry", $"{v} ({where})", Program(cmd)));
-        }
         foreach (var (path, suffix) in new[] { (@"Software\Microsoft\Windows\CurrentVersion\Run", ""), (@"Software\Microsoft\Windows\CurrentVersion\RunOnce", ", once"),
                                                (@"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", ", 32-bit"), (@"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce", ", 32-bit, once") })
-            Key(Registry.LocalMachine, path, "all users" + suffix);
-        _me ??= WindowsIdentity.GetCurrent().User?.Value;
-        foreach (string sid in Registry.Users.GetSubKeyNames())
-        {
-            if (sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) || sid == ".DEFAULT") continue;
-            try
-            {
-                using var hive = Registry.Users.OpenSubKey(sid);
-                if (hive is null) continue;
-                string who = sid == _me ? "you" : sid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20" ? "a system account" : "another account";
-                Key(hive, @"Software\Microsoft\Windows\CurrentVersion\Run", who);
-                Key(hive, @"Software\Microsoft\Windows\CurrentVersion\RunOnce", who + ", once");
-            }
-            catch (System.Security.SecurityException) { } // a system account's keys, without admin rights
-        }
+            AddRunKey(list, Registry.LocalMachine, path, "all users" + suffix);
+        if (Me is { } me) list.AddRange(AccountRunKeys(me, "you"));
+        foreach (string sid in new[] { "S-1-5-18", "S-1-5-19", "S-1-5-20" }) list.AddRange(AccountRunKeys(sid, "a system account"));
         // The logon shell and what runs at sign-in before it (replacing these is an old trick).
         using (var w = Registry.LocalMachine.OpenSubKey(@"Software\Microsoft\Windows NT\CurrentVersion\Winlogon"))
             foreach (string v in new[] { "Shell", "Userinit" })
@@ -172,9 +185,17 @@ public static class StartupPrograms
     private static List<Entry> StartupFolders()
     {
         var list = new List<Entry>();
+        string own = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         void Folder(string dir, string where)
         {
             if (!Directory.Exists(dir)) return;
+            if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0 || (where == "you" && !dir.StartsWith(own + @"\", StringComparison.OrdinalIgnoreCase)))
+            {
+                // Any program can point your startup folder somewhere else. That is worth noting, but what's in there
+                // isn't read: with admin rights that could be a folder you may not look into.
+                list.Add(new("startup folder item", $"the startup folder itself is elsewhere ({where})", Clean(dir)));
+                return;
+            }
             foreach (var f in Directory.EnumerateFiles(dir))
                 if (!Path.GetFileName(f).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                     list.Add(new("startup folder item", $"{Path.GetFileName(f)} ({where})", Clean(f)));
@@ -192,12 +213,16 @@ public static class StartupPrograms
         return list;
     }
 
-    private static List<Entry> Tasks()
+    /// <summary>
+    /// Every task file, hidden and system ones too (.NET leaves those out unless told, and a program that wants to stay
+    /// unseen can mark its own task so), but not through links: one leading back up would be followed round and round.
+    /// </summary>
+    internal static List<Entry> Tasks(string root)
     {
         var list = new List<Entry>();
-        string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "Tasks");
         Directory.GetFiles(root); // throws when the folder can't be read (no admin rights): the whole part is skipped
-        foreach (var file in Directory.EnumerateFiles(root, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }))
+        foreach (var file in Directory.EnumerateFiles(root, "*", new EnumerationOptions
+                     { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint, MaxRecursionDepth = 32 }))
         {
             XElement x;
             try { x = XElement.Load(file); }
@@ -267,12 +292,24 @@ public static class StartupPrograms
             if (p.StartsWith("COM handler", StringComparison.Ordinal)) return false;
             string first = p.StartsWith('"') ? p[1..(p.IndexOf('"', 1) is int q and > 0 ? q : p.Length)] : p.Split(' ')[0];
             if (Hosts.Contains(Path.GetFileName(first))) return true;
-            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            bool inWindows = new[] { "%SystemRoot%", "%windir%", @"\SystemRoot", @"System32\", @"\??\" + windows, windows }
-                .Any(w => p.TrimStart('"').StartsWith(w, StringComparison.OrdinalIgnoreCase));
-            return !inWindows || p.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase);
+            // The path as Windows will take it: "C:\WindowsUpdate\x.exe" and "%windir%\..\x.exe" aren't in Windows' folder.
+            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows), full = p.Trim('"');
+            if (full.StartsWith(@"\??\", StringComparison.Ordinal)) full = full[4..];
+            foreach (string start in new[] { "%SystemRoot%", "%windir%", @"\SystemRoot" })
+                if (full.StartsWith(start + @"\", StringComparison.OrdinalIgnoreCase)) full = windows + full[start.Length..];
+            if (full.StartsWith(@"System32\", StringComparison.OrdinalIgnoreCase)) full = Path.Combine(windows, full);
+            // "%USERPROFILE%\…" or just "x.exe": not a full path, so nothing says it's in Windows' folder. (GetFullPath
+            // would put it in the current folder, which can be System32.)
+            if (!Path.IsPathFullyQualified(full)) return true;
+            try { full = Path.GetFullPath(full); }
+            catch (Exception) { return true; }
+            if (!full.StartsWith(windows + @"\", StringComparison.OrdinalIgnoreCase)) return true;
+            return OpenFolders.Any(f => full.Contains(f, StringComparison.OrdinalIgnoreCase));
         }
     }
+
+    /// <summary>Folders inside Windows' own that programs without admin rights can write to.</summary>
+    private static readonly string[] OpenFolders = [@"\Temp\", @"\Tasks\", @"\tracing\", @"\spool\drivers\color\", @"\spool\PRINTERS\", @"\debug\WIA\"];
 
     /// <summary>A command's program (without its arguments), unless it's a script host: then the whole command.</summary>
     public static string Program(string command)

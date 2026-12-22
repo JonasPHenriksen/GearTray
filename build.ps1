@@ -11,6 +11,7 @@
 
   Kept to ASCII: Windows PowerShell 5.1 reads a script without a byte-order mark in the PC's ANSI code page.
 #>
+[CmdletBinding()] # a mistyped switch (-Chek) is an error, not silently ignored
 param([switch]$Yes, [switch]$NoOptional, [switch]$Check)
 
 $ErrorActionPreference = 'Stop'
@@ -49,19 +50,23 @@ function Get-File([string]$url, [string]$path, [string]$what) {
 
 # A download is used only if it matches the checksum its publisher lists for it.
 function Assert-Hash([string]$path, [string]$algorithm, [string]$expected, [string]$what) {
-    if ((Get-FileHash -Algorithm $algorithm $path).Hash -ne $expected) {
-        Remove-Item $path -Force
-        throw "$what doesn't match its published $algorithm checksum: deleted, nothing was used."
+    if (-not $expected -or (Get-FileHash -Algorithm $algorithm $path).Hash -ne $expected) {
+        Remove-Item $path -Force -ErrorAction SilentlyContinue
+        throw "$what doesn't match its published $algorithm checksum: nothing was used."
     }
 }
+
+# Keeps a file from being changed, renamed or deleted until the answer is disposed of. Any program can write into this
+# folder, and what's started as administrator must be the file that was built or checked.
+function Lock-File([string]$path) { [IO.File]::Open($path, 'Open', 'Read', 'Read') }
 
 # The latest release's file matching $pattern on GitHub, with the SHA-256 GitHub lists for it.
 function Get-GitHubAsset([string]$repo, [string]$pattern) {
     $release = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'GearTray-build' } "https://api.github.com/repos/$repo/releases/latest"
     $asset = $release.assets | Where-Object { $_.name -like $pattern } | Select-Object -First 1
     if (-not $asset) { throw "There's no $pattern in $repo's latest release ($($release.tag_name))." }
-    $sha = $null
-    if ("$($asset.digest)" -like 'sha256:*') { $sha = $asset.digest.Substring(7) }
+    if ("$($asset.digest)" -notlike 'sha256:?*') { throw "GitHub lists no SHA-256 for $($asset.name) in $repo's latest release, so it can't be checked: not downloaded." }
+    $sha = $asset.digest.Substring(7)
     [pscustomobject]@{ Tag = $release.tag_name; Url = $asset.browser_download_url; Sha256 = $sha }
 }
 
@@ -79,6 +84,42 @@ function Find-SystemSdk {
     return $null
 }
 
+# The newest .NET 10 SDK a dotnet.exe has: its version, and the version of the .NET it puts into the exe.
+function Get-SdkInfo([string]$dotnet) {
+    $newest = & $dotnet --list-sdks | Where-Object { $_ -match '^(10\.\S+) \[(.+)\]' } |
+        ForEach-Object { [pscustomobject]@{ Version = $Matches[1]; Folder = Join-Path $Matches[2] $Matches[1] } } |
+        Sort-Object { [version]($_.Version -replace '-.*$', '') } | Select-Object -Last 1
+    if (-not $newest) { return $null }
+    $props = Join-Path $newest.Folder 'Microsoft.NETCoreSdk.BundledVersions.props'
+    $runtime = $null
+    if ((Test-Path $props) -and ((Get-Content $props -Raw) -match '<BundledNETCoreAppPackageVersion>([^<]+)<')) { $runtime = $Matches[1] }
+    [pscustomobject]@{ Version = $newest.Version; Runtime = $runtime }
+}
+
+# Microsoft's list of .NET 10 releases, read once; $null when it can't be read now.
+function Get-Releases {
+    if (-not $script:Releases) {
+        try { $script:Releases = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json' }
+        catch { return $null }
+    }
+    return $script:Releases
+}
+
+# GearTray.exe carries .NET inside it, so Windows Update doesn't keep that .NET up to date: only building with a newer SDK
+# does. Says so when Microsoft has a newer one than this; $true when it should be fetched.
+function Test-NewerSdk($sdk) {
+    $meta = Get-Releases
+    if (-not $meta) { Say "Couldn't ask Microsoft for the latest .NET version: building with SDK $($sdk.Version) (.NET $($sdk.Runtime))."; return $false }
+    if ([version]($sdk.Version -replace '-.*$', '') -ge [version]$meta.'latest-sdk') { Say "It's the latest: SDK $($sdk.Version), .NET $($sdk.Runtime)."; return $false }
+    $missed = @($meta.releases | Where-Object { $sdk.Runtime -and $_.'release-version' -match '^[\d.]+$' -and [version]$_.'release-version' -gt [version]($sdk.Runtime -replace '-.*$', '') })
+    $fixes = @($missed | ForEach-Object { $_.'cve-list' } | Where-Object { $_ } | ForEach-Object { $_.'cve-id' } | Sort-Object -Unique).Count
+    Say "Microsoft has a newer one: SDK $($meta.'latest-sdk') with .NET $($meta.'latest-runtime') (this is SDK $($sdk.Version) with .NET $($sdk.Runtime))."
+    if ($fixes -gt 0) { Say "It fixes $fixes known security holes. GearTray.exe carries .NET inside it, so it only gets those fixes by being built with it." }
+    if (Ask 'Download the newer SDK into .dotnet\ (290 MB) and use it?' $false $true) { return $true }
+    Write-Host "Building with the older .NET $($sdk.Runtime)." -ForegroundColor Yellow
+    return $false
+}
+
 # The SDK's and NuGet's deepest files are about 160 characters below this folder, and Windows stops at 260.
 function Test-PathRoom {
     $longPaths = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -ErrorAction SilentlyContinue).LongPathsEnabled -eq 1
@@ -91,8 +132,9 @@ function Test-PathRoom {
 # The official SDK zip from Microsoft's release list, checked against the SHA-512 listed there, unpacked into .dotnet\.
 function Install-Sdk {
     Test-PathRoom
-    if (Test-Path $DotnetDir) { throw "There's a .dotnet folder without a .NET 10 SDK in it. Delete or rename it, then run build.bat again." }
-    $meta = Invoke-RestMethod -UseBasicParsing 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json'
+    if ((Test-Path $DotnetDir) -and -not (Find-LocalSdk)) { throw "There's a .dotnet folder without a .NET 10 SDK in it. Delete or rename it, then run build.bat again." }
+    $meta = Get-Releases
+    if (-not $meta) { throw "Microsoft's list of .NET releases can't be read now. Check the internet connection, then run build.bat again." }
     $version = $meta.'latest-sdk'
     $file = $meta.releases | ForEach-Object { $_.sdks } | Where-Object { $_.version -eq $version } | Select-Object -First 1 |
         ForEach-Object { $_.files } | Where-Object { $_.rid -eq 'win-x64' -and $_.name -like '*.zip' } | Select-Object -First 1
@@ -107,7 +149,15 @@ function Install-Sdk {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $new)
     Remove-Item $zip -Force
+    # An older SDK goes only once the new one is all there.
+    $old = Join-Path $Root '.dotnet.old'
+    if (Test-Path $old) { Remove-Item $old -Recurse -Force }
+    if (Test-Path $DotnetDir) { Rename-Item $DotnetDir '.dotnet.old' }
     Rename-Item $new '.dotnet'
+    if (Test-Path $old) {
+        try { Remove-Item $old -Recurse -Force }
+        catch { Say "The older SDK couldn't be deleted completely: .dotnet.old\ can go." }
+    }
 }
 
 # dotnet publish with everything NuGet and the SDK write kept inside this folder (as build.bat always did).
@@ -133,6 +183,7 @@ function Invoke-Build([string]$dotnet) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         [Environment]::SetEnvironmentVariable($name, $vars[$name], 'Process')
     }
+    Push-Location $Root # dotnet looks for global.json from the current folder up, and that holds the build to a .NET 10 SDK
     try {
         & $dotnet publish (Join-Path $Root 'GearTray\GearTray.csproj') -c Release -r win-x64 --self-contained true `
             -p:PublishSingleFile=true -p:DebugType=none -o $Publish -nologo --disable-build-servers `
@@ -140,6 +191,7 @@ function Invoke-Build([string]$dotnet) {
         if ($LASTEXITCODE -ne 0) { throw 'The build failed (see above).' }
     }
     finally {
+        Pop-Location
         foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
     }
     if (-not (Test-Path $Exe)) { throw 'The build ended without publish\GearTray.exe.' }
@@ -163,7 +215,7 @@ function Set-CpuTemperature {
         $asset = Get-GitHubAsset 'namazso/PawnIO.Modules' '*.zip'
         $zip = Join-Path $Publish 'pawnio-modules.zip'
         Get-File $asset.Url $zip "PawnIO's modules $($asset.Tag)"
-        if ($asset.Sha256) { Assert-Hash $zip 'SHA256' $asset.Sha256 "PawnIO's modules" }
+        Assert-Hash $zip 'SHA256' $asset.Sha256 "PawnIO's modules"
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($zip)
         try {
@@ -179,8 +231,10 @@ function Set-CpuTemperature {
         $asset = Get-GitHubAsset 'namazso/PawnIO.Setup' 'PawnIO_setup.exe'
         $setup = Join-Path $Publish 'PawnIO_setup.exe'
         Get-File $asset.Url $setup "PawnIO's installer $($asset.Tag)"
+        $held = $null
         try {
-            if ($asset.Sha256) { Assert-Hash $setup 'SHA256' $asset.Sha256 "PawnIO's installer" }
+            $held = Lock-File $setup
+            Assert-Hash $setup 'SHA256' $asset.Sha256 "PawnIO's installer"
             $signature = Get-AuthenticodeSignature $setup
             if ($signature.Status -ne 'Valid' -or "$($signature.SignerCertificate.Subject)" -notmatch 'CN=namazso\.eu') {
                 throw "PawnIO's installer isn't validly signed by namazso.eu, so it wasn't run."
@@ -189,7 +243,10 @@ function Set-CpuTemperature {
             try { $process = Start-Process -FilePath $setup -Verb RunAs -Wait -PassThru }
             catch { Say "PawnIO wasn't installed: $($_.Exception.Message)"; return }
         }
-        finally { Remove-Item $setup -Force -ErrorAction SilentlyContinue }
+        finally {
+            if ($held) { $held.Dispose() }
+            Remove-Item $setup -Force -ErrorAction SilentlyContinue
+        }
         if (Test-Path $PawnIOKey) { Say "PawnIO $((Get-ItemProperty $PawnIOKey).DisplayVersion) is installed." }
         else { Say "PawnIO doesn't show as installed (its installer ended with $($process.ExitCode)): GearTray leaves the CPU temperature out." }
     }
@@ -204,12 +261,14 @@ function Install-GearTray {
     if (-not (Ask "$what now?" $false $true)) { Say 'Not installed. Later: publish\GearTray.exe --install-startup, as administrator.'; return }
     $out = Join-Path $Publish 'install-output.txt'
     Remove-Item $out -ErrorAction SilentlyContinue
-    try { $process = Start-Process -FilePath $Exe -ArgumentList '--install-startup', '--out', "`"$out`"" -Verb RunAs -Wait -PassThru }
-    catch { Say "Not installed: $($_.Exception.Message)"; return }
-    if (Test-Path $out) { Get-Content $out | Where-Object { $_ -notmatch '^>>>' } | ForEach-Object { Say "  $_" }; Remove-Item $out -Force }
-    if ($process.ExitCode -ne 0) { throw "Installing failed (exit code $($process.ExitCode))." }
-    & "$env:SystemRoot\System32\schtasks.exe" /Run /TN GearTray | Out-Null
-    if ($LASTEXITCODE -eq 0) { Say 'GearTray is installed and running.' } else { Say 'GearTray is installed; it starts at your next sign-in.' }
+    try { $process = Start-Process -FilePath $Exe -ArgumentList '--install-startup', 'later', '--out', "`"$out`"" -Verb RunAs -Wait -PassThru }
+    catch { Say "Not installed: $($_.Exception.Message)"; $script:Undone = 'installing'; return }
+    if (Test-Path $out) { Get-Content $out -Encoding UTF8 | Where-Object { $_ -notmatch '^>>>' } | ForEach-Object { Say "  $_" }; Remove-Item $out -Force }
+    if ($process.ExitCode -ne 0) { throw "Installing didn't work (exit code $($process.ExitCode))." }
+    # Started without admin rights, the way the Start menu does it, so that way is known to work.
+    $process = Start-Process -FilePath $Exe -ArgumentList '--start-installed', '--out', "`"$out`"" -Wait -PassThru
+    if (Test-Path $out) { Get-Content $out -Encoding UTF8 | Where-Object { $_ -notmatch '^>>>' } | ForEach-Object { Say "  $_" }; Remove-Item $out -Force }
+    if ($process.ExitCode -ne 0) { $script:Undone = 'starting GearTray (it is installed, and starts at your next sign-in)' }
 }
 
 function Test-StartedFromExplorer {
@@ -229,45 +288,55 @@ function Main {
         $dotnet = Find-SystemSdk
         if ($dotnet) { Say "Using the .NET 10 SDK installed on this PC ($dotnet)." }
     }
+    $sdk = if ($dotnet) { Get-SdkInfo $dotnet } else { $null }
+    $newer = $sdk -and (Test-NewerSdk $sdk)
     $needSdk = -not $dotnet
-    $needPackages = -not (Test-Path (Join-Path $NugetDir 'packages\microsoft.windowsdesktop.app.runtime.win-x64'))
+    # Each .NET version has packages of its own; the ones a newer SDK needs come with it (they're part of that answer).
+    $needPackages = -not $newer -and -not ($sdk -and $sdk.Runtime -and (Test-Path (Join-Path $NugetDir "packages\microsoft.windowsdesktop.app.runtime.win-x64\$($sdk.Runtime)")))
     if ($needSdk -or $needPackages) {
         Say 'To build GearTray, this needs (it all stays inside this folder; nothing is installed on the PC):'
         if ($needSdk) { Say '  - the .NET 10 SDK from Microsoft: a 290 MB download, 780 MB unpacked, into .dotnet\' }
         if ($needPackages) { Say '  - .NET''s runtime packages from nuget.org, which go inside GearTray.exe: about 90 MB, 270 MB unpacked, into .nuget\' }
         if (-not (Ask 'Download them?' $true $true)) { Say 'Nothing was downloaded, so nothing was built.'; return 1 }
-        if ($needSdk) {
-            Install-Sdk
-            $dotnet = Find-LocalSdk
-            if (-not $dotnet) { throw "The SDK was unpacked, but .dotnet\ has no dotnet.exe with a 10.x SDK." }
-        }
     }
     else { Say "Ready: $dotnet, packages in .nuget\." }
+    if ($needSdk -or $newer) {
+        Install-Sdk
+        $dotnet = Find-LocalSdk
+        if (-not $dotnet) { throw "The SDK was unpacked, but .dotnet\ has no dotnet.exe with a 10.x SDK." }
+        $sdk = Get-SdkInfo $dotnet
+    }
 
     Step 'Build'
     Invoke-Build $dotnet
+    $held = Lock-File $Exe # from here on it's the exe that was built, until it's installed
     $file = Get-Item $Exe
-    Say "Built publish\GearTray.exe: $($file.VersionInfo.ProductVersion), $([math]::Round($file.Length / 1MB)) MB."
+    Say "Built publish\GearTray.exe: $($file.VersionInfo.ProductVersion), $([math]::Round($file.Length / 1MB)) MB, with .NET $($sdk.Runtime) inside."
 
     if ($Check) {
         Step 'Checks'
         $out = Join-Path $Publish 'self-test.txt'
         $process = Start-Process -FilePath $Exe -ArgumentList '--self-test', '--out', "`"$out`"" -Wait -PassThru
-        if (Test-Path $out) { Get-Content $out | Where-Object { $_ -notmatch '^>>>' } | ForEach-Object { Say $_ }; Remove-Item $out -Force }
+        if (Test-Path $out) { Get-Content $out -Encoding UTF8 | Where-Object { $_ -notmatch '^>>>' } | ForEach-Object { Say $_ }; Remove-Item $out -Force }
         if ($process.ExitCode -ne 0) { throw 'A check failed (see above), so nothing more was done.' }
     }
 
     Step 'CPU temperature (optional)'
-    Set-CpuTemperature
+    # Optional: a download that fails here mustn't keep GearTray from being installed.
+    try { Set-CpuTemperature }
+    catch { Say "Not set up: $($_.Exception.Message) GearTray leaves the CPU temperature out until it is."; $script:Undone = 'the CPU temperature' }
 
     Step 'Install (optional)'
     Install-GearTray
+    $held.Dispose()
 
     Say ''
+    if ($script:Undone) { Say "Done, except for $($script:Undone) (see above)."; return 1 }
     Say 'Done. Your settings: GearTray''s settings window, General tab, Settings file (Export settings / Import settings).'
     return 0
 }
 
+$script:Undone = $null
 $code = 1
 try { $code = Main | Select-Object -Last 1 }
 catch { Write-Host ''; Write-Host "Build stopped: $($_.Exception.Message)" -ForegroundColor Red; $code = 1 }

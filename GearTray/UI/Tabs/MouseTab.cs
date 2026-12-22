@@ -98,7 +98,8 @@ internal sealed class MouseTab : SettingsTab
         _chargedToo.CheckedChanged += (_, _) => UpdateLightControls();
 
         _apply = AddButton("Apply to mouse", Apply);
-        _reload = AddButton("Reload", LoadAsync);
+        _reload = AddButton("Reload", Load);
+        WatchEdits(dpi, perf, buttons, power, light);
     }
 
     private RogOmniMouse? Mouse => Tray.Devices.Get<RogOmniMouse>() is { Connected: true } m ? m : null;
@@ -115,7 +116,7 @@ internal sealed class MouseTab : SettingsTab
         _lightBrightness.Enabled = usable && !lowOnly && mode != MouseLightMode.Off;
     }
 
-    public override async Task LoadAsync()
+    protected override async Task LoadAsync()
     {
         _have = null;
         if (Mouse is not { } m) { Unavailable("Mouse not connected (neither through the receiver nor by cable)."); return; }
@@ -204,7 +205,7 @@ internal sealed class MouseTab : SettingsTab
         if (p == _profileHave) { Status($"Profile {p} is already in use."); return; }
         if (await Run($"Switching to profile {p}…", () => m.SwitchProfileAndSave(p)))
         {
-            await LoadAsync();
+            await Load();
             Status($"Profile {p} is in use now.");
         }
     }
@@ -214,7 +215,7 @@ internal sealed class MouseTab : SettingsTab
         if (Mouse is not { } m) return;
         if (await Run("Restoring the default buttons…", m.RestoreDefaultButtons))
         {
-            await LoadAsync();
+            await Load();
             Status("Buttons are back to their defaults.");
         }
     }
@@ -257,6 +258,9 @@ internal sealed class MouseTab : SettingsTab
 
         if (await Run("Saving to the mouse…", () =>
         {
+            // A program profile can have switched the mouse since this tab was filled in: its settings aren't these.
+            if (m.GetProfile() is var now && now != _profileHave)
+                throw new InvalidOperationException($"the mouse is on profile {now} now, and this tab shows profile {_profileHave}. Press Reload, or switch profiles above.");
             m.ApplySettings(want, have);
             if (buttonChanges.Count > 0) m.WriteButtons(buttonChanges);
             if (lightChanged) m.ApplyLighting(light!, persist: true);
@@ -269,10 +273,12 @@ internal sealed class MouseTab : SettingsTab
                 ChargedEnabled = _chargedToo.Checked, ChargedThreshold = (int)_chargedThreshold.Value,
                 ChargedColor = ColorUtil.ToHex(_chargedColor.BackColor),
             };
-            if (lightChanged && !lowOnly && light!.Mode != MouseLightMode.Off) s.LightsOff = false;
+            bool lightsOn = s.LightsOff && lightChanged && !lowOnly && light!.Mode != MouseLightMode.Off;
+            if (lightsOn) s.LightsOff = false; // "Keyboard and mouse lights off" ends for both
             Tray.SaveSettings();
+            if (lightsOn) Tray.ApplyKeyboardLook(persist: true);
             Tray.RefreshSoon();
-            await LoadAsync();
+            await Load();
             Status("Saved to the mouse.");
         }
     }

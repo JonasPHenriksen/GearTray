@@ -28,12 +28,18 @@ internal sealed class GeneralTab : SettingsTab
         var startup = AddSection("startup", "Startup");
         startup.Span(_startup);
         _ = ReadStartupAsync();
-        _startup.Click += (_, _) =>
+        _startup.Click += async (_, _) =>
         {
+            // Off the UI thread: from a GearTray that isn't installed, this installs it, and the installer asks this very
+            // GearTray to exit and waits for that. (It then starts the installed one.)
             _startupClicked = true;
             bool want = _startup.Checked;
-            bool ok = Tray.SetStartup(want);
-            _startup.Checked = Elevation.StartupTaskExists();
+            _startup.Enabled = false;
+            Status(want ? "Setting up GearTray's start at sign-in…" : "Removing GearTray's start at sign-in…");
+            var (ok, exists) = await Task.Run(() => (Tray.SetStartup(want), Elevation.StartupTaskExists()));
+            if (_startup.IsDisposed) return;
+            _startup.Enabled = true;
+            _startup.Checked = exists;
             Status(!ok ? "The startup task wasn't changed." :
                 want ? "GearTray will start with Windows, with admin rights." : "GearTray won't start with Windows anymore.");
         };
@@ -50,7 +56,7 @@ internal sealed class GeneralTab : SettingsTab
         _lowNotify.CheckedChanged += (_, _) => { Tray.Settings.LowBatteryNotifications = _lowNotify.Checked; Tray.SaveSettings(); };
         trayIcon.Row("When a battery is low", _lowNotify);
 
-        var shown = AddSection("shown", "Shown in the settings window");
+        var shown = AddSection("shown", "Shown in the settings window", canHide: false); // hidden, nothing could bring it back
         shown.Span(_shown);
         shown.Span(Ui.Button("Show everything again", (_, _) => Form.ShowEverything()));
         shown.Note("Untick what you don't use. Hidden blocks also leave the tray menu. Every block's “hide” link does the same.");
@@ -110,20 +116,26 @@ internal sealed class GeneralTab : SettingsTab
     public void FillVisibility(IEnumerable<SettingsTab> tabs)
     {
         _filling = true;
+        int top = _shown.TopIndex, selected = _shown.SelectedIndex;
+        _shown.BeginUpdate();
         try
         {
             _shown.Items.Clear();
-            foreach (var tab in tabs.Where(t => t != this))
+            foreach (var tab in tabs)
             {
-                _shown.Items.Add(new Entry($"tab.{tab.Key}", $"{tab.Title} tab"), !Tray.Settings.IsHidden($"tab.{tab.Key}"));
-                foreach (var s in tab.Sections)
-                    _shown.Items.Add(new Entry(s.Id, $"      {s.Title}"), !Tray.Settings.IsHidden(s.Id));
+                // This tab itself always shows, and so does the block with this list.
+                if (tab != this) _shown.Items.Add(new Entry($"tab.{tab.Key}", $"{tab.Title} tab"), !Tray.Settings.IsHidden($"tab.{tab.Key}"));
+                foreach (var s in tab.Sections.Where(s => s.Id != "general.shown"))
+                    _shown.Items.Add(new Entry(s.Id, tab != this ? $"      {s.Title}" : $"{tab.Title}: {s.Title}"), !Tray.Settings.IsHidden(s.Id));
             }
+            // The list is made anew after every tick: back to where it was scrolled.
+            if (selected >= 0 && selected < _shown.Items.Count) _shown.SelectedIndex = selected;
+            if (top >= 0 && top < _shown.Items.Count) _shown.TopIndex = top;
         }
-        finally { _filling = false; }
+        finally { _shown.EndUpdate(); _filling = false; }
     }
 
-    public override Task LoadAsync() => Task.CompletedTask;
+    protected override Task LoadAsync() => Task.CompletedTask;
 
     private static string Documents => Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 
@@ -164,7 +176,8 @@ internal sealed class GeneralTab : SettingsTab
         };
         if (dlg.ShowDialog(Page.FindForm()) != DialogResult.OK) return;
         AppSettings imported;
-        try { imported = SettingsStore.Import<AppSettings>(dlg.FileName); }
+        List<SettingFix> fixes;
+        try { imported = SettingsStore.Import<AppSettings>(dlg.FileName, out fixes); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
         {
             string why = ex is System.Text.Json.JsonException ? "It isn't a GearTray settings file." : ex.Message;
@@ -173,10 +186,9 @@ internal sealed class GeneralTab : SettingsTab
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (MessageBox.Show(Page.FindForm(),
-                $"Replace all of GearTray's settings with the ones in {Path.GetFileName(dlg.FileName)}?\n\n" +
-                "GearTray restarts to use them. Export the current settings first if you may want them back.",
-                "Import settings", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        foreach (var fix in fixes) Log.Warn($"Settings import from {dlg.FileName}: {fix}");
+        using var ask = new ImportForm(Path.GetFileName(dlg.FileName), imported, fixes);
+        if (ask.ShowDialog(Page.FindForm()) != DialogResult.OK) return;
         Tray.RestartWithSettings(imported);
     }
 

@@ -35,6 +35,9 @@ internal sealed class AudioMeter : IDisposable
     private IAudioMeterInformation? _meter;
     private DateTime _nextReopen, _openedAt;
 
+    /// <summary>Why the last reading didn't work, or null when it did (a silent device reads fine).</summary>
+    public Exception? Problem { get; private set; }
+
     /// <summary>Left and right peak (0–1). Returns (0, 0) when nothing is playing or no device is available.</summary>
     public (float Left, float Right) Read()
     {
@@ -53,6 +56,7 @@ internal sealed class AudioMeter : IDisposable
                 _meter = (IAudioMeterInformation)meter;
                 _openedAt = DateTime.UtcNow;
             }
+            Problem = null;
             _meter.GetMeteringChannelCount(out int channels);
             if (channels >= 2)
             {
@@ -63,8 +67,9 @@ internal sealed class AudioMeter : IDisposable
             _meter.GetPeakValue(out float p);
             return (p, p);
         }
-        catch
+        catch (Exception ex)
         {
+            Problem = ex;
             // Default device changed or went away: open it again shortly.
             _meter = null;
             return (0, 0);

@@ -5,7 +5,7 @@ using GearTray.Util;
 namespace GearTray.Input;
 
 /// <summary>From = virtual-key code pressed; To = virtual-key code sent instead, or 0 to disable the key.</summary>
-public sealed record KeyRemap(int From, int To)
+public sealed record KeyRemap([property: Between(0, 255)] int From, [property: Between(0, 255)] int To)
 {
     public override string ToString() => $"{KeyNames.Name(From)}  →  {(To == 0 ? "disabled" : KeyNames.Name(To))}";
 }
@@ -42,9 +42,18 @@ public sealed unsafe class KeyboardHook : IDisposable
     [DllImport("user32.dll")] private static extern UIntPtr SetTimer(IntPtr hwnd, UIntPtr id, uint ms, IntPtr proc);
     [DllImport("user32.dll")] private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE* devices, uint count, uint size);
 
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    private delegate void WinEventProc(IntPtr hook, uint evt, IntPtr hwnd, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WinEventProc proc, uint pid, uint tid, uint flags);
+    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll")] private static extern bool SetThreadPriority(IntPtr thread, int priority);
+    private const uint EVENT_SYSTEM_FOREGROUND = 3, WINEVENT_OUTOFCONTEXT = 0;
+    private const int THREAD_PRIORITY_TIME_CRITICAL = 15;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct RAWINPUTDEVICE { public ushort UsagePage, Usage; public uint Flags; public IntPtr Target; }
-    private const uint WM_INPUT = 0x00FF, WM_TIMER = 0x0113, RIDEV_INPUTSINK = 0x100;
+    private const uint WM_INPUT = 0x00FF, WM_TIMER = 0x0113, RIDEV_REMOVE = 0x1, RIDEV_INPUTSINK = 0x100;
     private const uint WM_SIMULATE_DROP = 0x8000 + 0x50; // --kb-hook-test: unhook as Windows would, without telling the thread
     private static readonly IntPtr HWND_MESSAGE = new(-3);
     private int _hookCalls, _reinstalls, _hookErrors;
@@ -66,16 +75,30 @@ public sealed unsafe class KeyboardHook : IDisposable
     // Watchdog. Windows silently removes a low-level hook that once answered too slowly (LowLevelHooksTimeout, e.g.
     // while a game loads and the PC is swamped), and never says so. Raw keyboard input still arrives then, so the hook
     // thread also listens to that: several real key events with no call of the hook means it's gone, and it's put back.
+    //
+    // Not while one of GearTray's own windows is in front: Windows then doesn't call a process's low-level keyboard hook
+    // at all if that process also takes raw keyboard input (tested on Windows 11: 0 of 20 key events, all 20 with raw
+    // input off; installing the hook again doesn't help). From 0.16.0 to 0.25.0 that kept recorded macros empty and
+    // looked to the watchdog like a removed hook. So raw input is taken only while another program is in front.
     private long _lastHookCall;     // Environment.TickCount64 of the last real (not injected) key event the hook saw
     private int _rawSinceHook;      // raw key events since then
+    private IntPtr _rawSink;        // the hook thread's invisible window for raw input
+    private volatile bool _rawOn;   // raw keyboard input is registered (hook thread only writes it)
+    private bool _rawFailed;        // registering it failed: said in the log once
+
+    /// <summary>Whether the watchdog listens now (diagnostics; off while a GearTray window is in front).</summary>
+    public bool Watching => _rawOn;
 
     private readonly HookProc _proc;            // kept alive for as long as the hook exists
+    private readonly WinEventProc _foreground;  // likewise
     private Thread? _thread;
     private uint _threadId;
     private volatile ShortcutBlocker? _shortcuts;   // the Shortcuts list; its state belongs to the hook thread
     private volatile Dictionary<int, int> _remaps = [];
     private volatile Macro[] _macros = [];
     private readonly HashSet<int> _swallowUp = [];
+    private readonly HashSet<int> _chosen = [];     // pressed for a "press a key" box: their release goes through too
+    private readonly Dictionary<int, int> _remapDown = []; // remapped keys held now, and what was sent for them
     private readonly ScreenChord _chord = new();
     private readonly System.Threading.Timer _chordTimer;
     private volatile Action<int, bool>? _recorder;
@@ -87,9 +110,17 @@ public sealed unsafe class KeyboardHook : IDisposable
     public event Action<int, int, bool, bool>? KeyEvent;
     private volatile bool _wantKeyEvents;
 
+    /// <summary>
+    /// A "click here, press a key" box has the focus: key presses go to it as they are. Without this, a key that already
+    /// starts a macro, is remapped or is part of a blocked shortcut could never be chosen there.
+    /// </summary>
+    public static bool ChoosingKey { get => _choosingKey; set => _choosingKey = value; }
+    private static volatile bool _choosingKey;
+
     public KeyboardHook()
     {
         _proc = Proc;
+        _foreground = (_, _, window, _, _, _, _) => UpdateWatchdog(window);
         // a pause after the screen keys: show what was pressed (a later key-up starts the wait again)
         _chordTimer = new System.Threading.Timer(_ =>
         {
@@ -137,14 +168,14 @@ public sealed unsafe class KeyboardHook : IDisposable
         _thread = new Thread(() =>
         {
             _threadId = GetCurrentThreadId();
+            // Every key pressed on this PC waits for this thread's answer, and the logon task runs GearTray below normal
+            // priority: this thread (alone) goes ahead of a busy PC's other work. It only looks keys up.
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
             IntPtr hook = Install(first: true);
-            // Raw keyboard input for the watchdog, to an invisible message-only window of this thread.
-            IntPtr sink = CreateWindowExW(0, "STATIC", "GearTray keyboard watchdog", 0, 0, 0, 0, 0, HWND_MESSAGE, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-            if (sink != IntPtr.Zero)
-            {
-                var rid = new RAWINPUTDEVICE { UsagePage = 0x01, Usage = 0x06 /* keyboard */, Flags = RIDEV_INPUTSINK, Target = sink };
-                if (!RegisterRawInputDevices(&rid, 1, (uint)sizeof(RAWINPUTDEVICE))) Log.Warn("Keyboard hook watchdog: raw input unavailable");
-            }
+            // Raw keyboard input for the watchdog goes to an invisible message-only window of this thread.
+            _rawSink = CreateWindowExW(0, "STATIC", "GearTray keyboard watchdog", 0, 0, 0, 0, 0, HWND_MESSAGE, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            IntPtr foreground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _foreground, 0, 0, WINEVENT_OUTOFCONTEXT);
+            UpdateWatchdog(GetForegroundWindow());
             SetTimer(IntPtr.Zero, UIntPtr.Zero, 5000, IntPtr.Zero); // retries a hook that couldn't be installed
             _lastHookCall = Environment.TickCount64;
             _rawSinceHook = 0;
@@ -157,7 +188,8 @@ public sealed unsafe class KeyboardHook : IDisposable
                 if (id == WM_INPUT)
                 {
                     // Key events reach the hook before raw input, so 4 raw events and 2 s with no hook call: it's gone.
-                    if (hook != IntPtr.Zero && ++_rawSinceHook >= 4 && Environment.TickCount64 - Volatile.Read(ref _lastHookCall) > 2000)
+                    // (_rawOn: one still in the queue from just before a GearTray window came to the front doesn't count.)
+                    if (hook != IntPtr.Zero && _rawOn && ++_rawSinceHook >= 4 && Environment.TickCount64 - Volatile.Read(ref _lastHookCall) > 2000)
                     {
                         UnhookWindowsHookEx(hook); // fails harmlessly when Windows already removed it
                         hook = Install(first: false);
@@ -178,19 +210,61 @@ public sealed unsafe class KeyboardHook : IDisposable
                     simulated = true;
                     LogLater("Keyboard hook: removed for the test");
                 }
-                else if (id == WM_TIMER && hook == IntPtr.Zero)
+                else if (id == WM_TIMER)
                 {
-                    hook = Install(first: false);
-                    if (hook != IntPtr.Zero) LogLater("Keyboard hook installed");
+                    UpdateWatchdog(GetForegroundWindow()); // in case a change of the window in front was missed
+                    if (hook == IntPtr.Zero)
+                    {
+                        hook = Install(first: false);
+                        if (hook != IntPtr.Zero) LogLater("Keyboard hook installed");
+                    }
                 }
                 DispatchMessageW(msg); // WM_INPUT needs DefWindowProc to clean up
             }
             if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
-            if (sink != IntPtr.Zero) DestroyWindow(sink); // its raw input registration goes with it
-        }) { IsBackground = true, Name = "GearTray keyboard hook", Priority = ThreadPriority.AboveNormal };
+            if (foreground != IntPtr.Zero) UnhookWinEvent(foreground);
+            TakeRawInput(false);
+            if (_rawSink != IntPtr.Zero) DestroyWindow(_rawSink);
+            _rawSink = IntPtr.Zero;
+        }) { IsBackground = true, Name = "GearTray keyboard hook" };
         _thread.Start();
         ready.Wait(2000);
         Log.Info("Keyboard hook on");
+    }
+
+    /// <summary>
+    /// The watchdog's raw input on while another program is in front, off while a GearTray window is (see the notes at
+    /// _lastHookCall). On the hook thread: at its start, whenever another window comes to the front, and every 5 s.
+    /// </summary>
+    /// <param name="front">
+    /// The window in front, as Windows' notice names it: this thread is quick enough to get the notice while
+    /// GetForegroundWindow still answers with the window before.
+    /// </param>
+    private void UpdateWatchdog(IntPtr front)
+    {
+        uint pid = 0;
+        if (front != IntPtr.Zero) GetWindowThreadProcessId(front, out pid);
+        TakeRawInput(_rawSink != IntPtr.Zero && pid != (uint)Environment.ProcessId);
+    }
+
+    private void TakeRawInput(bool on)
+    {
+        if (on == _rawOn) return;
+        var rid = new RAWINPUTDEVICE
+        {
+            UsagePage = 0x01, Usage = 0x06 /* keyboard */,
+            Flags = on ? RIDEV_INPUTSINK : RIDEV_REMOVE, Target = on ? _rawSink : IntPtr.Zero, // removing takes no window
+        };
+        if (RegisterRawInputDevices(&rid, 1, (uint)sizeof(RAWINPUTDEVICE)))
+        {
+            _rawOn = on;
+            _rawSinceHook = 0; // the count starts afresh
+        }
+        else if (!_rawFailed)
+        {
+            _rawFailed = true;
+            LogLater($"Keyboard hook watchdog: raw input couldn't be switched {(on ? "on" : "off")}", warn: true);
+        }
     }
 
     /// <summary>Installs the hook (on the hook thread). Zero when it failed; the thread's timer tries again.</summary>
@@ -205,6 +279,8 @@ public sealed unsafe class KeyboardHook : IDisposable
             // Put back after a gap: key releases may have been missed meanwhile (on this thread, like the hook itself).
             _shortcuts?.Reset();
             _swallowUp.Clear();
+            _chosen.Clear();
+            _remapDown.Clear();
         }
         return hook;
     }
@@ -294,6 +370,21 @@ public sealed unsafe class KeyboardHook : IDisposable
                 }
                 if (_wantKeyEvents) KeyEvent?.Invoke(vk, (int)k->scanCode, (k->flags & 0x01) != 0, up);
 
+                // A press for a "press a key" box goes through as it is, and so does its release (also when the box has lost
+                // the focus by then), or a remapped key would stay down for Windows. The Windows key's release still
+                // goes to the shortcut blocker, so choosing that key doesn't open Start when Start is blocked.
+                if (_choosingKey && !up)
+                {
+                    // Held since before, as another key: that one is let go of, since this key's release will be its own.
+                    if (_remapDown.Remove(vk, out int other)) MacroPlayer.Key(other, up: true);
+                    _chosen.Add(vk);
+                    _swallowUp.Remove(vk); // held since before the box had the focus: from here on Windows sees it
+                    return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+                }
+                bool chosen = _chosen.Remove(vk); // also on a press: then a release was missed (the lock screen), and this is a new one
+                if (up && chosen && (vk is not (ShortcutBlocker.VK_LWIN or ShortcutBlocker.VK_RWIN) || _remaps.ContainsKey(vk)))
+                    return CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+
                 // Macros come first: the user's own key wins over a shortcut on the same key.
                 if (up && _swallowUp.Remove(vk))
                 {
@@ -335,6 +426,7 @@ public sealed unsafe class KeyboardHook : IDisposable
 
                 if (!lowerIL && _remaps.TryGetValue(vk, out int to))
                 {
+                    if (up) _remapDown.Remove(vk); else _remapDown[vk] = to;
                     if (to != 0) MacroPlayer.Key(to, up);
                     return 1;
                 }

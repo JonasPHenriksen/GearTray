@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace GearTray.Input;
 
-public sealed record MacroStep(int Vk, bool Up, int DelayMs);
+public sealed record MacroStep([property: Util.Between(0, 255)] int Vk, bool Up, [property: Util.Between(0, 10_000)] int DelayMs);
 
 /// <summary>
 /// A key (optionally with Ctrl/Shift/Alt) that plays recorded key presses with their timing, or types a text.
@@ -12,7 +12,7 @@ public sealed class Macro
 {
     public string Name { get; set; } = "Macro";
     public bool Enabled { get; set; } = true;
-    public int TriggerVk { get; set; }
+    [Util.Between(0, 255)] public int TriggerVk { get; set; }
     public bool Ctrl { get; set; }
     public bool Shift { get; set; }
     public bool Alt { get; set; }
@@ -30,7 +30,10 @@ public sealed class Macro
     /// Instead of keys or text: a screen key (1 = the leftmost screen). Shows that screen only; screen keys held
     /// together show those screens together, once the last one is let go.
     /// </summary>
-    public int Screen { get; set; }
+    [Util.Between(0, 6)] public int Screen { get; set; }
+
+    /// <summary>A copy to change without changing this one (which may be in use).</summary>
+    public Macro Clone() => (Macro)MemberwiseClone();
 
     /// <summary>A screen action: runs once per press, not again for every auto-repeat while the key is held.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -39,9 +42,11 @@ public sealed class Macro
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasAction => IsScreenAction || Steps.Count > 0 || !string.IsNullOrEmpty(Text);
 
+    [System.Text.Json.Serialization.JsonIgnore]
     public string TriggerName =>
         (Ctrl ? "Ctrl+" : "") + (Shift ? "Shift+" : "") + (Alt ? "Alt+" : "") + (TriggerVk == 0 ? "?" : KeyNames.Name(TriggerVk));
 
+    [System.Text.Json.Serialization.JsonIgnore]
     public string Summary => Screen > 0 ? $"screen {Screen} (hold with other screen keys to combine)"
         : SwitchScreen ? "switches to the other screen"
         : BothScreens ? "shows both screens"
@@ -152,6 +157,29 @@ public static unsafe class MacroPlayer
         }) { IsBackground = true, Name = "GearTray screen switch" }.Start();
     }
 
+    /// <summary>
+    /// Switches back ("Keep this screen?" got no answer), one after the other with the screen keys' own switches. Not when
+    /// a screen key is pressed meanwhile: the last keys pressed win.
+    /// </summary>
+    public static void SwitchBack(Action switchBack)
+    {
+        new Thread(() =>
+        {
+            for (int i = 0; Interlocked.Exchange(ref _switching, 1) == 1; i++)
+            {
+                if (i >= 600) return; // a minute: whatever is going on, it's no longer this switch
+                Thread.Sleep(100);
+            }
+            try { if (Volatile.Read(ref _nextScreens) is null) switchBack(); }
+            catch (Exception ex) { GearTray.Util.Log.Error("Switching the screen back failed", ex); }
+            finally
+            {
+                Volatile.Write(ref _switching, 0);
+                if (Volatile.Read(ref _nextScreens) is { } late) ShowScreens(late);
+            }
+        }) { IsBackground = true, Name = "GearTray screen switch back" }.Start();
+    }
+
     /// <summary>Starts playing unless a macro is already playing.</summary>
     public static void Play(Macro m)
     {
@@ -195,7 +223,12 @@ public static unsafe class MacroPlayer
                         Key(s.Vk, s.Up);
                     }
             }
-            finally { Volatile.Write(ref _playing, 0); }
+            finally
+            {
+                // A recording can end with a key still down (stopped before it was let go): never leave it held.
+                foreach (int vk in LeftDown(steps)) Key(vk, up: true);
+                Volatile.Write(ref _playing, 0);
+            }
         }) { IsBackground = true, Name = "GearTray macro" }.Start();
     }
 
@@ -216,6 +249,14 @@ public static unsafe class MacroPlayer
         // Keys without a scan code (media keys), and Pause: its scan code is E1 1D (45), and 1D alone is Left Ctrl.
         if (scan == 0 || (scan & 0xFF00) == 0xE100) { input.wVk = (ushort)vk; input.wScan = 0; input.dwFlags &= ~0x9u; }
         SendInput(1, &input, sizeof(INPUT));
+    }
+
+    /// <summary>The keys these steps press and don't let go again, the last pressed first.</summary>
+    internal static List<int> LeftDown(IEnumerable<MacroStep> steps)
+    {
+        var down = new List<int>();
+        foreach (var s in steps) { down.Remove(s.Vk); if (!s.Up) down.Insert(0, s.Vk); }
+        return down;
     }
 
     private static bool Down(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;

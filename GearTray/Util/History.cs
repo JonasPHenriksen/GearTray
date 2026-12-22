@@ -37,7 +37,7 @@ public sealed class History : IDisposable
     private readonly object _gate = new();
     private readonly object _writeGate = new();
     private readonly Dictionary<string, StringBuilder> _pending = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _started = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _headers = new(StringComparer.OrdinalIgnoreCase); // each file's first line
     private DateTime _flushedAt = DateTime.UtcNow;
     private volatile bool _running; // Start has run: open.json is written from then until Stop
     private int _flushing; // flushes that have taken rows and not yet written them (Cleanup leaves files alone meanwhile)
@@ -130,8 +130,10 @@ public sealed class History : IDisposable
     }
 
     /// <summary>What Windows reported, as a notification title, or null for kinds that aren't problems.</summary>
-    internal static string? ProblemTitle(string kind) => kind switch
+    internal static string? ProblemTitle(string kind, string text) => kind switch
     {
+        "crash" when text.StartsWith("Blue screen", StringComparison.Ordinal) => "Windows stopped with a blue screen",
+        "crash" when text.StartsWith("GearTray.exe ", StringComparison.OrdinalIgnoreCase) => "GearTray stopped unexpectedly",
         "crash" => "A game crashed",
         "shutdown" => "Windows wasn't shut down cleanly",
         "hardware" => "Hardware error",
@@ -359,13 +361,13 @@ public sealed class History : IDisposable
 
     // ---------- writing ----------
 
-    /// <summary>Queue a line (or, raw, ready-made text) for a file; the header goes first when the file is new.</summary>
+    /// <summary>Queue a line (or, raw, ready-made text) for a file; the header goes in when it's written to a new file.</summary>
     private void Add(string file, string header, string line, bool raw = false)
     {
         lock (_gate)
         {
             if (!_pending.TryGetValue(file, out var sb)) _pending[file] = sb = new StringBuilder();
-            if (_started.Add(file) && !File.Exists(Path.Combine(Directory, file))) sb.Append(header).Append('\n');
+            _headers[file] = header;
             sb.Append(line);
             if (!raw) sb.Append('\n');
         }
@@ -382,12 +384,12 @@ public sealed class History : IDisposable
     public void Flush()
     {
         // Lock order: _gate is never taken while _writeGate is held (EndSession flushes while holding _gate).
-        List<(string File, string Text)> work;
+        List<(string File, string Header, string Text)> work;
         OpenState? open;
         lock (_gate)
         {
             _flushedAt = DateTime.UtcNow;
-            work = _pending.Where(kv => kv.Value.Length > 0).Select(kv => (kv.Key, kv.Value.ToString())).ToList();
+            work = _pending.Where(kv => kv.Value.Length > 0).Select(kv => (kv.Key, _headers[kv.Key], kv.Value.ToString())).ToList();
             foreach (var sb in _pending.Values) sb.Clear();
             DropIdle();
             open = _stopped || !_running ? null : OpenSnapshot();
@@ -398,13 +400,13 @@ public sealed class History : IDisposable
         {
             lock (_writeGate)
             {
-                foreach (var (file, text) in work)
+                foreach (var (file, header, text) in work)
                 {
                     try
                     {
                         string path = Path.Combine(Directory, file);
                         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                        Csv.Append(path, text);
+                        Csv.Append(path, header, text);
                         if (_failing.Remove(file)) Log.Info($"History {file}: written again");
                     }
                     catch (Exception ex)
@@ -426,8 +428,7 @@ public sealed class History : IDisposable
 
     /// <summary>
     /// Lets go of the emptied buffers of files no longer written (yesterday's perf file, last month's events, a finished
-    /// session's frame times), so they don't keep their memory for the whole run. _started still remembers them, so a
-    /// late row for one that still exists gets no second header. Call with _gate held.
+    /// session's frame times), so they don't keep their memory for the whole run. Call with _gate held.
     /// </summary>
     private void DropIdle()
     {
@@ -450,7 +451,7 @@ public sealed class History : IDisposable
             sb.Insert(0, text);
             if (sb.Length > MaxWaitingChars)
             {
-                // Waiting far too long: drop the oldest whole lines (the header stays only if the file is new anyway).
+                // Waiting far too long: drop the oldest whole lines.
                 string all = sb.ToString();
                 int cut = all.IndexOf('\n', all.Length - MaxWaitingChars);
                 sb.Clear().Append(cut < 0 ? "" : all[(cut + 1)..]);
@@ -493,6 +494,8 @@ public sealed class History : IDisposable
         OpenState? state = null;
         try { state = JsonSerializer.Deserialize<OpenState>(File.ReadAllText(OpenPath)); }
         catch (Exception) { }
+        // Cut short by a power cut, the very thing it's there to tell: when it was last written says when that was.
+        if (state is null) try { state = new OpenState { Alive = File.GetLastWriteTime(OpenPath) }; } catch (Exception) { }
         try { File.Delete(OpenPath); } catch (Exception) { }
         if (state is null) return;
         var cfg = _settings();
@@ -525,6 +528,8 @@ public sealed class History : IDisposable
     }
 
     private string StatePath => Path.Combine(Directory, "state.json");
+    /// <summary>The marks as last worked out: state.json can be held open by another program, and saving them then fails.</summary>
+    private State? _state;
 
     /// <summary>Starts the upkeep on a low-priority background thread (skipped while one runs). force = the daily part too.</summary>
     public Task Upkeep(bool force = false)
@@ -556,8 +561,13 @@ public sealed class History : IDisposable
         var cfg = _settings();
         if (!cfg.Enabled) return;
         State state;
-        try { state = JsonSerializer.Deserialize<State>(File.ReadAllText(StatePath)) ?? new(); }
-        catch (Exception) { state = new(); }
+        lock (_writeGate)
+        {
+            if (_state is null)
+                try { _state = JsonSerializer.Deserialize<State>(File.ReadAllText(StatePath)) ?? new(); }
+                catch (Exception) { _state = new(); }
+            state = _state;
+        }
 
         if (cfg.WindowsProblems)
         {
@@ -566,7 +576,7 @@ public sealed class History : IDisposable
             state.EventsUntil = WindowsProblems.Read(since, (time, kind, text) =>
             {
                 lock (_gate) Add($"events-{time:yyyy-MM}.csv", EventHeader, Csv.Line(time, kind, text));
-                if (ProblemTitle(kind) is string title) Alert("problems", title, text, time);
+                if (ProblemTitle(kind, text) is string title) Alert("problems", title, text, time);
             }, _isGame);
             // Defender's findings have their own mark, so the first run after they were added also looks back 30 days.
             state.SecurityUntil = WindowsProblems.ReadDefender(state.SecurityUntil ?? DateTime.Now.AddDays(-30), (time, kind, text) =>
@@ -598,6 +608,7 @@ public sealed class History : IDisposable
 
         // The readers' new marks are saved now, with their rows on disk: if a daily step fails or GearTray ends meanwhile,
         // the next upkeep mustn't write (and notify) the same events again.
+        if (state != Volatile.Read(ref _state)) return; // the history was deleted meanwhile
         Flush();
         SaveState(state);
 
@@ -621,8 +632,12 @@ public sealed class History : IDisposable
 
     private void SaveState(State state)
     {
-        try { SafeFile.Write(StatePath, JsonSerializer.Serialize(state), durable: true); }
-        catch (Exception ex) { Log.Warn("History state: " + ex.Message); }
+        lock (_writeGate)
+        {
+            if (state != _state) return; // the history was deleted meanwhile: these marks went with it
+            try { SafeFile.Write(StatePath, JsonSerializer.Serialize(state), durable: true); }
+            catch (Exception ex) { Log.Warn("History state: " + ex.Message); }
+        }
     }
 
     private static void Step(string what, Action step)
@@ -866,13 +881,23 @@ public sealed class History : IDisposable
         var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { $"perf-{now:yyyy-MM-dd}.csv", $"events-{now:yyyy-MM}.csv", $"batteries-{now:yyyy-MM}.csv" };
         lock (_gate) if (_session?.FrameFile is string frameFile) current.Add(frameFile);
         if (!System.IO.Directory.Exists(Directory)) return new(0, 0, 0, 0);
-        foreach (var path in System.IO.Directory.EnumerateFiles(Directory, "*", SearchOption.AllDirectories).ToList())
+        // (.gone files before the .gz.tmp ones they need to be judged by.)
+        foreach (var path in System.IO.Directory.EnumerateFiles(Directory, "*", SearchOption.AllDirectories).OrderBy(p => p.EndsWith(".gone", StringComparison.OrdinalIgnoreCase) ? 0 : 1).ToList())
         {
             try
             {
                 string name = Path.GetFileName(path);
                 if (KeepAsIs.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
                 if (name.EndsWith(".gz.tmp", StringComparison.OrdinalIgnoreCase)) { File.Delete(path); continue; } // a compression cut short
+                if (name.EndsWith(".gone", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Cut short in Retire. With a .gz.tmp still there (finished before the .gone was made), its rows
+                    // aren't in the .gz yet: do the rest.
+                    string compressing = path[..^5] + ".gz.tmp";
+                    if (File.Exists(compressing)) File.Move(compressing, path[..^5] + ".gz", overwrite: true);
+                    File.Delete(path);
+                    continue;
+                }
                 string file = Path.GetRelativePath(Directory, path);
                 if (current.Contains(file)) continue;
                 bool frames = path.Contains(Path.DirectorySeparatorChar + "frametimes" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
@@ -970,9 +995,14 @@ public sealed class History : IDisposable
                     if (tmp is not null) File.Delete(tmp);
                     return false;
                 }
-                if (tmp is not null) File.Move(tmp, path + ".gz", overwrite: true);
-                File.Delete(path);
-                _started.Remove(file);
+                // Out of the way under another name first: if some program keeps the file from being deleted or renamed,
+                // this fails before the .gz has its rows, which would otherwise be added again at every later try.
+                string gone = path + ".gone";
+                File.Move(path, gone, overwrite: true);
+                if (tmp is not null)
+                    try { File.Move(tmp, path + ".gz", overwrite: true); }
+                    catch (Exception) { File.Move(gone, path); throw; }
+                File.Delete(gone);
                 _pending.Remove(file);
                 return true;
             }
@@ -987,13 +1017,15 @@ public sealed class History : IDisposable
         return (bytes, files);
     }
 
-    /// <summary>Deletes the whole history (the folder's contents; the README comes back at the next start).</summary>
+    /// <summary>
+    /// Deletes the whole history (the folder's contents; the README comes back at the next start). Windows' reports are
+    /// read from now on: without that, the next upkeep would take this for a first run and bring the last 30 days back.
+    /// </summary>
     public void DeleteAll()
     {
         lock (_gate)
         {
             foreach (var sb in _pending.Values) sb.Clear();
-            _started.Clear();
             _minute = null;
             _battery.Clear();
         }
@@ -1004,6 +1036,9 @@ public sealed class History : IDisposable
                 try { File.Delete(f); } catch (Exception ex) { Log.Warn($"History delete {f}: {ex.Message}"); }
             foreach (var d in System.IO.Directory.EnumerateDirectories(Directory).ToList())
                 try { System.IO.Directory.Delete(d, recursive: true); } catch (Exception) { }
+            var now = DateTime.Now;
+            _state = new State { EventsUntil = now, SecurityUntil = now, ScansUntil = now, SummarizedUntil = now.Date.AddDays(-1) };
+            SaveState(_state);
         }
         Log.Info("History deleted");
     }
@@ -1123,7 +1158,8 @@ public sealed class History : IDisposable
             _weight += weight;
             if (x > _max) _max = x;
         }
-        public double? Avg => _weight > 0 ? Math.Round(_sum / _weight, 1) : null;
+        public double? Avg => Mean(1);
+        public double? Mean(int decimals) => _weight > 0 ? Math.Round(_sum / _weight, decimals) : null;
         public double? Max => _weight > 0 ? _max : null;
     }
 
@@ -1150,7 +1186,13 @@ public sealed class History : IDisposable
         public string Row(DateTime time, string? game) => Csv.Line(time, Seconds, game,
             Cpu.Avg, Cpu.Max, CpuCore.Max, CpuTemp.Avg, CpuTemp.Max, Gpu.Avg, Gpu.Max, GpuTemp.Avg, GpuTemp.Max,
             GpuPower.Avg, GpuClock.Avg, GpuMemClock.Avg, GpuFan.Avg, _limits.Count == 0 ? null : _limits.MaxBy(kv => kv.Value).Key,
-            Ram.Avg, Vram.Avg, Fps.Avg, FpsLow.Avg, Down.Avg, Up.Avg);
+            Ram.Avg, Vram.Avg, Fps.Avg, FpsLow.Avg, Speed(Down), Speed(Up));
+
+        /// <summary>
+        /// MB/s to the thousandth: the day's total is added up from these rows, and at one decimal a steady 0.04 MB/s
+        /// (3.5 GB a day) counted as nothing.
+        /// </summary>
+        private static string? Speed(Stat s) => s.Mean(3)?.ToString("0.###", CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -1220,7 +1262,7 @@ public sealed class History : IDisposable
                                 no longer does: Run keys, startup folders, the logon shell, scheduled tasks, services
                                 and drivers that aren't disabled; the program's path (with arguments only
                                 for script hosts like powershell.exe or rundll32.exe). The first check lists only counts.
-        batteries-YYYY-MM.csv   Battery level of the mouse, headset, spare battery and controller, when it changes.
+        batteries-YYYY-MM.csv   Battery level of the mouse, headset, spare battery, controller and tablet, when it changes.
         disks.csv               Once a day per disk: size, free space, temperature, NVMe wear and spare, media errors,
                                 power-on hours, unsafe shutdowns.
         hardware.json           The hardware list now (CPU, motherboard and BIOS version, memory modules and speed, GPU

@@ -25,6 +25,9 @@ internal sealed class KeepScreenNotice : Form
     private readonly long _deadline;
     private bool _done;
 
+    /// <summary>When a mouse movement or key press kept the screen (Environment.TickCount64), or null.</summary>
+    public long? KeptAt { get; private set; }
+
     /// <param name="back">Name of the screen it goes back to.</param>
     /// <param name="since">Environment.TickCount when the switch finished: input after it keeps the screen.</param>
     /// <param name="revert">Switches back (called once, on the UI thread, when nobody answered). Null: preview only.</param>
@@ -66,6 +69,7 @@ internal sealed class KeepScreenNotice : Form
         {
             // Already moved the mouse while Windows was still settling: kept, no need to ask.
             _done = true;
+            KeptAt = Environment.TickCount64;
             Log.Info("Screen switch kept");
             Dispose();
             return;
@@ -124,6 +128,7 @@ internal sealed class KeepScreenNotice : Form
         if (_done) return;
         if (InputSinceSwitch())
         {
+            KeptAt = Environment.TickCount64;
             Finish();
             Log.Info("Screen switch kept");
             return;

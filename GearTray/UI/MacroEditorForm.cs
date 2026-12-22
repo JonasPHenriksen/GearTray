@@ -95,6 +95,8 @@ internal sealed class MacroEditorForm : Form
         _record.Click += (_, _) => ToggleRecording();
         ok.Click += (_, _) => Save();
         FormClosing += (_, _) => { if (_recording) StopRecording(); };
+        // While it records, every key goes into the macro and nowhere else: not when another window is being typed in.
+        Deactivate += (_, _) => { if (_recording) StopRecording(); };
     }
 
     private void UpdateMode()

@@ -120,6 +120,13 @@ public sealed class DeviceManager : IDisposable
         if (dev.Connected) lock (_lost) _lost.Remove(dev);
     }
 
+    /// <summary>
+    /// A device whose connection was lost, or that is there but couldn't be opened: worth another scan. Nothing else would
+    /// try it again until some USB device comes or goes (the tablet, say, whose reading ends with its connection).
+    /// </summary>
+    public bool NeedsRescan { get { lock (_lost) return _lost.Count > 0 || _failed.Count > 0; } }
+    private readonly HashSet<GearDevice> _failed = []; // listed by Windows, but opening it failed (guarded by _lost)
+
     private bool _scannedOnce;
 
     /// <summary>Raised (on the worker thread) for each device that connected after the first scan.</summary>
@@ -163,8 +170,17 @@ public sealed class DeviceManager : IDisposable
             }
             catch (Exception ex)
             {
-                Log.Error($"{dev.Name}: attach failed", ex);
+                // Tried again every minute: said once, not every time.
+                bool known;
+                lock (_lost) known = _failed.Contains(dev);
+                if (!known) Log.Error($"{dev.Name}: attach failed", ex);
                 try { dev.Detach(); } catch { }
+            }
+            lock (_lost)
+            {
+                if (mine.Count > 0 && !dev.Connected && dev.Problem is null) _failed.Add(dev);
+                else _failed.Remove(dev);
+                if (mine.Count == 0) _lost.Remove(dev); // gone altogether: Windows says so when it's back
             }
             if (dev.Connected != wasConnected || dev.Problem != oldProblem || (dev.Connected && dev.Detail != oldDetail))
             {

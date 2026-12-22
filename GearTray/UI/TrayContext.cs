@@ -25,7 +25,10 @@ public sealed class TrayContext : ApplicationContext
     private readonly System.Windows.Forms.Timer _lightTimer = new() { Interval = 2500 };
     /// <summary>Writes settings changed by a slider or a typed text once the changes pause (see SaveSettingsSoon).</summary>
     private readonly System.Windows.Forms.Timer _saveTimer = new() { Interval = 500 };
+    /// <summary>Waits for a change of the screens to settle before the Ambient effect looks for its screen again.</summary>
+    private readonly System.Windows.Forms.Timer _screensTimer = new() { Interval = 2000 };
     private bool _exiting;
+    private long _taskbarLoggedAt = -60_001;
     /// <summary>Null in preview mode: its window would answer messages meant for the real GearTray.</summary>
     private readonly DeviceChangeWindow? _deviceWatcher;
     private readonly EffectEngine _effects;
@@ -85,7 +88,9 @@ public sealed class TrayContext : ApplicationContext
     public TrayContext()
     {
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
-        Settings = SettingsStore.Load<AppSettings>();
+        // The preview only looks: Load makes a backup copy, and sets a broken file aside.
+        Settings = PreviewOnly ? SettingsStore.Peek<AppSettings>() ?? new AppSettings() : SettingsStore.Load<AppSettings>();
+        _ownLightDark = Settings.KeyboardTurnedDown ? null : false;
         Theme.Set(Settings.DarkMode);
         WacomIntuos.MaySetDataMode = !PreviewOnly; // before the first scan opens the tablet
         Devices = DeviceManager.CreateDefault();
@@ -107,7 +112,7 @@ public sealed class TrayContext : ApplicationContext
         if (!PreviewOnly)
             Devices.DeviceArrived += d =>
             {
-                if (d is RazerHuntsmanElite) _ui.Post(_ => { _gameModeApplied = null; ApplyKeyboardLook(persist: false); UpdateGameMode(); }, null);
+                if (d is RazerHuntsmanElite) _ui.Post(_ => { _gameModeApplied = null; ForgetOwnLight(); ApplyKeyboardLook(persist: false); UpdateGameMode(); }, null);
             };
         Log.Info("startup: devices created");
 
@@ -122,9 +127,15 @@ public sealed class TrayContext : ApplicationContext
         Log.Info("startup: tray icon created");
 
         _saveTimer.Tick += (_, _) => SaveSettingsIfPending();
-        _statusTimer.Tick += (_, _) => { RefreshStatus(); ShowHeldAlerts(); };
+        _statusTimer.Tick += (_, _) =>
+        {
+            if (Devices.NeedsRescan) _ = RescanAsync();
+            RefreshStatus();
+            ShowHeldAlerts();
+        };
         _statusTimer.Start();
-        _rescanTimer.Tick += (_, _) => { _rescanTimer.Stop(); _ = RescanAsync(); };
+        _rescanTimer.Tick += async (_, _) => { _rescanTimer.Stop(); await RescanAsync(); CheckControllers(); };
+        _screensTimer.Tick += (_, _) => { _screensTimer.Stop(); FollowScreens(); };
         _idleTimer.Tick += (_, _) => CheckIdle();
         if (!PreviewOnly) _idleTimer.Start();
         _lightTimer.Tick += (_, _) => { _lightTimer.Stop(); ReapplyControllerLight(); };
@@ -139,7 +150,9 @@ public sealed class TrayContext : ApplicationContext
             _deviceWatcher.TaskbarCreated += () =>
             {
                 // WinForms adds its icon back on the same message (let through above); doing it here too makes sure.
-                Log.Info("The taskbar was restarted: tray icon added again");
+                // Any program can send this message: said at most once a minute, so it can't fill the log.
+                if (Environment.TickCount64 - _taskbarLoggedAt > 60_000) Log.Info("The taskbar was restarted: tray icon added again");
+                _taskbarLoggedAt = Environment.TickCount64;
                 _icon.Visible = false;
                 _icon.Visible = true;
                 UpdateIcon();
@@ -171,13 +184,15 @@ public sealed class TrayContext : ApplicationContext
             RefreshStatus();
             return;
         }
-        ApplyKeyboardLook(persist: false);
-        ApplyInputFeatures();
-        ApplyTablet();
-        RefreshStatus();
-        ApplyHeadsetScreen();
-        ReapplyControllerLight();
-        ApplyHistory();
+        // Each on its own: whatever goes wrong with one mustn't keep the others from starting.
+        Step("keyboard lighting", () => ApplyKeyboardLook(persist: false));
+        Step("keys and shortcuts", ApplyInputFeatures);
+        Step("tablet", ApplyTablet);
+        Step("status", RefreshStatus);
+        Step("base station screen", ApplyHeadsetScreen);
+        Step("controller light", ReapplyControllerLight);
+        Step("history", ApplyHistory);
+        Step("held notifications", TakeHeldAlerts);
         if (SettingsStore.LoadProblem is string problem)
             ShowBalloon(20_000, "GearTray's settings couldn't be read", problem, ToolTipIcon.Warning);
         else if (History.UnexpectedEndAt is DateTime end && DateTime.Now - end < TimeSpan.FromMinutes(10))
@@ -186,6 +201,12 @@ public sealed class TrayContext : ApplicationContext
         else if (!Elevation.IsAdmin && File.Exists(Elevation.InstalledExe))
             ShowBalloon(15_000, "GearTray is running without admin rights", Elevation.WithoutAdminNote +
                 " Choose \"Restart with admin rights\" in the tray menu.", ToolTipIcon.Warning);
+    }
+
+    private static void Step(string what, Action start)
+    {
+        try { start(); }
+        catch (Exception ex) { Log.Error($"Starting the {what}", ex); }
     }
 
     // ---------- notifications ----------
@@ -227,6 +248,25 @@ public sealed class TrayContext : ApplicationContext
         _heldAlerts.Clear();
         if (held.Count == 1) ShowAlert(held[0].Title, held[0].Text);
         else ShowAlert($"{held.Count} things happened while you played", string.Join("\n", held.Select(h => h.Title)));
+    }
+
+    /// <summary>Notifications still waiting for a game to end when GearTray does (Windows shutting down after playing).</summary>
+    private static string HeldAlertsFile => Path.Combine(Log.Directory, "held-notifications.json");
+
+    private void KeepHeldAlerts()
+    {
+        if (_heldAlerts.Count == 0) return;
+        try { SafeFile.Write(HeldAlertsFile, System.Text.Json.JsonSerializer.Serialize(_heldAlerts.Select(h => new[] { h.Title, h.Text }))); }
+        catch (Exception ex) { Log.Warn("Notifications not shown yet couldn't be kept: " + ex.Message); }
+    }
+
+    /// <summary>At the next start: they're shown within the minute, like any that waited.</summary>
+    private void TakeHeldAlerts()
+    {
+        if (!File.Exists(HeldAlertsFile)) return;
+        var kept = System.Text.Json.JsonSerializer.Deserialize<List<string[]>>(File.ReadAllText(HeldAlertsFile)) ?? [];
+        File.Delete(HeldAlertsFile);
+        _heldAlerts.AddRange(kept.Where(k => k is [not null, not null]).Select(k => (k[0], k[1])));
     }
 
     /// <summary>The Insights tab's test button: shows one now, even in a game.</summary>
@@ -281,7 +321,19 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>Whether the pen moves the cursor now.</summary>
     public bool PenActive => _pen?.Mapping is not null;
 
-    private void OnDisplaySettingsChanged(object? sender, EventArgs e) => _ui.Post(_ => ApplyTablet(), null);
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e) => _ui.Post(_ =>
+    {
+        ApplyTablet();
+        if (_exiting) return;
+        _screensTimer.Stop();
+        _screensTimer.Start();
+    }, null);
+
+    /// <summary>The Ambient effect follows one screen: once screens came or went it's started again, to find its own or else the main one.</summary>
+    private void FollowScreens()
+    {
+        if (_effects.Running && !KeyboardShouldBeDark && EffectiveKeyboard.Effect == KeyboardEffect.Ambient) ApplyKeyboardLook(persist: false);
+    }
 
     /// <summary>"Tablet: 71% (charging)" while one is connected, else null.</summary>
     private string? TabletLine()
@@ -306,6 +358,14 @@ public sealed class TrayContext : ApplicationContext
         if (PreviewOnly) return;
         var c = Settings.Controller;
         if (c.LightCustom && XInput.ConnectedSlots().Any()) _ = SetControllerLightAsync(c.LightMode, c.LightBrightness);
+    }
+
+    /// <summary>Xbox controllers aren't among the USB devices GearTray scans: after a change, whether one came or went.</summary>
+    private void CheckControllers()
+    {
+        if (_exiting || XInput.ConnectedSlots().SequenceEqual(_controllers.Select(c => c.Slot))) return;
+        RefreshStatus();
+        _form?.OnDevicesChanged();
     }
 
     // ---------- base station screen ----------
@@ -396,6 +456,7 @@ public sealed class TrayContext : ApplicationContext
             throw new InvalidOperationException("The base station isn't connected.");
         bool startedHere = !_screen.Running;
         int brightness = await Devices.RunAsync(() => h.ReadState().OledBrightness);
+        _brightnessBeforeTest = brightness;
         try
         {
             if (startedHere) _screen.Start();
@@ -409,8 +470,11 @@ public sealed class TrayContext : ApplicationContext
             _screen.StopTestPattern();
             if (startedHere) await _screen.Stop();
             await Devices.RunAsync(() => h.SetScreenBrightness(brightness));
+            _brightnessBeforeTest = null;
         }
     }
+
+    private int? _brightnessBeforeTest; // the burn-in test is running: exiting puts this back
 
     /// <summary>A pop-up on the base-station screen, if it's GearTray's and pop-ups are on.</summary>
     private void ScreenPopup(string title, string text)
@@ -455,6 +519,7 @@ public sealed class TrayContext : ApplicationContext
             await Task.Delay(5000);           // let USB devices come back after sleep
             await Devices.ReconnectAllAsync();
             _gameModeApplied = null;
+            ForgetOwnLight();
             ApplyKeyboardLook(persist: false);
             UpdateGameMode();
             RefreshStatus();
@@ -465,7 +530,9 @@ public sealed class TrayContext : ApplicationContext
 
     /// <summary>
     /// Windows is shutting down, restarting or signing out. It ends GearTray without the normal exit, so the history is
-    /// saved here: written out when Windows asks, and finished (the minute, any game session) once it's certain.
+    /// saved here: written out when Windows asks, and finished (the minute, any game session) once it's certain. Then the
+    /// devices: the base station stays powered while the PC is off, and GearTray's last picture (a clock that stands still)
+    /// would stay on its OLED. Windows allows a few seconds for this.
     /// </summary>
     private void OnSessionEnd(bool final)
     {
@@ -473,6 +540,15 @@ public sealed class TrayContext : ApplicationContext
         Log.Info("Windows is ending the session: saving the history");
         Sampler.Use("history", false);
         History.SessionEnding();
+        KeepHeldAlerts();
+        SaveSettingsIfPending();
+        try
+        {
+            if (!(Settings.HeadsetScreen.DarkWhileAsleep ? _screen.StopDark() : _screen.Stop()).Wait(1500))
+                Log.Warn("Base station screen: it wasn't changed before Windows ended the session");
+        }
+        catch (Exception ex) { Log.Warn("Base station screen at the end of the session: " + ex.Message); }
+        RestoreProfileDevices();
     }
 
     private KeepScreenNotice? _keepScreen;
@@ -485,22 +561,33 @@ public sealed class TrayContext : ApplicationContext
         uint since = unchecked((uint)Environment.TickCount);
         _ui.Post(async _ =>
         {
+            // A second key pressed in the dark: the way back is to the screens before the first one (see WayBack). That
+            // key press itself "kept" the first, so it counts for a while after that (the switch it asks for takes some
+            // seconds), but not once somebody has gone on working on that screen.
+            var asked = _askedBefore is { } a && (a.Notice.KeptAt is not long kept || Environment.TickCount64 - kept < 15_000)
+                                              && Environment.TickCount64 - a.At < 30_000 ? a.Screens : null;
+            var back = Displays.WayBack(now, before, asked);
+            _askedBefore = null;
+            _keepScreen?.Finish(); // this switch is the one that counts
+            if (back is null) return;
             await Task.Delay(800); // let Windows finish moving the desktop, so the notice lands on the new screen
-            ShowKeepScreen(before, since);
+            ShowKeepScreen(back, since);
         }, null);
     }
+
+    private (IReadOnlyList<Displays.Monitor> Screens, long At, KeepScreenNotice Notice)? _askedBefore;
 
     private void ShowKeepScreen(IReadOnlyList<Displays.Monitor> before, uint since)
     {
         _keepScreen?.Finish(); // pressed again while asking: this switch is the one that counts
-        var notice = new KeepScreenNotice(Displays.Describe(before), since, () => new Thread(() =>
+        // Restore falls back to every screen if the old set can't be shown, so nobody is left looking at a dark one.
+        var notice = new KeepScreenNotice(Displays.Describe(before), since, () => MacroPlayer.SwitchBack(() =>
         {
-            // Restore falls back to every screen if the old set can't be shown, so nobody is left looking at a dark one.
-            try { if (!Displays.Restore(before)) Log.Warn("Switching the screen back didn't work"); }
-            catch (Exception ex) { Log.Error("Switching the screen back failed", ex); }
-        }) { IsBackground = true, Name = "GearTray screen switch back" }.Start());
+            if (!Displays.Restore(before)) Log.Warn("Switching the screen back didn't work");
+        }));
         notice.FormClosed += (_, _) => { if (_keepScreen == notice) _keepScreen = null; };
         _keepScreen = notice;
+        _askedBefore = (before, Environment.TickCount64, notice);
         notice.ShowOnPrimary();
     }
 
@@ -549,7 +636,22 @@ public sealed class TrayContext : ApplicationContext
         if (Devices.Get<RazerHuntsmanElite>() is not { Connected: true } kb) { _effects.Stop(); return; }
         bool dark = KeyboardShouldBeDark;
         var cfg = EffectiveKeyboard;
-        if (!dark && !cfg.Configured) { _effects.Stop(); return; } // never configured: leave the keyboard's own lighting alone
+        if (!cfg.Configured)
+        {
+            // Never set up in GearTray: the keyboard shows its own effect, which it can't report, so GearTray couldn't put
+            // it back. "Lights off" then only turns the brightness down, and up again to what the keyboard has saved.
+            _effects.Stop();
+            _hook.WantKeyEvents = false;
+            if (_ownLightDark == dark) return;
+            _ownLightDark = dark;
+            if (Settings.KeyboardTurnedDown != dark) { Settings.KeyboardTurnedDown = dark; SettingsStore.Save(Settings); }
+            Log.Info($"Keyboard lighting: the keyboard's own, {(dark ? "turned down" : "back up")}");
+            try { await Devices.RunAsync(() => kb.SetBrightness(dark ? 0 : kb.GetBrightness(), persist: false)); }
+            catch (Exception ex) { _ownLightDark = null; Log.Error("Keyboard brightness", ex); }
+            return;
+        }
+        _ownLightDark = false;
+        Settings.KeyboardTurnedDown = false; // saved along with whatever is saved next
         var look = dark ? new KeyboardLighting(KeyboardEffect.Off, Color.Black, 0) : cfg.ToLighting();
         bool softwareRipple = look.Effect == KeyboardEffect.Ripple && !kb.HardwareRipple;
         _hook.WantKeyEvents = softwareRipple;
@@ -583,6 +685,12 @@ public sealed class TrayContext : ApplicationContext
         try { await Devices.RunAsync(() => kb.Apply(look, store)); }
         catch (Exception ex) { Log.Error("Keyboard lighting", ex); }
     }
+
+    /// <summary>Whether GearTray has turned down the light of a keyboard that was never set up in it (null: not known).</summary>
+    private bool? _ownLightDark;
+
+    /// <summary>The keyboard was replugged or slept: a light that was turned down may be back.</summary>
+    private void ForgetOwnLight() { if (_ownLightDark == true) _ownLightDark = null; }
 
     /// <summary>Show a per-key picture right away without saving it (the per-key painter's live preview).</summary>
     public async void PreviewKeyboardFrame(byte[] frame, int brightness)
@@ -700,28 +808,7 @@ public sealed class TrayContext : ApplicationContext
         if (next?.KeyboardLighting is not null || previous?.KeyboardLighting is not null || force) ApplyKeyboardLook(persist: false);
         UpdateGameMode();
 
-        // Mouse onboard profile: remember the one in use, switch, and switch back when the profile ends.
-        if (Devices.Get<RogOmniMouse>() is { Connected: true } mouse && (next?.MouseProfile is not null || previous?.MouseProfile is not null))
-        {
-            try
-            {
-                int? target = next?.MouseProfile;
-                await Devices.RunAsync(() =>
-                {
-                    if (target is int t)
-                    {
-                        _mouseProfileBefore ??= mouse.GetProfile();
-                        mouse.SwitchProfile(t);
-                    }
-                    else if (_mouseProfileBefore is int back)
-                    {
-                        mouse.SwitchProfile(back);
-                        _mouseProfileBefore = null;
-                    }
-                });
-            }
-            catch (Exception ex) { Log.Warn("Mouse profile switch: " + ex.Message); }
-        }
+        if (next?.MouseProfile is not null || previous?.MouseProfile is not null) await SwitchMouseProfileAsync();
 
         // Headset EQ preset: same idea.
         if (Devices.Get<ArctisNovaProWireless>() is { Connected: true } headset && (next?.HeadsetEqPreset is not null || previous?.HeadsetEqPreset is not null))
@@ -733,14 +820,66 @@ public sealed class TrayContext : ApplicationContext
                 {
                     var have = headset.ReadState();
                     var want = have.Clone();
-                    if (target is int t) { _eqBefore ??= have.EqPreset; want.EqPreset = t; }
-                    else if (_eqBefore is int back) { want.EqPreset = back; _eqBefore = null; }
-                    headset.ApplyState(want, have, save: false); // live only: not written to the base station's memory each switch
+                    bool save = false; // live only: not written to the base station's memory each switch
+                    // Another preset than the program's: chosen by hand meanwhile, so that's the one to keep.
+                    if (_eqBefore is not null && have.EqPreset != _eqSet) _eqBefore = null;
+                    if (target is int t)
+                    {
+                        if (_eqBefore is null) { _eqBefore = have.EqPreset; _savesBefore = headset.Saves; }
+                        want.EqPreset = _eqSet = t;
+                    }
+                    else if (_eqBefore is int back)
+                    {
+                        want.EqPreset = back;
+                        _eqBefore = null;
+                        // Something else was changed and saved meanwhile, and with it the program's preset: save the old one again.
+                        save = headset.Saves != _savesBefore;
+                    }
+                    headset.ApplyState(want, have, save);
                 });
             }
             catch (Exception ex) { Log.Warn("Headset EQ switch: " + ex.Message); }
         }
         ProfileChanged?.Invoke();
+    }
+
+    private int _savesBefore;           // the headset's save count when a program's EQ came on
+    private int _eqSet;                 // that EQ
+    private bool _mouseProfileWaits;    // the mouse didn't take the switch (asleep, unplugged): tried again once it answers
+
+    /// <summary>
+    /// The mouse's onboard profile: the active program profile's (the one in use before is remembered), or back to the one
+    /// before. After playing with a controller the mouse is asleep, so this is tried again when it next answers.
+    /// </summary>
+    private async Task SwitchMouseProfileAsync()
+    {
+        int? target = ActiveProfile?.MouseProfile;
+        // Nothing to put back, unless a switch is still on its way: left before it ran, this has to be queued behind it.
+        if (target is null && _mouseProfileBefore is null && !_mouseProfileWaits) return;
+        _mouseProfileWaits = true;
+        if (Devices.Get<RogOmniMouse>() is not { Connected: true } mouse) return;
+        try
+        {
+            await Devices.RunAsync(() =>
+            {
+                if (target is int t)
+                {
+                    _mouseProfileBefore ??= mouse.GetProfile();
+                    mouse.SwitchProfile(t);
+                }
+                else if (_mouseProfileBefore is int back)
+                {
+                    mouse.SwitchProfile(back);
+                    _mouseProfileBefore = null;
+                }
+            });
+            _mouseProfileWaits = false;
+        }
+        catch (Exception ex)
+        {
+            _mouseProfileWaits = true; // an earlier switch that went through may have cleared it meanwhile
+            Log.Warn($"Mouse profile switch: {ex.Message} Trying again when the mouse answers.");
+        }
     }
 
     // ---------- status ----------
@@ -792,6 +931,7 @@ public sealed class TrayContext : ApplicationContext
             UpdateIcon();
             CheckLowBattery();
             UpdateMouseBatteryLight();
+            if (_mouseProfileWaits && mb is not null && !PreviewOnly) _ = SwitchMouseProfileAsync();
         }
         catch (Exception ex) { Log.Error("Status refresh", ex); }
         finally { _refreshing = false; }
@@ -1054,7 +1194,8 @@ public sealed class TrayContext : ApplicationContext
                     mouse.ApplyLighting(mouseBefore, persist: true);
                 }
             }
-            catch (MouseAsleepException) { Log.Warn("Mouse asleep; its lighting was not changed"); }
+            // The keyboard's lights change all the same.
+            catch (Exception ex) { Log.Warn(ex is MouseAsleepException ? "Mouse asleep; its lighting was not changed" : $"The mouse's lighting was not changed: {ex.Message}"); }
         });
         if (!ok) return;
         if (saved is not null) Settings.MouseLightingBeforeOff = MouseLightingSettings.From(saved);
@@ -1199,7 +1340,7 @@ public sealed class TrayContext : ApplicationContext
     }
 
     /// <summary>
-    /// --status writes here: next to the settings, in GearTray's own folder (only it writes there, every program may
+    /// --status writes here: next to the settings, in GearTray's own folder (only it writes there, your programs may
     /// read it). A fixed place, so a command line without admin rights can ask for it without naming a path.
     /// </summary>
     public static string StatusFile => Path.Combine(Log.Directory, "status.json");
@@ -1255,14 +1396,18 @@ public sealed class TrayContext : ApplicationContext
         _ui.Post(_ => ExitThread(), null); // after the click that asked: exiting closes the window that button is on
     }
 
-    /// <summary>Create or remove the logon task that starts GearTray with admin rights. Prompts for elevation if needed.</summary>
+    /// <summary>
+    /// Create or remove the logon task that starts GearTray with admin rights. Prompts for elevation if needed. Not on the
+    /// UI thread: from a GearTray that isn't the installed one this installs it, and the installed one takes over.
+    /// </summary>
     public bool SetStartup(bool enable)
     {
         try
         {
             if (Elevation.IsAdmin)
             {
-                if (enable) Elevation.InstallStartupTask(); else Elevation.UninstallStartupTask();
+                if (!enable) Elevation.UninstallStartupTask();
+                else if (Elevation.InstallStartupTask()) _ui.Post(_ => RestartElevated(), null);
                 return true;
             }
             return Elevation.RunElevated(enable ? "--install-startup" : "--uninstall-startup", wait: true);
@@ -1275,21 +1420,37 @@ public sealed class TrayContext : ApplicationContext
     }
 
     /// <summary>Hand over to an elevated instance (via the startup task if it exists, so there is no UAC prompt).</summary>
-    public void RestartElevated()
+    public async void RestartElevated()
     {
-        Program.ReleaseInstanceLock();
-        bool started = Elevation.StartupTaskExists() ? Elevation.RunStartupTask() : Elevation.RunElevated("", wait: false);
-        if (started) ExitThread();
-        else Program.AcquireInstanceLock();
+        if (_handingOver) return;
+        _handingOver = true;
+        Program.ReleaseInstanceLock(); // on this thread, which took it
+        // Off the UI thread: this GearTray only goes once the other one is there.
+        bool declined = false;
+        bool started = await Task.Run(() =>
+        {
+            if (Elevation.StartupTaskExists()) return Elevation.StartInstalled();
+            declined = !Elevation.RunElevated("", wait: false);
+            return !declined;
+        });
+        if (started) { ExitThread(); return; }
+        _handingOver = false;
+        Program.AcquireInstanceLock();
+        if (!declined) ShowBalloon(15_000, "GearTray is still running without admin rights", Elevation.NotStartedNote, ToolTipIcon.Warning);
     }
 
+    private bool _handingOver;
+
     /// <summary>
-    /// A program profile still active at exit: put the mouse's onboard profile and the headset EQ back as they were before
-    /// it, on the device thread, before that shuts down. Waits at most 1.5 s.
+    /// At exit: a program profile's mouse profile and headset EQ put back as they were before it, the keyboard's game-mode
+    /// light off (GearTray's game mode ends with it) and the base station's brightness back if the burn-in test was
+    /// running. On the device thread, before that shuts down; waits at most 1.5 s.
     /// </summary>
     private void RestoreProfileDevices()
     {
-        if (_mouseProfileBefore is null && _eqBefore is null) return;
+        bool gameLight = _gameModeApplied == true;
+        if (_mouseProfileBefore is null && _eqBefore is null && !gameLight && _brightnessBeforeTest is null) return;
+        var keyboard = Devices.Get<RazerHuntsmanElite>();
         var mouse = Devices.Get<RogOmniMouse>();
         var headset = Devices.Get<ArctisNovaProWireless>();
         try
@@ -1307,16 +1468,26 @@ public sealed class TrayContext : ApplicationContext
                     {
                         var have = headset.ReadState();
                         var want = have.Clone();
-                        want.EqPreset = eq;
-                        headset.ApplyState(want, have, save: false); // the base station's memory still holds this one
+                        if (have.EqPreset == _eqSet) want.EqPreset = eq; // else one chosen by hand meanwhile: it stays
+                        headset.ApplyState(want, have, save: headset.Saves != _savesBefore); // its memory holds this one unless something was saved since
                         _eqBefore = null;
                     }
                     catch (Exception ex) { Log.Warn("Headset EQ at exit: " + ex.Message); }
                 }
+                if (gameLight && keyboard is { Connected: true })
+                {
+                    try { keyboard.SetGameMode(false); _gameModeApplied = false; }
+                    catch (Exception ex) { Log.Warn("Keyboard game-mode light at exit: " + ex.Message); }
+                }
+                if (_brightnessBeforeTest is int brightness && headset is { Connected: true })
+                {
+                    try { headset.SetScreenBrightness(brightness); _brightnessBeforeTest = null; }
+                    catch (Exception ex) { Log.Warn("Base station brightness at exit: " + ex.Message); }
+                }
             }).Wait(1500);
-            if (!done) Log.Warn("Program profile: the devices weren't put back before exit");
+            if (!done) Log.Warn("The devices weren't put back before exit");
         }
-        catch (Exception ex) { Log.Warn("Program profile at exit: " + ex.Message); }
+        catch (Exception ex) { Log.Warn("Devices at exit: " + ex.Message); }
     }
 
     protected override void ExitThreadCore()
@@ -1327,6 +1498,8 @@ public sealed class TrayContext : ApplicationContext
         _form?.Close();
         SaveSettingsIfPending();
         _saveTimer.Dispose();
+        _screensTimer.Dispose();
+        KeepHeldAlerts();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         Displays.Switched -= OnScreenSwitched;

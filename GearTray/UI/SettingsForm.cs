@@ -142,21 +142,25 @@ public sealed class SettingsForm : Form
     /// <summary>Called by the tray when devices connect/disconnect or another part of the app changed them.</summary>
     public async void OnDevicesChanged()
     {
-        if (!_loading && Visible) await ReloadAll();
+        if (!_loading && Visible) await ReloadAll(keepEdits: true);
     }
 
-    private async Task ReloadAll()
+    /// <param name="keepEdits">Leave tabs with changes that aren't applied yet as they are.</param>
+    private async Task ReloadAll(bool keepEdits = false)
     {
         if (_loading) return;
         _loading = true;
         try
         {
+            var kept = new List<string>();
             foreach (var tab in _all)
             {
-                try { await tab.LoadAsync(); }
+                if (keepEdits && tab.Edited) { kept.Add(tab.Title); continue; }
+                try { await tab.Load(); }
                 catch (Exception ex) { Log.Error($"Loading the {tab.Title} tab", ex); }
             }
-            Status(Elevation.IsAdmin ? "Ready." : "Ready. Running without admin rights: no keyboard lighting, FPS, CPU temperature or disk health (see General).");
+            if (kept.Count > 0) Status($"A device or setting changed. Your changes under {string.Join(" and ", kept)} aren't applied yet and still there.");
+            else Status(Elevation.IsAdmin ? "Ready." : "Ready. Running without admin rights: no keyboard lighting, FPS, CPU temperature or disk health (see General).");
         }
         finally { _loading = false; }
     }
@@ -217,5 +221,19 @@ public sealed class SettingsForm : Form
             shot.Save(Path.Combine(dir, "dialog-macro.png"), System.Drawing.Imaging.ImageFormat.Png);
         }
         dlg.Close();
+        // What Import settings asks, for a file with a macro, a remap and a value that can't be used.
+        var file = new AppSettings();
+        file.KeyboardFeatures.Macros.Add(new Input.Macro { Name = "Greeting", TriggerVk = 0x7B, Ctrl = true, Text = "Hello, and thanks for the message.\nI'll look at it tonight." });
+        file.KeyboardFeatures.Remaps.Add(new Input.KeyRemap(0x14, 0xA2));
+        using var ask = new ImportForm("GearTray settings 2026-12-22.json", file, [new SettingFix("LowBatteryPercent", "can't be 900 (it goes from 5 to 50)", "now 50")])
+            { StartPosition = FormStartPosition.Manual, Location = new Point(-4000, -4000) };
+        ask.Show();
+        await Task.Delay(300);
+        using (var shot = new Bitmap(ask.Width, ask.Height))
+        {
+            ask.DrawToBitmap(shot, new Rectangle(0, 0, shot.Width, shot.Height));
+            shot.Save(Path.Combine(dir, "dialog-import.png"), System.Drawing.Imaging.ImageFormat.Png);
+        }
+        ask.Close();
     }
 }

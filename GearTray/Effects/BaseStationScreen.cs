@@ -95,6 +95,7 @@ public sealed partial class BaseStationScreen : IDisposable
         _running = true;
         _lastFrame = null;
         _nextLiveRead = DateTime.MinValue;
+        Interlocked.Exchange(ref _pausedUntil, 0);
         _sampler.Use("screen", true);
         _timer = new System.Threading.Timer(_ => Tick(), null, 500, TickMs);
         Log.Info("Base station screen: GearTray screen on");
@@ -117,7 +118,7 @@ public sealed partial class BaseStationScreen : IDisposable
     public Task StopDark()
     {
         if (!Halt()) return Task.CompletedTask;
-        Log.Info("Base station screen: left dark while the PC sleeps");
+        Log.Info("Base station screen: left dark");
         return _devices.RunAsync(() =>
         {
             try
@@ -183,7 +184,7 @@ public sealed partial class BaseStationScreen : IDisposable
 
     private void Tick()
     {
-        if (!_running || Interlocked.Exchange(ref _busy, 1) == 1) return;
+        if (!_running || Environment.TickCount64 < Interlocked.Read(ref _pausedUntil) || Interlocked.Exchange(ref _busy, 1) == 1) return;
         bool[] frame;
         try { frame = Compose(_data(), DateTime.Now); }
         catch (Exception ex) { Log.Warn("Base station screen render: " + ex.Message); Volatile.Write(ref _busy, 0); return; }
@@ -204,6 +205,11 @@ public sealed partial class BaseStationScreen : IDisposable
         try { Queue(frame, sendLeft, sendRight, unchanged, liveDue); }
         catch (Exception ex) { Log.Warn("Base station screen: " + ex.Message); Volatile.Write(ref _busy, 0); }
     }
+
+    // After an error from the base station: a pause, not five more tries a second. Each could hold the thread all the
+    // devices share for a second, and write a line that pushes others out of the log.
+    private long _pausedUntil; // Environment.TickCount64: the clock can be set back
+    private DateTime _errorLoggedAt;
 
     /// <summary>Hands the read and the draw to the device thread, which clears _busy when it's done.</summary>
     private void Queue(bool[] frame, bool sendLeft, bool sendRight, bool unchanged, bool liveDue)
@@ -232,7 +238,16 @@ public sealed partial class BaseStationScreen : IDisposable
                 _lastSentAt = DateTime.UtcNow;
                 _forceSend = false;
             }
-            catch (Exception ex) { Log.Warn("Base station screen: " + ex.Message); }
+            catch (Exception ex)
+            {
+                _forceSend = true; // what arrived isn't known
+                Interlocked.Exchange(ref _pausedUntil, Environment.TickCount64 + 5000);
+                if (DateTime.UtcNow - _errorLoggedAt > TimeSpan.FromMinutes(1))
+                {
+                    _errorLoggedAt = DateTime.UtcNow;
+                    Log.Warn("Base station screen: " + ex.Message + " (trying again every 5 s)");
+                }
+            }
             finally { Volatile.Write(ref _busy, 0); }
         });
     }

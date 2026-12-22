@@ -1,6 +1,10 @@
 using GearTray.UI;
 using GearTray.Util;
 
+// Every library GearTray calls is Windows' own: only ever from Windows' folder, never one lying next to the exe (in a
+// folder it's run from before it's installed), in the current folder or along PATH.
+[assembly: System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+
 namespace GearTray;
 
 internal static class Program
@@ -20,6 +24,10 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // The logon task's step, as Windows' SYSTEM account: before everything else, --out included.
+        if (args.Length > 0 && args[0].Equals(CleanStart.Command, StringComparison.OrdinalIgnoreCase))
+            return CleanStart.Run(args.Length > 1 ? args[1] : null);
+
         // --out FILE: send CLI output to a file (elevated runs can't redirect stdout).
         int oi = Array.FindIndex(args, a => a.Equals("--out", StringComparison.OrdinalIgnoreCase));
         StreamWriter? outFile = null;
@@ -56,7 +64,7 @@ internal static class Program
             }
 
             // A mistyped command must not end up in tray mode (that opens the running GearTray's window and returns 0).
-            if (first.StartsWith("--") && first != "--startup" && first != RestartedArg)
+            if (first.Length > 0 && first != "--startup" && first != RestartedArg)
                 return Cli.Usage(first);
 
             RestartedAfterCrash = args.Contains(RestartedArg, StringComparer.OrdinalIgnoreCase);
@@ -74,7 +82,12 @@ internal static class Program
         // rights its log would be %APPDATA%\GearTray, a folder the installed GearTray doesn't otherwise use.
         if (!AcquireInstanceLock())
         {
-            DeviceChangeWindow.SignalRunningInstance(); // already running: just open its settings window
+            // Already running: just open its settings window. Without one GearTray is only just starting or ending, or some
+            // other program has taken its name, which would keep it from starting: that's worth a line.
+            // (The logon task's own start stays quiet: a second sign-in mustn't open the window.)
+            bool found = fromStartupTask ? DeviceChangeWindow.IsRunning() : DeviceChangeWindow.SignalRunningInstance();
+            if (!found && Elevation.IsAdmin)
+                Log.Warn("Not started: GearTray's single-instance lock is taken, but no running GearTray was found");
             return 0;
         }
 
@@ -83,12 +96,22 @@ internal static class Program
         if (!fromStartupTask && !Elevation.IsAdmin && Elevation.StartupTaskExists())
         {
             ReleaseInstanceLock();
-            if (Elevation.RunStartupTask()) return 0;
+            if (Elevation.StartInstalled()) return 0;
+            ApplicationConfiguration.Initialize();
+            if (MessageBox.Show(Elevation.NotStartedNote + "\n\nOpen it without admin rights instead? " + Elevation.WithoutAdminNote,
+                    "GearTray", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return 1;
             if (!AcquireInstanceLock()) return 0;
         }
 
         Log.Info($"startup: tray mode, from task {fromStartupTask}, admin {Elevation.IsAdmin}, session {System.Diagnostics.Process.GetCurrentProcess().SessionId}, exe {Environment.ProcessPath}"
                  + (RestartedAfterCrash ? ", restarted by Windows after a crash" : ""));
+        // With admin rights, only the variables CleanStart gives should be here. Others mean it was started another way
+        // (Run as administrator, or "Restart with admin rights" without the logon task). Names only: values can be private.
+        if (Elevation.IsAdmin)
+        {
+            var others = CleanStart.Strangers();
+            Log.Info(others.Count == 0 ? "startup: clean environment" : $"startup: not a clean environment, it also has {string.Join(", ", others)}");
+        }
         // This process runs the tray now. A GearTray that crashed or was ended in Task Manager can leave its FPS trace
         // session running in Windows; stop it (one quick call; stopping a trace needs admin rights).
         if (Elevation.IsAdmin)
@@ -116,6 +139,9 @@ internal static class Program
     private static int Screenshot(string dir)
     {
         ApplicationConfiguration.Initialize();
+        Log.Tag = "cli"; // these lines aren't the running GearTray's
+        Directory.CreateDirectory(dir);
+        int result = 0;
         // Only the window is wanted: no keyboard hook, devices, history or screen next to the installed GearTray.
         TrayContext.PreviewOnly = true;
         var tray = new TrayContext();
@@ -123,12 +149,18 @@ internal static class Program
         form.Shown += async (_, _) =>
         {
             try { await form.CaptureTabsAsync(dir); }
-            catch (Exception ex) { Log.Error("Screenshot", ex); }
+            catch (Exception ex)
+            {
+                Log.Error("Screenshot", ex);
+                Console.WriteLine("The pictures couldn't be made: " + ex.Message);
+                result = 1;
+            }
             tray.ExitThread();
         };
         form.Show();
         Application.Run(tray);
-        return 0;
+        if (result == 0) Console.WriteLine($"Wrote {Directory.GetFiles(dir, "*.png").Length} pictures to {Path.GetFullPath(dir)}");
+        return result;
     }
 
     /// <summary>

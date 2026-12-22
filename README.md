@@ -8,6 +8,8 @@ directly, using the byte-level protocols worked out by open-source projects
 and the controller APIs that ship with Windows. It sends nothing those
 projects don't send.
 
+It runs on 64-bit Windows 10 and 11 (made and used on Windows 11).
+
 MIT licensed; the version history is in `CHANGELOG.md`, and `AGENTS.md` is
 the guide for coding agents working on it (how to build, check and verify).
 
@@ -15,9 +17,9 @@ the guide for coding agents working on it (how to build, check and verify).
 
 | Device | USB ID | What GearTray does with it |
 |---|---|---|
-| ASUS ROG Harpe Ace Aim Lab Edition via the ROG Omni receiver (and the other Omni mice in G-Helper's list), or by its cable | 0B05:1ACE (receiver), 0B05:1A92 (cable) | battery, the 5 onboard profiles, DPI stages and their colors, DPI stage in use, polling rate, button response, angle snapping, angle tuning, acceleration / deceleration, lift-off distance, button remapping (mouse actions, keys, media keys), sleep timer, low-battery warning, lighting, serial number |
+| ASUS ROG Harpe Ace Aim Lab Edition via the ROG Omni receiver, or by its cable; by the receiver also the other Omni mice in G-Helper's list (the Strix Impact III Wireless, and mice not in it, are only read) | 0B05:1ACE (receiver), 0B05:1A92 (cable) | battery, the 5 onboard profiles, DPI stages and their colors, DPI stage in use, polling rate, button response, angle snapping, angle tuning, acceleration / deceleration, lift-off distance, button remapping (mouse actions, keys, media keys), sleep timer, low-battery warning, lighting, serial number |
 | Razer Huntsman Elite | 1532:0226 | the keyboard's own lighting effects, per-key colors (keys, underglow, wrist rest), Ripple, GearTray's Ambient and Audio-meter effects, game-mode light, layout (read from the keyboard) |
-| SteelSeries Arctis Nova Pro Wireless (also the Xbox versions) | 1038:12E0 / 12E5 / 225D | headset and spare battery, noise cancelling / transparency (+ level), volume, headphone gain, mic volume, sidetone, muted-mic light, 19 EQ presets and a 10-band custom EQ, line-out mode and stream mix, Bluetooth at power-up and call behaviour, wireless mode, auto-off, base-station screen brightness, dim timer and home screen, firmware versions, and GearTray's own base-station screen |
+| SteelSeries Arctis Nova Pro Wireless (also the Xbox versions) | 1038:12E0 / 12E5 / 225D | headset and spare battery, noise cancelling / transparency (+ level), volume, headphone gain, mic volume, sidetone, muted-mic light, 18 EQ presets and a 10-band custom one, line-out mode and stream mix, Bluetooth at power-up and call behaviour, wireless mode, auto-off, base-station screen brightness, dim timer and home screen, firmware versions, and GearTray's own base-station screen |
 | Xbox controllers (tested: Xbox One S Controller by USB cable) | 045E:02EA and others | connection, model and battery, firmware version, live button / stick / trigger test, stick-drift check, rumble test for the main motors and the impulse triggers, Xbox button light (pattern and brightness), turning a wireless controller off |
 | Wacom Intuos S and M, also the Bluetooth models by USB cable (tested: Intuos BT S, CTL-4100WL) | 056A:0374 / 0375 / 0376 / 0378 | the pen as the mouse (hover moves the cursor, the tip clicks, the side buttons as chosen) on the main screen, one screen or all of them, proportions kept or stretched, left-handed, battery and charging, the pen and ExpressKeys live |
 
@@ -46,8 +48,9 @@ GearTray does those parts itself:
 - **Ambient**: the keyboard mirrors the screen. The picture comes from DXGI
   desktop duplication and is shrunk on the graphics card (mipmaps), so only a
   ~50×20 pixel image is read back: a few milliseconds per update, safe to run
-  while gaming. If duplication is unavailable it falls back to a GDI copy at a
-  lower rate.
+  while gaming. While duplication isn't available (the lock screen, a UAC
+  prompt) it uses a GDI copy at a lower rate. When the screen it follows is
+  turned off, it follows the main one.
 - **Audio meter**: left channel on the top key rows, right channel on the
   bottom rows, underglow pulsing with the level, from the Windows Core Audio
   peak meter of the default playback device.
@@ -90,7 +93,9 @@ GearTray does those parts itself:
   Keys, Mouse Keys and High Contrast, with Sticky Keys, Filter Keys and Toggle
   Keys themselves kept off. The original values are noted in
   `Data\windows-shortcuts.json` before anything is changed, and put back when
-  a row is switched back, Block is unticked, or GearTray is uninstalled. Win+L
+  a row is switched back, Block is unticked, or GearTray is uninstalled (a
+  GearTray run without admin rights keeps its own notes in
+  `%APPDATA%\GearTray`: untick Block in it before you remove it). Win+L
   and Ctrl+Alt+Del can't be blocked by any program. Your own macros win over a
   shortcut on the same key.
 - **Screen keys** for three monitors: a macro can be "Screen key: screen N"
@@ -108,16 +113,21 @@ GearTray does those parts itself:
   that has just woken can drop off DisplayPort for a moment), and tries up to
   three times. When every screen that was on has gone off, a "Keep this
   screen?" notice shows on the new one: any mouse movement or key press keeps
-  it, and after 15 seconds without input GearTray switches back by itself. If
+  it, and after 15 seconds without input GearTray switches back by itself. A
+  second screen key pressed within half a minute counts as "I couldn't see
+  that one": the way back is then to the screens before the first. If
   switching back fails, it turns every screen on.
 - **Key remapping**: any key to another key, or disabled, re-sent as scan codes
   the way AutoHotkey does it.
 - **Macros**: recorded key presses (with or without their timing) or a piece
-  of text, on any trigger key with Ctrl / Shift / Alt.
+  of text, on any trigger key with Ctrl / Shift / Alt. Recording takes every
+  key you press and ends when you switch to another window.
 - **Program profiles**: while a listed program is in front, GearTray switches
   keyboard lighting, game mode, the mouse's onboard profile and/or the headset
   EQ preset, and switches back afterwards.
-- **Lights off** when the screen turns off or after a chosen idle time.
+- **Lights off** when the screen turns off or after a chosen idle time. A
+  keyboard whose lighting was never set in GearTray is only turned down and up
+  again, since it can't say which effect it's showing.
 - **Mouse wheel only on low battery**: the wheel stays dark and breathes in a
   warning color once the battery drops below the limit.
 - **Base-station screen**: GearTray's own home page on the Arctis base
@@ -138,7 +148,8 @@ GearTray does those parts itself:
   5 s) from the graphics kernel's (DxgKrnl) present events. Short pop-ups show game mode, program
   profile and controller changes. Shifted a pixel each minute against burn-in;
   it steps aside while you turn a knob and gives the screen back when switched
-  off.
+  off. It goes black when the PC sleeps or shuts down (or gives the screen
+  back then, if you choose that), so no picture stays on it.
 - **Xbox button light**: controllers forget it on every reconnect, so GearTray
   sets it again each time.
 
@@ -155,12 +166,13 @@ there describes every column):
 - **Game sessions**: length, average FPS, the 1% low over the whole session,
   hitches (frames over 50 ms) and a best guess at what limited it (GPU, CPU or
   a frame cap), with temperatures; plus daily summaries.
-- **Batteries** of the mouse, headset (and spare) and controller, when they
-  change; **devices** connecting, sleep and wake, displays on and off.
+- **Batteries** of the mouse, headset (and spare), controller and tablet, when
+  they change; **devices** connecting, sleep and wake, displays on and off.
 - **Problems Windows reports** (read hourly from its event log): unexpected
   shutdowns, blue screens, hardware (WHEA) errors, GPU driver resets, disk
-  errors, installed updates and crashes of games (other programs' crashes are
-  skipped).
+  errors, installed updates and crashes of games and GearTray itself (other
+  programs' crashes are skipped). The first time, it and Defender's log are
+  read 30 days back.
 - **The hardware list** once a day (Windows build, CPU, motherboard and BIOS
   version, memory modules and speed, GPU, driver and PCIe lanes, monitors,
   disks, peripherals and firmware) with what changed, and **disk health**
@@ -172,8 +184,8 @@ there describes every column):
   three programs responsible, by name only. Also Microsoft Defender's scans of
   a minute or longer.
 - **Programs that start by themselves** (checked hourly): what's new or gone
-  in the Run keys, startup folders, the logon shell, scheduled tasks, and
-  services and drivers that aren't disabled. This is how most software, and
+  in the Run keys, startup folders, the logon shell, scheduled tasks (hidden
+  ones too), and services and drivers that aren't disabled. This is how most software, and
   most malware, keeps itself running. Version and hash changes (a driver or
   Defender update) don't count as new.
 - **Uploading without a game** (1 MB/s for 10 minutes or more) and **running
@@ -188,7 +200,8 @@ there describes every column):
   or memory nearly full
 - the CPU or GPU running hot
 
-They wait while a game runs, and clicking one opens Insights.
+They wait while a game runs (until the next start, if you shut down right after
+playing), and clicking one opens Insights.
 - Optionally **every frame's time** in games, for finding stutter.
 
 Never recorded: key presses, mouse or controller input, window titles, which
@@ -199,7 +212,9 @@ start by themselves and Defender's findings; the last two also give file
 paths, with your user folder written as `%USERPROFILE%`. A file Defender
 found is written without the address it was downloaded from, and an address
 excluded from Defender's scans is noted without the address. Each part can be
-switched off on the tab, and so can the whole history.
+switched off on the tab, and so can the whole history. GearTray's log, which
+isn't part of the history, does name the program that switches a program
+profile on.
 
 ### What the history still can't tell
 
@@ -251,13 +266,13 @@ second and minute rows are deleted after 90 days and frame times after 14
 
 ## Install, update, remove
 
-GearTray needs administrator rights for one thing: Windows only lets an
-elevated process open the Razer keyboard's control channel. So it is
-installed to `C:\Program Files\GearTray` (only administrators can change files
-there, so nobody can swap the file that runs elevated) with a Start-menu
+GearTray runs with administrator rights, above all because Windows only lets
+an elevated process open the Razer keyboard's control channel; FPS, the CPU
+temperature, disk health and blocking Bing in Start search need them too. So it
+is installed to `C:\Program Files\GearTray` (only administrators can change
+files there, so nobody can swap the file that runs elevated) with a Start-menu
 shortcut and an entry in Settings > Apps > Installed apps, and a Task
-Scheduler task starts it with highest privileges at sign-in, without a UAC
-prompt.
+Scheduler task starts it with admin rights at sign-in, without a UAC prompt.
 
 ```bat
 build.bat
@@ -269,7 +284,11 @@ included, and asks before it downloads or installs anything:
 - the .NET 10 SDK: the official zip from Microsoft
   (`dotnet-sdk-10.0.x-win-x64.zip`), used only if it matches the SHA-512 in
   Microsoft's release list, unpacked into `.dotnet\`. A .NET 10 SDK already
-  installed on the PC is used instead when there's no `.dotnet\`;
+  installed on the PC is used instead when there's no `.dotnet\`. Every build
+  looks whether Microsoft has a newer one and offers it: the exe carries .NET
+  inside it, so Windows Update doesn't patch that .NET, only a new build does.
+  Microsoft releases fixes about once a month, so build and update GearTray
+  now and then even when nothing in it has changed;
 - .NET's runtime packages from nuget.org, which go inside the exe, into
   `.nuget\`;
 - optional, for the CPU temperature on AMD Ryzen: PawnIO's signed
@@ -277,13 +296,15 @@ included, and asks before it downloads or installs anything:
   installer puts in system-wide (see below);
 - optional: installing GearTray, or updating it (one admin prompt). That is
   `publish\GearTray.exe --install-startup` run as administrator, which also
-  works by hand.
+  works by hand. It closes the running GearTray, starts the installed one and
+  sets up its start at sign-in (again, if you had turned that off).
 
 `.dotnet\` and `.nuget\` are gitignored, `nuget.config` is the only NuGet
 config read, and apart from PawnIO nothing is installed machine-wide
 (`global.json` holds the build to a .NET 10 SDK, so a newer major version can't
 build it unnoticed). `build.bat -Yes` answers yes to everything,
-`build.bat -NoOptional` yes to what the build needs and no to the rest, and
+`build.bat -NoOptional` yes to what the build needs and no to the rest (a newer
+.NET too: it says when it builds with an older one), and
 `build.bat -Check` also runs every offline check after the build
 (`GearTray.exe --self-test`), stopping if one fails. Unless
 Windows' long paths are turned on, the folder's own path must stay under about
@@ -295,14 +316,18 @@ the running GearTray to exit before replacing it, and its settings stay
 (versions before 0.3.0 have to be exited from the tray icon first).
 
 To remove it, choose **Uninstall** on GearTray in Settings > Apps > Installed
-apps (or run `GearTray.exe --uninstall`). It asks whether your settings and
-log should go too; then, after one admin prompt, it removes the logon task,
+apps (or run `GearTray.exe --uninstall`). It asks whether your settings, log
+and PC history should go too; then, after one admin prompt, it removes the logon task,
 the Start-menu shortcut, the Installed apps entry and
 `C:\Program Files\GearTray` (keeping its `Data` folder if you said no). The
 exe the uninstaller runs from can't be deleted while it runs, so it is renamed
-and Windows deletes it at the next restart. `%APPDATA%\GearTray` is deleted
-with your normal rights, never with admin rights. Unticking "Start GearTray
-when I sign in" on the General tab only removes the logon task.
+and Windows deletes it at the next restart. If you said yes,
+`%APPDATA%\GearTray` goes too, with your normal rights, never with admin rights
+(so not when the uninstall itself was started as administrator). Unticking
+"Start GearTray when I sign in" on the General tab only removes the logon task;
+GearTray opened from the Start menu then runs without admin rights, with
+settings and a history of its own, until you choose "Restart with admin
+rights".
 
 The CPU temperature on the stats page needs the PawnIO driver
 ([pawnio.eu](https://pawnio.eu), installer from
@@ -321,14 +346,19 @@ To keep your settings, or take them to another PC, use **Settings file** on
 the General tab. **Export settings** saves all of GearTray's settings into a
 file you choose, the same JSON as `settings.json`. **Import settings** puts
 them back, for example after installing on a new PC, and restarts GearTray to
-use them. It refuses a file that isn't GearTray's settings. Most mouse and
+use them. It first shows the macros and key remaps in the file, since GearTray
+will type them, and refuses a file that isn't GearTray's settings. A value that
+can't be used (a colour that isn't one, a number out of range, something
+missing) gets its default or the nearest allowed value, here and at every
+start, and the log says which. Most mouse and
 headset settings are kept in the devices themselves, so they aren't in the
 file.
 
 With admin rights (the installed GearTray) the settings and the log
 (`settings.json`, `log.txt`) are in `C:\Program Files\GearTray\Data`: you can
-read them, only administrators can change them. Without admin rights they're
-in `%APPDATA%\GearTray`. The installed GearTray never takes settings from
+read them, only administrators can change them, and other people's accounts
+and Store apps can't read them. Without admin rights they're in
+`%APPDATA%\GearTray`. The installed GearTray never takes settings from
 `%APPDATA%\GearTray` (any program of yours could change that file): without a
 settings file of its own it starts with its defaults. Mouse and headset settings are
 stored in the devices themselves; keyboard lighting is kept in `settings.json`
@@ -343,35 +373,60 @@ it to get them. GearTray:
 
 - runs from `C:\Program Files\GearTray` and keeps its settings and log in its
   `Data` folder, both changeable by administrators only;
+- starts with none of your environment variables. .NET acts on some before any
+  of GearTray's own code runs, and a few of them (`CORECLR_PROFILER_PATH`,
+  `DOTNET_GCPath` and others) name a library to load; any program can set
+  variables for you, without admin rights, and Windows gives those to
+  everything it starts for you. So the logon task runs
+  `GearTray.exe --start-for <your account's ID>` for a moment as Windows'
+  SYSTEM account, whose variables only administrators can change. That step
+  takes nothing from you but who you are and starts the installed GearTray
+  in your session, with your admin rights and a short list of variables from
+  places only administrators can change (`Util/CleanStart.cs`). The task can
+  be run by you, but changed only by administrators, and run as yourself
+  instead of as SYSTEM it does nothing. The log says "clean environment" at
+  each such start;
+- loads Windows' libraries from Windows' own folder only, never from the
+  folder it's started in or along `PATH`;
 - opens the log and the settings folder through the desktop's Explorer, so the
   program showing them runs with your normal rights (which program opens a
   file type is set in per-user registry keys any program can change);
-- writes the task definition into its own folder while installing, not into
-  `%TEMP%`, and starts `schtasks.exe` by its full path;
-- ignores `DOTNET_STARTUP_HOOKS` and `DOTNET_ROOT` (build settings in the
-  `.csproj`): the logon task hands it your environment variables, and these two
-  could have loaded other code into it;
+- hands the logon task to Windows directly, not through a file, and passes a
+  change made with `--setting` on in its `Data` folder: in `%TEMP%` any program
+  could change either on the way. Windows' own tools are started by their full
+  path;
 - takes imported settings only from a file you pick in its own window
-  (General tab, Import settings), after asking, or from `--import-settings`
-  on a command line that has admin rights too: Windows keeps that message
-  from programs without them, and GearTray doesn't let it through. A settings
-  file can hold macros, which GearTray types with admin rights, so import only
-  files you exported yourself;
+  (General tab, Import settings), after showing you what the file would have it
+  type, or from `--import-settings` on a command line that has admin rights
+  too: Windows keeps that message from programs without them, and GearTray
+  doesn't let it through. Any program can change a file in your folders, so
+  look at that list, also for a file you exported yourself;
 - lets programs without admin rights ask it for two things only: to show its
   window, and to write `status.json` into its own folder (`--status`). Neither
-  request carries a path or any data;
+  request carries a path or any data. (Explorer's notice that the taskbar was
+  restarted is let through as well.) An installer or a command line only talks
+  to a window that really belongs to a GearTray.exe;
 - doesn't act on keys sent by programs without admin rights (Windows marks
   them): they don't start key or text macros, aren't remapped and aren't
   recorded into a macro, since what GearTray types in answer would reach
   windows those programs can't type into. Screen keys and shortcut blocking
   still apply to them, as neither types anything on their behalf.
 
-What's left: .NET reads a few more environment variables at start (profiler
-and diagnostics settings) that an app can't turn off. The profiler ones are a
-dependable way for any program running as you to get admin rights: it sets
-them in your environment, and at the next sign-in the logon task starts
-GearTray with them, which loads that program's code with admin rights.
-Closing this would need a small separate admin service, with GearTray itself
+What's left:
+
+- **UAC prompts you approve.** Installing, uninstalling and "Restart with admin
+  rights" without the logon task go through Windows' prompt, which starts
+  GearTray with your environment variables, as it does any program. A program
+  already running as you could wait for that. Approve a prompt for GearTray
+  only when you have just asked for one.
+- **The build.** GearTray is built, and installed from, a folder your programs
+  can write to, and the exe isn't signed. `build.bat` keeps the exe from being
+  changed between building and installing it, but an install is only as
+  trustworthy as the PC it's built on.
+- **File dialogs** (Export and Import settings) run with GearTray's admin
+  rights, and so would a program you started from their right-click menu.
+
+Doing away with these would take a separate admin service, with GearTray itself
 running without admin rights.
 
 ## Command line
@@ -379,9 +434,10 @@ running without admin rights.
 The same exe has a command-line mode, used for testing. Output goes to the
 console when redirected, or to a file with `--out FILE`. `--trace` logs every
 HID report. Several commands can be chained with `;;` (one UAC prompt for a
-whole test run).
+whole test run), except `--screenshot` and `--uninstall`.
 
 ```
+--help                               every command by name
 --probe                              read-only report of every device
 --list-hid                           every HID interface Windows has
 --mouse dpi1=800 polling=1000 ...    dpi1..dpi4, polling, debounce, angle=on|off, angletune, accel, decel,
@@ -397,7 +453,8 @@ whole test run).
 --kb-exit-test                       from a pink frame to static green, then to Wave (leaving per-key mode), then the
                                      saved look back, also stored in the keyboard
 --kb-hook-test                       the keyboard hook removed behind its back, then F24 pressed: does the watchdog put
-                                     it back? (types keys on the desktop)
+                                     it back? Then the hook, a macro recording and a key box in a small window of
+                                     GearTray's own (types keys on the desktop)
 --shortcut-test                      offline checks of the Shortcuts list and the key handling (nothing typed, no Windows
                                      setting touched)
 --shortcut-hook-test                 Alt+F24 made a blocked shortcut and pressed 25 times: the hook must answer fast and
@@ -433,17 +490,25 @@ whole test run).
 --show-screens N [N…]                show exactly these screens, numbered left to right, as screen keys held together do
                                      (changes the display setup)
 --screen-keys                        Print Screen, Scroll Lock and Pause become screen keys 1, 2 and 3, in place of the
-                                     older screen macros (changes settings.json)
+                                     older screen macros (changes settings.json; admin for the installed GearTray's)
 --add-screen-macro both|switch VK NAME
                                      a "show both screens" or "switch screen" macro on the key VK (hex), unless that key
-                                     already starts a macro (changes settings.json)
---screen-keys-test                   offline checks of the screen keys: held keys, numbering, closing gaps
+                                     already starts a macro (changes settings.json; admin as above)
+--screen-keys-test                   offline checks of the screen keys: held keys, numbering, closing gaps, the way back
 --switch-notice-preview FILE.png     the "Keep this screen?" notice in the light and the dark look, side by side
---sample-test                        screen sampler check (no device needed)
+--sample-test                        screen sampler check (no device needed; flashes the main screen)
+--ambient-test [screens]             offline checks of a turned screen's picture; screens: also this PC's own screens
 --audio-test                         audio meter check (no device needed)
 --settings-test                      a broken settings file in a temp folder: set aside, the last start's copy used, the
-                                     user told
+                                     user told; values that can't be used put right; export and import
+--clean-start-test                   offline checks of the clean start: the variables GearTray gets, that it runs with
+                                     only those, the logon task and the rights the installer gives
 --install-startup / --uninstall-startup
+                                     install this exe and start it / remove the logon task (admin)
+--start-installed                    start the installed GearTray through its logon task, as the Start menu does (no admin
+                                     rights needed)
+--start-for ID                       what the logon task runs, as SYSTEM (see "Running with admin rights"); by hand it
+                                     does nothing
 --uninstall                          remove GearTray (what Installed apps runs)
 --self-test                          every offline check in turn (no device, no admin rights, nothing typed or shown, only
                                      temp folders written), then a summary; exit code 0 = all passed
@@ -463,9 +528,10 @@ whole test run).
 --history-sample DIR                 write a made-up history (with this PC's real hardware list) for previews
 --history-bench SECONDS [nobusy]     what recording the history costs: each reading's parts, CPU use, file sizes
 --history-gaps-test                  offline checks: a file held open by another program loses no rows, a crash keeps its
-                                     game session, a session the PC slept through counts only the time the game ran
+                                     game session, a session the PC slept through counts only the time the game ran,
+                                     small traffic adds up, compressing, deleting
 --history-repair [DIR]               blank impossible GPU and network readings and work those days' summaries out again;
-                                     without DIR the real history (changes it)
+                                     without DIR the real history (changes it; admin for the installed GearTray's)
 --history-repair-test                --history-repair on a made-up history in a temp folder
 --busy-test                          offline checks of "what was busy", memory nearly full and the startup list's rules
 --busy-bench                         what a process snapshot and a per-program GPU reading cost
@@ -474,8 +540,9 @@ whole test run).
 --endsession-test                    a pretend game session, then Windows' shutdown messages: is everything saved?
 ```
 
-An unknown or mistyped command (also after `--trace`, and after `;;`) prints
-"Unknown command" and exits with code 2; it never starts GearTray.
+A command that fails, or a test that finds something wrong, exits with another
+code than 0. An unknown or mistyped command (also after `--trace`, and after
+`;;`) prints "Unknown command" and exits with code 2; it never starts GearTray.
 `--screenshot` only renders the window: no second tray icon, no keyboard hook,
 nothing drawn on the base station, nothing written to the history or the
 settings. `--screen-keys`, `--add-screen-macro` and `--history-repair` on the
@@ -490,10 +557,10 @@ no device, and any command line may ask: the request carries nothing, and
 GearTray only writes into its own folder. `--export-settings`,
 `--import-settings` and a change with `--setting` ask the running GearTray
 too, so scripts and tests can work with its settings without operating its
-window. `--setting` reads the saved settings itself, and anyone may read
+window. `--setting` reads the saved settings itself, and you may read
 them; a change goes to GearTray as an import, after the value has been
-checked against the setting (a number for a number, a known name for a
-choice). The installed GearTray has admin rights, so exports, imports and
+checked against the setting (a number in its range for a number, a known name
+for a choice, a colour for a colour). The installed GearTray has admin rights, so exports, imports and
 changes need a command line with admin rights too, and say so otherwise. An
 import is checked before it is handed over: a file that isn't GearTray's
 settings is refused and nothing restarts.
@@ -516,11 +583,13 @@ FPS counter alone. Lines that command-line runs write to the log are marked
 | Xbox controller | XInput (`xinput1_4.dll`, including its unnamed exports for the Xbox button, ids and power-off); Windows.Gaming.Input for the trigger motors; Windows' Xbox driver (`\\.\XboxGIP`) for the light and the firmware version, sending only the GIP LED command | [Microsoft XInput docs](https://learn.microsoft.com/windows/win32/api/xinput/), [SDL](https://github.com/libsdl-org/SDL), [xbledctl](https://github.com/Leclowndu93150/xbledctl), [MS-GIPUSB](https://learn.microsoft.com/openspecs/windows_protocols/ms-gipusb/), [Linux xpad](https://github.com/torvalds/linux/blob/master/drivers/input/joystick/xpad.c) |
 | Wacom tablet | the vendor-defined collection (usage page 0xFF0D) by USB; feature report `02 02` selects the tablet's own reports, sent only if it isn't in that mode already: 0x10 pen (24-bit X and Y, pressure, hover distance, buttons), 0x11 ExpressKeys, 0x13 battery (percent and a charging bit). The area's size comes from the report descriptor. The pen becomes mouse input through SendInput, absolute across the whole desktop | [Linux wacom](https://github.com/torvalds/linux/blob/master/drivers/hid/wacom_wac.c), [OpenTabletDriver](https://github.com/OpenTabletDriver/OpenTabletDriver) |
 
-Every HID operation runs on one device thread, so the UI never blocks and a
-device never sees two commands at once. Writes that only need to last until
-the next power cycle (re-applying at startup, streamed frames) are sent
-without saving, so the devices' flash is written only when you change a
-setting.
+Every HID command runs on one device thread, so the UI never blocks and a
+device never sees two commands at once (the tablet's reports are read on a
+thread of their own). Writes that only need to last until the next power cycle
+(re-applying at startup, streamed frames) are sent without saving, so the
+devices' flash is written only when you change a setting. The one exception may
+be the keyboard's game-mode light: the only command known for it is the one
+that also stores it.
 
 ## Source layout
 
@@ -536,6 +605,6 @@ GearTray/
 ├── Input/                  keyboard hook (shortcuts, remaps, macros, screen keys), macro player, game detection,
 │                           the Shortcuts list and its blocker, the tablet's pen driver
 ├── UI/                     tray icon, logo, light/dark theme, settings window (one file per tab), keyboard painter, controller view
-└── Util/                   settings, log, elevation and the logon task, PC stats and the shared sampler, the history
-                            (recorder, hardware list, disk health, Windows' problem reports)
+└── Util/                   settings, log, elevation, the logon task and its clean start, PC stats and the shared
+                            sampler, the history (recorder, hardware list, disk health, Windows' problem reports)
 ```

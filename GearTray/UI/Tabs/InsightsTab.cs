@@ -62,7 +62,7 @@ internal sealed class InsightsTab : SettingsTab
         var temps = AddSection("temps", "Temperatures");
         Ui.Select(_range, 1);
         _range.Width = 140;
-        _range.SelectedIndexChanged += (_, _) => { if (_data is not null) _ = Load(force: true); };
+        _range.SelectedIndexChanged += (_, _) => { if (_data is not null) _ = LoadHistory(force: true); };
         temps.Row("Show", _range);
         temps.Span(_chart);
         _chart.Data.Clear();
@@ -80,13 +80,12 @@ internal sealed class InsightsTab : SettingsTab
 
         var problems = AddSection("problems", "Problems Windows reported (last 30 days)");
         _problems.Columns([120, 510], "When", "What");
-        _problems.EmptyText = "None. Unexpected shutdowns, blue screens, crashes, hardware and driver errors, and threats Defender finds would show here.";
+        _problems.EmptyText = "None. Crashes, blue screens, hardware and driver errors and threats Defender finds show here.";
         problems.Span(_problems);
 
         var busy = AddSection("busy", "What was busy (last 30 days)");
         _busyTable.Columns([120, 210, 300], "When", "What", "Busiest");
-        _busyTable.EmptyText = "Nothing yet. When the PC is busy without a game for 2 minutes or more, a game stutters or the " +
-                               "memory is nearly full, the programs responsible show here.";
+        _busyTable.EmptyText = "Nothing yet. The programs behind a busy PC, a stuttering game or full memory show here.";
         busy.Span(_busyTable);
         busy.Note("Program names only, and only at these moments; Defender's longer scans are listed too. Shares are of the whole " +
                   "CPU, as Task Manager shows them: one program using one of 16 threads fully is about 6%. Hitches are frames over 50 ms.");
@@ -105,7 +104,7 @@ internal sealed class InsightsTab : SettingsTab
         {
             Status("Reading the hardware list, disks and Windows' reports…");
             await Tray.History.Upkeep(force: true);
-            await Load(force: true);
+            await LoadHistory(force: true);
             Status("Hardware list updated.");
         }));
 
@@ -137,7 +136,7 @@ internal sealed class InsightsTab : SettingsTab
             Ui.Button("Clean up now", async (_, _) => await CleanUp()),
             Ui.Button("Delete all history…", async (_, _) => await DeleteAll())));
 
-        AddButton("Refresh", () => Load(force: true));
+        AddButton("Refresh", () => LoadHistory(force: true));
     }
 
     private void Bind()
@@ -178,9 +177,9 @@ internal sealed class InsightsTab : SettingsTab
 
     // ---------- loading ----------
 
-    public override Task LoadAsync() => Form.SelectedTabKey == Key ? Load(force: false) : Task.CompletedTask;
+    protected override Task LoadAsync() => Form.SelectedTabKey == Key ? LoadHistory(force: false) : Task.CompletedTask;
 
-    public override void Activated() => _ = Load(force: false);
+    public override void Activated() => _ = LoadHistory(force: false);
 
     private sealed class Snapshot
     {
@@ -196,9 +195,10 @@ internal sealed class InsightsTab : SettingsTab
         public long TodayBytes;
     }
 
-    private async Task Load(bool force)
+    private async Task LoadHistory(bool force)
     {
-        if (_loading || (!force && DateTime.Now - _loadedAt < TimeSpan.FromSeconds(20))) return;
+        if (_loading) { _again |= force; return; } // e.g. another range chosen meanwhile: once more after this
+        if (!force && DateTime.Now - _loadedAt < TimeSpan.FromSeconds(20)) return;
         _loading = true;
         try
         {
@@ -232,7 +232,12 @@ internal sealed class InsightsTab : SettingsTab
         }
         catch (Exception ex) { Log.Error("Loading the history", ex); }
         finally { _loading = false; }
+        if (!_again) return;
+        _again = false;
+        if (!_range.IsDisposed) await LoadHistory(force: true);
     }
+
+    private bool _again;
 
     private void Show(Snapshot d)
     {
@@ -359,7 +364,7 @@ internal sealed class InsightsTab : SettingsTab
         var rows = d.Sessions.Take(8).ToList();
         _sessions.SetRows(rows.Select(s => new[]
         {
-            s.Game, When(s.Start), Short(s.End - s.Start), N(s.FpsAvg), N(s.FpsLow), N(s.Hitches),
+            s.Game, When(s.Start), Short(TimeSpan.FromMinutes(s.Minutes)), N(s.FpsAvg), N(s.FpsLow), N(s.Hitches),
             s.LimitedBy.Length > 0 ? s.LimitedBy : "–", N(s.CpuTempMax), N(s.GpuTempMax),
         }).ToList());
         for (int i = 0; i < rows.Count; i++)
@@ -367,7 +372,7 @@ internal sealed class InsightsTab : SettingsTab
             if (rows[i].CpuTempMax >= 90) _sessions.Tint(i, 7, InsightColors.Warn);
             if (rows[i].GpuTempMax >= 83) _sessions.Tint(i, 8, InsightColors.Warn);
         }
-        _sessions.EmptyText = "No game sessions yet. They show up after a game from Steam, Epic, Xbox or GOG (or one listed on the Keyboard tab) has run.";
+        _sessions.EmptyText = "No game sessions yet. They show here once a game has run for half a minute or more.";
     }
 
     private void ShowBatteries(Snapshot d, DateTime now)
@@ -448,7 +453,7 @@ internal sealed class InsightsTab : SettingsTab
         {
             Ui.Select(_range, days);
             while (_loading) await Task.Delay(50);
-            await Load(force: true);
+            await LoadHistory(force: true);
             var section = Sections.First(s => s.Id == "insights.temps");
             using var bmp = new Bitmap(section.Width, section.Height);
             section.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
@@ -480,7 +485,7 @@ internal sealed class InsightsTab : SettingsTab
         var cfg = Tray.Settings.History;
         var r = await Task.Run(() => Tray.History.Cleanup(cfg));
         Status($"Compressed {r.Compressed} and deleted {r.Deleted} file(s): {r.BytesBefore / 1e6:0.0} MB → {r.BytesAfter / 1e6:0.0} MB.");
-        await Load(force: true);
+        await LoadHistory(force: true);
     }
 
     private async Task DeleteAll()
@@ -490,7 +495,7 @@ internal sealed class InsightsTab : SettingsTab
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         await Task.Run(Tray.History.DeleteAll);
         Status("The history was deleted.");
-        await Load(force: true);
+        await LoadHistory(force: true);
     }
 
     // ---------- text ----------

@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
-using System.Text;
 using Microsoft.Win32;
 
 namespace GearTray.Util;
@@ -62,13 +62,25 @@ public static class Elevation
     /// <summary>
     /// Copy this exe to Program Files (only admins can change files there, so nobody can swap the file the
     /// elevated task runs), add a Start menu shortcut and an entry in Settings > Apps > Installed apps, and register
-    /// a logon task that runs it with highest privileges. Must be called from an elevated process. Task XML is used
+    /// a logon task that starts it with admin rights. Must be called from an elevated process. Task XML is used
     /// so there is no 72-hour limit.
     /// </summary>
-    public static void InstallStartupTask()
+    /// <returns>True when this exe is another one than the installed GearTray, which then still has to be started.</returns>
+    public static bool InstallStartupTask()
     {
+        using var me = WindowsIdentity.GetCurrent();
+        var user = me.User!;
         Directory.CreateDirectory(InstallDir);
-        if (!IsInstalledExe(ExePath))
+        // Settings hold what macros type and the weather place, the history what this PC did: for this user, not for every
+        // account and Store app on the PC, which may read the rest of Program Files.
+        new DirectoryInfo(DataDir).Create();
+        new DirectoryInfo(DataDir).SetAccessControl(DataRights(user));
+        // First under another name, before the running GearTray is stopped and its task replaced: if Windows won't have the
+        // new task, everything stays as it was.
+        string xml = TaskXml(me.Name, user.Value, InstalledExe);
+        RegisterTask(TaskName + " (trying out the new task)", xml, user, keep: false);
+        bool copied = !IsInstalledExe(ExePath);
+        if (copied)
         {
             if (!UI.DeviceChangeWindow.AskRunningInstanceToExit(10_000)) Log.Warn("The running GearTray didn't exit when asked");
             // The signed PawnIO module for CPU temperature travels next to the exe when it's there.
@@ -83,13 +95,40 @@ public static class Elevation
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, InstalledExe, IntPtr.Zero);
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, StartMenuShortcut, IntPtr.Zero);
 
-        string user = WindowsIdentity.GetCurrent().Name;
-        string xml = $"""
+        // A new task rather than a change to one that's there: somebody else may have made that, and kept rights to it.
+        if (StartupTaskExists()) UninstallStartupTask();
+        RegisterTask(TaskName, xml, user, keep: true);
+        return copied;
+    }
+
+    /// <summary>The Data folder's own rights, not Program Files': SYSTEM and administrators change it, this user reads it.</summary>
+    internal static DirectorySecurity DataRights(SecurityIdentifier user)
+    {
+        var rights = new DirectorySecurity();
+        rights.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        void Allow(SecurityIdentifier who, FileSystemRights what) => rights.AddAccessRule(new FileSystemAccessRule(who, what,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        Allow(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl);
+        Allow(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl);
+        Allow(user, FileSystemRights.ReadAndExecute);
+        return rights;
+    }
+
+    /// <summary>
+    /// The logon task: when this user signs in, Windows' SYSTEM account runs "GearTray.exe --start-for SID", which starts
+    /// GearTray for them with admin rights and a clean environment (see CleanStart for why not simply as the user).
+    ///
+    /// No RunLevel in it, and there mustn't be one: whoever may run a task may also run it as themselves instead of as its
+    /// account (TASK_RUN_AS_SELF). With "HighestAvailable" that would be GearTray.exe with the user's admin rights and the
+    /// user's own environment variables, without a prompt, which is just what this is here to prevent. Without it, it's
+    /// an ordinary start without admin rights, which does nothing. For SYSTEM Windows ignores the RunLevel.
+    /// </summary>
+    internal static string TaskXml(string user, string sid, string exe) => $"""
             <?xml version="1.0" encoding="UTF-16"?>
             <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-              <RegistrationInfo><Description>GearTray: control for gaming peripherals. Runs with admin rights so the Razer keyboard can be controlled.</Description></RegistrationInfo>
+              <RegistrationInfo><Description>Starts GearTray, control for gaming peripherals, with admin rights (the Razer keyboard needs them). Runs for a moment as SYSTEM, so GearTray gets none of the user's environment variables, which any program can change.</Description></RegistrationInfo>
               <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{Escape(user)}</UserId><Delay>PT5S</Delay></LogonTrigger></Triggers>
-              <Principals><Principal id="Author"><UserId>{Escape(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+              <Principals><Principal id="Author"><UserId>S-1-5-18</UserId></Principal></Principals>
               <Settings>
                 <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
                 <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -105,20 +144,59 @@ public static class Elevation
                 <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
                 <Priority>7</Priority>
               </Settings>
-              <Actions Context="Author"><Exec><Command>{Escape(InstalledExe)}</Command><Arguments>--startup</Arguments></Exec></Actions>
+              <Actions Context="Author"><Exec><Command>{Escape(exe)}</Command><Arguments>{CleanStart.Command} {Escape(sid)}</Arguments></Exec></Actions>
             </Task>
             """;
-        // Written to the install folder, not %TEMP%: any program of the user can change files in %TEMP% (and swap
-        // the task definition before schtasks reads it), only administrators can in Program Files.
-        string file = Path.Combine(InstallDir, "GearTray-task.xml");
-        File.WriteAllText(file, xml, Encoding.Unicode);
+
+    /// <summary>
+    /// Who may do what with the task: SYSTEM and administrators everything, this user look at it and run it (0x1200a9:
+    /// read and execute), so opening GearTray from the Start menu needs no UAC prompt. Nobody else sees it. A task that
+    /// runs as SYSTEM is otherwise for administrators only.
+    /// </summary>
+    internal static string TaskRights(string sid) => $"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;{sid})";
+
+    /// <summary>
+    /// Through Windows' Task Scheduler objects rather than schtasks.exe, which can't set who may run the task. Nothing is
+    /// written to a file on the way, so there's nothing another program could change.
+    /// </summary>
+    /// <param name="keep">False: only see whether Windows takes it, then take it away again.</param>
+    private static void RegisterTask(string name, string xml, SecurityIdentifier user, bool keep)
+    {
+        const int CreateOrUpdate = 6, ServiceAccount = 5, DaclInformation = 4;
+        dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("0F87369F-A4E5-4CFC-BD3E-73E6154572DD"), throwOnError: true)!)!;
+        scheduler.Connect();
+        dynamic folder = scheduler.GetFolder("\\");
+        dynamic task = folder.RegisterTask(name, xml, CreateOrUpdate, "SYSTEM", null, ServiceAccount, TaskRights(user.Value));
         try
         {
-            int code = RunSchtasks($"/Create /TN \"{TaskName}\" /XML \"{file}\" /F", out string output);
-            if (code != 0) throw new InvalidOperationException($"schtasks failed ({code}): {output}");
+            string rights = task.GetSecurityDescriptor(DaclInformation);
+            if (!MayRun(rights, user)) throw new InvalidOperationException($"Windows made the logon task, but you may not run it ({rights})");
         }
-        finally { File.Delete(file); }
+        finally { if (!keep) folder.DeleteTask(name, 0); }
     }
+
+    /// <summary>Whether these rights (as Windows writes them, which can name an account by letters) let this user read and run.</summary>
+    internal static bool MayRun(string rights, SecurityIdentifier user) =>
+        new RawSecurityDescriptor(rights).DiscretionaryAcl is { } acl
+        && acl.OfType<CommonAce>().Any(a => a.AceType == AceType.AccessAllowed && a.SecurityIdentifier == user && (a.AccessMask & 0x1200A9) == 0x1200A9);
+
+    /// <summary>
+    /// Starts the installed GearTray through its logon task and waits until it's there. The task only starts the step that
+    /// starts GearTray, so that Windows ran it doesn't say that GearTray runs.
+    /// </summary>
+    public static bool StartInstalled()
+    {
+        if (!RunStartupTask()) return false;
+        for (int i = 0; i < 100; i++)
+        {
+            if (UI.DeviceChangeWindow.IsRunning()) return true;
+            Thread.Sleep(250);
+        }
+        return false;
+    }
+
+    public static string NotStartedNote =>
+        $"GearTray couldn't be started with admin rights. {Path.Combine(DataDir, "log.txt")} may say why.";
 
     public static void UninstallStartupTask()
     {
@@ -177,7 +255,7 @@ public static class Elevation
         return afterRestart;
     }
 
-    private static bool IsInstalledExe(string path) =>
+    public static bool IsInstalledExe(string path) =>
         string.Equals(Path.GetFullPath(path), Path.GetFullPath(InstalledExe), StringComparison.OrdinalIgnoreCase);
 
     private static string StartMenuShortcut =>

@@ -19,6 +19,26 @@ internal sealed class KeyCaptureBox : TextBox
         Clear();
     }
 
+    // The keyboard hook leaves presses alone while a box like this has the focus, so any key can be chosen, also one that
+    // already starts a macro or is remapped.
+    protected override void OnGotFocus(EventArgs e)
+    {
+        KeyboardHook.ChoosingKey = true;
+        base.OnGotFocus(e);
+    }
+
+    protected override void OnLostFocus(EventArgs e)
+    {
+        KeyboardHook.ChoosingKey = false;
+        base.OnLostFocus(e);
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        if (Focused) KeyboardHook.ChoosingKey = false; // closed while it had the focus
+        base.OnHandleDestroyed(e);
+    }
+
     public new void Clear()
     {
         Vk = 0;
@@ -29,6 +49,14 @@ internal sealed class KeyCaptureBox : TextBox
     {
         Vk = vk;
         Text = KeyNames.Name(vk);
+    }
+
+    /// <summary>Print Screen comes only as a release: Windows keeps its press for itself.</summary>
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_KEYUP = 0x101, WM_SYSKEYUP = 0x105, VK_SNAPSHOT = 0x2C;
+        if (m.Msg is WM_KEYUP or WM_SYSKEYUP && (int)m.WParam == VK_SNAPSHOT) SetKey(VK_SNAPSHOT);
+        base.WndProc(ref m);
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)

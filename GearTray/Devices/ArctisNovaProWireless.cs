@@ -203,6 +203,9 @@ public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
         return parts;
     }
 
+    /// <summary>How often this GearTray has saved to the base station. A save keeps everything as it is then, a program's EQ too.</summary>
+    public int Saves { get; private set; }
+
     /// <summary>
     /// Write only what changed, then save once (06 09). With save false the change is left unsaved (a switch that is
     /// undone again soon, like a program's EQ), so the base station's memory isn't written each time.
@@ -248,7 +251,7 @@ public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
         {
             W(0x2E, (byte)Math.Clamp(want.EqPreset, 0, EqPresetNames.Length - 1));
         }
-        if (changed && save) Write([0x09]); // save to the base station
+        if (changed && save) { Write([0x09]); Saves++; } // save to the base station
     }
 
     // ---------- base station screen ----------

@@ -103,7 +103,7 @@ public sealed class EffectEngine : IDisposable
             long sentAt = 0;
 
             string runningStatus = Status;
-            long failingSince = 0;
+            long failingSince = 0, gpuTriedAt = 0;
             while (!run.Stop)
             {
                 long start = clock.ElapsedMilliseconds;
@@ -113,6 +113,21 @@ public sealed class EffectEngine : IDisposable
                     {
                         // Made again after a failure (a graphics driver reset, the monitor going away for a moment).
                         sampler ??= ScreenSamplers.Create(Screen.AllScreens.FirstOrDefault(s => s.DeviceName == opt.MonitorDeviceName) ?? Screen.PrimaryScreen!);
+                        // The slower capture only for as long as it's needed: started on the lock screen, say, where
+                        // Windows gives nothing else, it would otherwise stay (and cost 20 ms a picture, in games too).
+                        if (sampler is not DesktopDuplicationSampler && start - gpuTriedAt > 15_000)
+                        {
+                            gpuTriedAt = start;
+                            var screen = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == opt.MonitorDeviceName) ?? Screen.PrimaryScreen!;
+                            if (ScreenSamplers.TryGpu(screen) is { } better) { sampler.Dispose(); sampler = better; }
+                        }
+                        int rate = sampler is DesktopDuplicationSampler ? 20 : 8;
+                        if (rate != fps)
+                        {
+                            fps = rate;
+                            Status = runningStatus = $"Ambient: {sampler.Method}, {fps} updates/s";
+                            Log.Info($"Keyboard effect: {Status}");
+                        }
                         if (sampler.Sample(grid, Cols, KeyRows)) BuildAmbient(grid, target, opt);
                     }
                     else if (look.Effect == KeyboardEffect.Ripple)

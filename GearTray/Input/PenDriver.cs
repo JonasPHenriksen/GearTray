@@ -51,10 +51,13 @@ public sealed unsafe class PenDriver : IDisposable
     private bool _haveTap;
     private int _tapX, _tapY;
     private long _tapUpAt;
+    private bool _penAway = true;                          // out of range: nothing should be held
+    private readonly System.Threading.Timer _letGoAgain;   // see ReleaseAll
 
     public PenDriver(WacomIntuos tablet)
     {
         _tablet = tablet;
+        _letGoAgain = new System.Threading.Timer(_ => { lock (_gate) if (_penAway || _mapping is null) ReleaseAll(); });
         tablet.Pen += OnPen;
     }
 
@@ -78,6 +81,7 @@ public sealed unsafe class PenDriver : IDisposable
         lock (_gate)
         {
             var m = _mapping;
+            _penAway = !s.InRange;
             if (m is null || !s.InRange)
             {
                 ReleaseAll();
@@ -108,13 +112,14 @@ public sealed unsafe class PenDriver : IDisposable
                 _lastNx = nx;
                 _lastNy = ny;
             }
+            var held = (_tipHeld, _lowerHeld, _upperHeld);
             bool tipWasHeld = _tipHeld != PenButtonAction.Nothing;
             Button(ref _tipHeld, s.Tip, PenButtonAction.LeftClick, inputs, ref n);
             Button(ref _lowerHeld, s.LowerButton, m.LowerButton, inputs, ref n);
             Button(ref _upperHeld, s.UpperButton, m.UpperButton, inputs, ref n);
             if (tipDown) { _tapX = x; _tapY = y; }
             if (tipWasHeld && _tipHeld == PenButtonAction.Nothing) { _tapUpAt = now; _haveTap = true; }
-            if (n > 0) Send(inputs, n);
+            if (n > 0 && Send(inputs, n) == 0) (_tipHeld, _lowerHeld, _upperHeld) = held; // the next report tries again
         }
     }
 
@@ -147,10 +152,15 @@ public sealed unsafe class PenDriver : IDisposable
     {
         var inputs = stackalloc INPUT[3];
         int n = 0;
+        var held = (_tipHeld, _lowerHeld, _upperHeld);
         Button(ref _tipHeld, false, PenButtonAction.Nothing, inputs, ref n);
         Button(ref _lowerHeld, false, PenButtonAction.Nothing, inputs, ref n);
         Button(ref _upperHeld, false, PenButtonAction.Nothing, inputs, ref n);
-        if (n > 0) Send(inputs, n);
+        if (n == 0 || Send(inputs, n) != 0) return;
+        // Refused: a UAC prompt or the lock screen came up while the pen was down, and Windows takes no input meanwhile.
+        // The button is still held for the programs, so it's let go of again until Windows takes it.
+        (_tipHeld, _lowerHeld, _upperHeld) = held;
+        try { _letGoAgain.Change(500, Timeout.Infinite); } catch (ObjectDisposedException) { }
     }
 
     private static void Button(ref PenButtonAction held, bool down, PenButtonAction action, INPUT* inputs, ref int n)
@@ -209,5 +219,6 @@ public sealed unsafe class PenDriver : IDisposable
     {
         _tablet.Pen -= OnPen;
         Mapping = null;
+        _letGoAgain.Dispose();
     }
 }

@@ -112,16 +112,18 @@ public static class Csv
     private static readonly HashSet<string> Checked = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Adds text at the end of a file. The first time in a run, a file that ends mid-line (a power cut while it was
-    /// written) gets a line break first, so the half line doesn't swallow the next row.
+    /// Adds text at the end of a file, after the header if the file is new or empty (a file without one can't be read).
+    /// The first time in a run, a file that ends mid-line (a power cut while it was written) gets a line break first, so
+    /// the half line doesn't swallow the next row.
     /// </summary>
-    public static void Append(string path, string text)
+    public static void Append(string path, string header, string text)
     {
         bool check;
         lock (Checked) check = !Checked.Contains(path);
         using var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
         bool cut = false;
-        if (check && fs.Length > 0)
+        if (fs.Length == 0) text = header + "\n" + text;
+        else if (check)
         {
             fs.Seek(-1, SeekOrigin.End);
             cut = fs.ReadByte() != '\n';

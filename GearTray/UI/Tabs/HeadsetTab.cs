@@ -171,34 +171,15 @@ internal sealed class HeadsetTab : SettingsTab
         _secStats.ValueChanged += (_, _) => { Tray.Settings.HeadsetScreen.PcStatsSeconds = (int)_secStats.Value; Tray.SaveSettingsSoon(); };
         _pingHost.Text = screenSettings.PingHost;
         _pingHost.TextChanged += (_, _) => { Tray.Settings.HeadsetScreen.PingHost = _pingHost.Text.Trim(); Tray.SaveSettingsSoon(); };
-        const string weatherHint = "a town or city; leave empty for none";
+
         _weatherPlace.Text = screenSettings.WeatherPlace;
         _weatherFound.Text = screenSettings.WeatherLatitude is not null ? screenSettings.WeatherFound
-            : screenSettings.WeatherPlace.Length > 0 ? "not found" : weatherHint;
+            : screenSettings.WeatherPlace.Length > 0 ? "not found" : WeatherHint;
         _weatherPlace.TextChanged += (_, _) => { _weatherLookup.Stop(); _weatherLookup.Start(); };
         _weatherLookup.Tick += async (_, _) =>
         {
             _weatherLookup.Stop();
-            if (_weatherPlace.IsDisposed) return;
-            string typed = _weatherPlace.Text.Trim();
-            var s = Tray.Settings.HeadsetScreen;
-            if (typed == s.WeatherPlace && (typed.Length == 0 || s.WeatherLatitude is not null)) return; // nothing new
-            WeatherPlace? found = null;
-            string? failed = null;
-            if (typed.Length > 0)
-            {
-                _weatherFound.Text = "looking it up…";
-                try { found = await Weather.FindPlace(typed); }
-                catch (Exception ex) { failed = ex.Message; }
-                if (!_weatherPlace.IsDisposed && _weatherPlace.Text.Trim() != typed) return; // typed on; that lookup follows
-            }
-            s.WeatherPlace = typed;
-            s.WeatherFound = found?.Label ?? "";
-            s.WeatherLatitude = found?.Latitude;
-            s.WeatherLongitude = found?.Longitude;
-            Tray.SaveSettings();
-            if (_weatherFound.IsDisposed) return;
-            _weatherFound.Text = typed.Length == 0 ? weatherHint : found?.Label ?? (failed is null ? "not found" : "couldn't look it up: " + failed);
+            if (!_weatherPlace.IsDisposed) await LookUpWeather();
         };
         void UpdatePageBoxes()
         {
@@ -206,6 +187,7 @@ internal sealed class HeadsetTab : SettingsTab
             _secStats.Enabled = _pingHost.Enabled = _weatherPlace.Enabled = _shift.Enabled = _offIdle.Enabled = _dashboard.Checked;
             _offIdleMinutes.Enabled = _dashboard.Checked && _offIdle.Checked;
         }
+        _updatePageBoxes = UpdatePageBoxes;
         UpdatePageBoxes();
         _dashboard.CheckedChanged += (_, _) =>
         {
@@ -223,8 +205,44 @@ internal sealed class HeadsetTab : SettingsTab
         info.Span(_firmware);
 
         _apply = AddButton("Apply to headset", Apply);
-        _reload = AddButton("Reload", LoadAsync);
+        _reload = AddButton("Reload", Load);
+        WatchEdits(noise, sound, mic, eq, line, bt, wireless, power); // the base station screen's settings apply right away
     }
+
+    private readonly Action _updatePageBoxes;
+
+    /// <summary>Closing the window right after typing a town: it's still looked up.</summary>
+    public override void Closed()
+    {
+        bool waiting = _weatherLookup.Enabled;
+        _weatherLookup.Dispose();
+        if (waiting) _ = LookUpWeather();
+    }
+
+    private async Task LookUpWeather()
+    {
+        string typed = _weatherPlace.Text.Trim();
+        var s = Tray.Settings.HeadsetScreen;
+        if (typed == s.WeatherPlace && (typed.Length == 0 || s.WeatherLatitude is not null)) return; // nothing new
+        WeatherPlace? found = null;
+        string? failed = null;
+        if (typed.Length > 0)
+        {
+            _weatherFound.Text = "looking it up…";
+            try { found = await Weather.FindPlace(typed); }
+            catch (Exception ex) { failed = ex.Message; }
+            if (!_weatherPlace.IsDisposed && _weatherPlace.Text.Trim() != typed) return; // typed on; that lookup follows
+        }
+        s.WeatherPlace = typed;
+        s.WeatherFound = found?.Label ?? "";
+        s.WeatherLatitude = found?.Latitude;
+        s.WeatherLongitude = found?.Longitude;
+        Tray.SaveSettings();
+        if (_weatherFound.IsDisposed) return;
+        _weatherFound.Text = typed.Length == 0 ? WeatherHint : found?.Label ?? (failed is null ? "not found" : "couldn't look it up: " + failed);
+    }
+
+    private const string WeatherHint = "a town or city; leave empty for none";
 
     private async Task BurnInTest()
     {
@@ -250,7 +268,7 @@ internal sealed class HeadsetTab : SettingsTab
         _streamMain.Enabled = _streamAux.Enabled = _streamMic.Enabled = stream;
     }
 
-    public override async Task LoadAsync()
+    protected override async Task LoadAsync()
     {
         _have = null;
         if (Headset is not { } h) { Unavailable("Base station not connected."); return; }
@@ -301,6 +319,7 @@ internal sealed class HeadsetTab : SettingsTab
             _dashboard.Enabled = h.CanDrawScreen;
             _apply.Enabled = true;
             UpdateControls();
+            _updatePageBoxes();
         }
         catch (Exception ex) { Unavailable("Couldn't read the base station: " + ex.Message); }
     }
@@ -340,7 +359,7 @@ internal sealed class HeadsetTab : SettingsTab
         want.HomeScreenSimple = Ui.Value<bool>(_home);
         if (await Run("Saving to the base station…", () => h.ApplyState(want, have)))
         {
-            await LoadAsync();
+            await Load();
             Tray.RefreshSoon();
             Status("Saved to the base station.");
         }

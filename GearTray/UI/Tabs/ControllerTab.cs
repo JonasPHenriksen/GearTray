@@ -95,7 +95,7 @@ internal sealed class ControllerTab : SettingsTab
 
     private int Slot => _slot.SelectedItem is Item<int> it ? it.Value : -1;
 
-    public override Task LoadAsync()
+    protected override Task LoadAsync()
     {
         int keep = Slot;
         _slot.Items.Clear();

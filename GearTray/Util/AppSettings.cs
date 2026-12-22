@@ -24,8 +24,10 @@ public sealed class AppSettings
     public List<ProgramProfile> ProgramProfiles { get; set; } = [];
     public bool LightsOff { get; set; }
     public MouseLightingSettings? MouseLightingBeforeOff { get; set; }
+    /// <summary>GearTray has turned down the light of a keyboard that was never set up in it (so a restart can turn it up again).</summary>
+    public bool KeyboardTurnedDown { get; set; }
     public TrayBatterySource TrayBattery { get; set; } = TrayBatterySource.Lowest;
-    public int LowBatteryPercent { get; set; } = 15;
+    [Between(5, 50)] public int LowBatteryPercent { get; set; } = 15;
     public bool LowBatteryNotifications { get; set; } = true;
     /// <summary>Settings blocks (e.g. "keyboard.macros") and whole tabs ("tab.controller") hidden by the user.</summary>
     public List<string> HiddenSections { get; set; } = [];
@@ -52,22 +54,22 @@ public sealed class HeadsetScreenSettings
     /// </summary>
     public string WeatherPlace { get; set; } = "";
     public string WeatherFound { get; set; } = "";
-    public double? WeatherLatitude { get; set; }
-    public double? WeatherLongitude { get; set; }
+    [Between(-90, 90)] public double? WeatherLatitude { get; set; }
+    [Between(-180, 180)] public double? WeatherLongitude { get; set; }
     /// <summary>
     /// How long each page stays up before the next one, in seconds (when more than one page applies). ClockSeconds is the
     /// home page's, named from when that page was just a clock (kept so saved settings carry over).
     /// </summary>
-    public int ClockSeconds { get; set; } = 8;
-    public int NowPlayingSeconds { get; set; } = 6;
-    public int PcStatsSeconds { get; set; } = 8;
+    [Between(2, 300)] public int ClockSeconds { get; set; } = 8;
+    [Between(2, 300)] public int NowPlayingSeconds { get; set; } = 6;
+    [Between(2, 300)] public int PcStatsSeconds { get; set; } = 8;
     /// <summary>When the PC goes to sleep, leave the screen black instead of handing it back to the base station.</summary>
     public bool DarkWhileAsleep { get; set; } = true;
     /// <summary>Move the picture by a pixel every minute (against burn-in).</summary>
     public bool ShiftPicture { get; set; } = true;
     /// <summary>Black screen after OffWhenIdleMinutes without mouse or keyboard input (not while a game runs).</summary>
     public bool OffWhenIdle { get; set; } = true;
-    public int OffWhenIdleMinutes { get; set; } = 10;
+    [Between(1, 240)] public int OffWhenIdleMinutes { get; set; } = 10;
     /// <summary>The dashboard was showing when GearTray last ran (so the screen gets handed back at startup if needed).</summary>
     public bool WasShowing { get; set; }
 }
@@ -118,11 +120,11 @@ public sealed class HistorySettings
     public bool NotifyHot { get; set; } = true;
 
     /// <summary>Compress finished files older than this many days; 0 = never.</summary>
-    public int CompressAfterDays { get; set; } = 7;
+    [Between(0, 365)] public int CompressAfterDays { get; set; } = 7;
     /// <summary>Delete the per-second and per-minute rows after this many days; 0 = keep them. Summaries stay.</summary>
-    public int KeepDetailDays { get; set; } = 90;
+    [Between(0, 3650)] public int KeepDetailDays { get; set; } = 90;
     /// <summary>Delete frame-time files after this many days; 0 = keep them.</summary>
-    public int KeepFrameTimesDays { get; set; } = 14;
+    [Between(0, 365)] public int KeepFrameTimesDays { get; set; } = 14;
 }
 
 /// <summary>Xbox controller preferences.</summary>
@@ -130,12 +132,12 @@ public sealed class ControllerSettings
 {
     public bool LowBatteryNotification { get; set; } = true;
     /// <summary>Rumble strength for the test buttons, 0–100.</summary>
-    public int TestStrength { get; set; } = 60;
+    [Between(10, 100)] public int TestStrength { get; set; } = 60;
     /// <summary>Set the Xbox button light whenever a controller connects. Off: Windows' own light is left alone.</summary>
     public bool LightCustom { get; set; }
     public XboxLedMode LightMode { get; set; } = XboxLedMode.On;
     /// <summary>0–47 (XboxGip.MaxBrightness); Windows uses 20.</summary>
-    public int LightBrightness { get; set; } = XboxGip.DefaultBrightness;
+    [Between(0, XboxGip.MaxBrightness)] public int LightBrightness { get; set; } = XboxGip.DefaultBrightness;
 }
 
 /// <summary>Wacom tablet: GearTray as its basic driver (see Input.PenDriver).</summary>
@@ -180,9 +182,9 @@ public sealed class ProgramProfile
     public KeyboardLightingSettings? KeyboardLighting { get; set; }
     public bool? GameMode { get; set; }
     /// <summary>Mouse onboard profile (1-based) to switch to.</summary>
-    public int? MouseProfile { get; set; }
+    [Between(1, 5)] public int? MouseProfile { get; set; }
     /// <summary>Headset EQ preset id to switch to.</summary>
-    public int? HeadsetEqPreset { get; set; }
+    [Between(0, 18)] public int? HeadsetEqPreset { get; set; }
 
     public override string ToString()
     {
@@ -200,20 +202,20 @@ public sealed class KeyboardLightingSettings
     /// <summary>False until the user picks lighting in GearTray; until then the keyboard is left alone at startup.</summary>
     public bool Configured { get; set; }
     public KeyboardEffect Effect { get; set; } = KeyboardEffect.Spectrum;
-    public string Color { get; set; } = "#FF0000";
-    public int Brightness { get; set; } = 100;
+    [HexColor] public string Color { get; set; } = "#FF0000";
+    [Between(0, 100)] public int Brightness { get; set; } = 100;
     public bool WaveRightToLeft { get; set; }
-    public int Speed { get; set; } = 2;
+    [Between(1, 3)] public int Speed { get; set; } = 2;
     /// <summary>Ambient: monitor device name (\\.\DISPLAY1); null = primary.</summary>
     public string? AmbientMonitor { get; set; }
     /// <summary>Ambient: true = keys show the picture's layout, false = whole keyboard in the average color.</summary>
     public bool AmbientFollowPicture { get; set; } = true;
     /// <summary>Ambient: extra color saturation in percent.</summary>
-    public int AmbientSaturation { get; set; } = 40;
+    [Between(0, 150)] public int AmbientSaturation { get; set; } = 40;
     /// <summary>Per-key colors for the Custom effect: 9 rows × 22 columns as "RRGGBB" strings (row-major); empty = all off.</summary>
-    public List<string> CustomColors { get; set; } = [];
+    [HexColor] public List<string> CustomColors { get; set; } = [];
     /// <summary>Ripple: the background color the waves travel over.</summary>
-    public string Color2 { get; set; } = "#000000";
+    [HexColor] public string Color2 { get; set; } = "#000000";
 
     public KeyboardLighting ToLighting() => new(Effect, ColorUtil.Parse(Color), Brightness, WaveRightToLeft, Speed);
     public AmbientOptions ToAmbient() => new(AmbientMonitor, AmbientFollowPicture, AmbientSaturation);
@@ -279,26 +281,26 @@ public sealed class KeyboardFeatureSettings
     public List<Macro> Macros { get; set; } = [];
     public bool LightsOffWhenDisplayOff { get; set; } = true;
     /// <summary>Turn keyboard lights off after this many idle minutes; 0 = never.</summary>
-    public int LightsOffIdleMinutes { get; set; }
+    [Between(0, 1440)] public int LightsOffIdleMinutes { get; set; }
 }
 
 /// <summary>Mouse wheel dark normally, lit only when the battery runs low (and, optionally, once it has charged).</summary>
 public sealed class MouseBatteryLightSettings
 {
     public bool Enabled { get; set; }
-    public int Threshold { get; set; } = 20;
-    public string Color { get; set; } = "#FF0000";
+    [Between(5, 50)] public int Threshold { get; set; } = 20;
+    [HexColor] public string Color { get; set; } = "#FF0000";
     /// <summary>Steady color while on the cable once the battery reaches ChargedThreshold.</summary>
     public bool ChargedEnabled { get; set; }
-    public int ChargedThreshold { get; set; } = 100;
-    public string ChargedColor { get; set; } = "#00FF00";
+    [Between(50, 100)] public int ChargedThreshold { get; set; } = 100;
+    [HexColor] public string ChargedColor { get; set; } = "#00FF00";
 }
 
 public sealed class MouseLightingSettings
 {
     public MouseLightMode Mode { get; set; }
-    public string Color { get; set; } = "#000000";
-    public int Brightness { get; set; }
+    [HexColor] public string Color { get; set; } = "#000000";
+    [Between(0, 100)] public int Brightness { get; set; }
 
     public MouseLighting ToLighting() => new(Mode, ColorUtil.Parse(Color), Brightness);
     public static MouseLightingSettings From(MouseLighting l) => new() { Mode = l.Mode, Color = ColorUtil.ToHex(l.Color), Brightness = l.Brightness };
