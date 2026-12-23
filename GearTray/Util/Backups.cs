@@ -98,7 +98,7 @@ internal sealed class Backups(string folder, Func<DateTime>? clock = null)
                     for (int i = 0; i < a.Count; i++) Walk(a[i], $"{path}.{i + 1}");
                     break;
                 default:
-                    if (!Notes.Contains(path) && !(path.StartsWith(DevicesPart + ".", StringComparison.Ordinal) && path.EndsWith(".ReadAt", StringComparison.Ordinal)))
+                    if (!Notes.Contains(path) && !(path.StartsWith("Firmware.", StringComparison.Ordinal) && path != "Firmware.Check") && !(path.StartsWith(DevicesPart + ".", StringComparison.Ordinal) && path.EndsWith(".ReadAt", StringComparison.Ordinal)))
                         all[path] = node is null ? "nothing" : node is JsonArray list ? string.Join(", ", list.Select(x => x?.ToString() ?? "nothing")) : node.ToString();
                     break;
             }

@@ -333,6 +333,21 @@ internal static class HistorySample
         var spinner = new Thread(() => { while (!Volatile.Read(ref stop)) { } }) { IsBackground = true };
         spinner.Start();
         PcStatsInfo Stats(int cpu, int gpuLoad) => new(cpu, 8, 32, gpuLoad, 50, 2, 16);
+
+        // The spinning program has to be named, unless three others really were busier meanwhile (Steam unpacking a
+        // download, a compiler): measured here beside the watcher, so a busy PC neither fails the check nor empties it.
+        TimeSpan Mine() { using var p = System.Diagnostics.Process.GetCurrentProcess(); return p.TotalProcessorTime; }
+        (ProcessSnapshot All, TimeSpan Mine) Now() => (ProcessSnapshot.Take(), Mine());
+        void Named(string? text, (ProcessSnapshot All, TimeSpan Mine) from, string what)
+        {
+            long spun = (Mine() - from.Mine).Ticks;
+            var used = ProcessSnapshot.Take().Since(from.All).ByName;
+            long own = used.GetValueOrDefault(me);
+            Check(own >= spun * 0.9 && spun > 0, $"{what}: its CPU time is measured ({own / 1e7:0.0} s; Windows says {spun / 1e7:0.0} s)");
+            int busier = used.Count(u => !u.Key.Equals(me, StringComparison.OrdinalIgnoreCase) && u.Value > own * 0.9);
+            bool named = text is not null && text.IndexOf("Busiest: ", StringComparison.Ordinal) is int at and >= 0 && text[at..].Contains($"{me} ", StringComparison.OrdinalIgnoreCase);
+            Check(named || busier >= 3, $"{what}: named if it is among the three busiest{(named ? "" : $" (not named: {busier} others were as busy or busier)")}");
+        }
         var t0 = new DateTime(2026, 12, 13, 18, 39, 0);
         try
         {
@@ -346,15 +361,14 @@ internal static class HistorySample
                 }
             }
             Minutes(t0, 1, 3, 1);
+            var spinFrom = Now();
             Minutes(t0.AddMinutes(1), 3, 50, 1);
             Minutes(t0.AddMinutes(4), 2, 3, 1);
             var busy = written.LastOrDefault();
             Console.WriteLine("  " + busy.Text);
             Check(written.Count == 1 && busy.Time == t0.AddMinutes(1), "a 3-minute busy stretch is written once, at its start");
             Check(busy.Text?.StartsWith("Busy without a game for 3 min (CPU 50%") == true, "it says how long and how busy");
-            // Among the busiest, not necessarily first: a compiler still finishing a build can tie with it.
-            Check(busy.Text is string bt && bt.IndexOf("Busiest: ", StringComparison.Ordinal) is int bi and >= 0 && bt[bi..].Contains($"{me} ", StringComparison.OrdinalIgnoreCase),
-                $"the spinning program ({me}) is among the busiest");
+            Named(busy.Text, spinFrom, "the spinning program");
 
             // A single busy minute isn't written.
             written.Clear();
@@ -469,11 +483,13 @@ internal static class HistorySample
             Console.WriteLine("  " + gpuAlert.Text);
             Check(alerts.Count(a => a.Title == "GPU busy without a game") == 1 && gpuAlert.Text.Contains("fake-gpu.exe 70%"), "the GPU busy for 10 minutes: one notification naming the program");
             alerts.Clear(); events.Clear();
+            var spinFrom = Now();
             Feed(a0.AddMinutes(30), 31, 40, 1, 60, 50, 8, 0); // CPU busy for 31 minutes (this program spinning)
             Feed(a0.AddMinutes(61), 2, 3, 1, 60, 50, 8, 0);
             var cpuAlert = alerts.FirstOrDefault(a => a.Title == "CPU busy without a game");
             Console.WriteLine("  " + cpuAlert.Text);
-            Check(alerts.Count(a => a.Title == "CPU busy without a game") == 1 && cpuAlert.Text.Contains(me, StringComparison.OrdinalIgnoreCase), "the CPU busy for 30 minutes: one notification naming the program");
+            Check(alerts.Count(a => a.Title == "CPU busy without a game") == 1, "the CPU busy for 30 minutes: one notification");
+            Named(cpuAlert.Text, spinFrom, "the CPU busy for 30 minutes");
             alerts.Clear(); events.Clear();
             Feed(a0.AddMinutes(70), 11, 3, 1, 60, 50, 8, 2.0); // uploading 2 MB/s for 11 minutes
             Feed(a0.AddMinutes(81), 2, 3, 1, 60, 50, 8, 0);

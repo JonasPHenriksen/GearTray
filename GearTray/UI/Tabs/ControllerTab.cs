@@ -146,9 +146,10 @@ internal sealed class ControllerTab : SettingsTab
         try
         {
             var devices = await Task.Run(() => XboxGip.Devices(fresh));
+            if (Tray.Settings.Firmware.Controller.Newest.Length > 0) { Tray.NoteController(devices); Tray.SaveSettingsSoon(); } // updated since GearTray last looked?
             var parts = devices.Where(d => d.Firmware is not null)
                 .Select(d => d.Firmware!).Distinct().ToList();
-            _firmware.Text = parts.Count > 0 ? string.Join(", ", parts)
+            _firmware.Text = parts.Count > 0 ? string.Join(", ", parts) + (FirmwareCheck.OldController(devices) is null ? "" : " (old: Microsoft has had newer firmware since 2021, see Firmware on the General tab)")
                 : devices.Count > 0 ? "not reported"
                 : "not available (only by USB cable or Xbox Wireless Adapter)";
         }

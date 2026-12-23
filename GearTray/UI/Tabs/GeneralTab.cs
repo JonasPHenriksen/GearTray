@@ -20,6 +20,12 @@ internal sealed class GeneralTab : SettingsTab
     private readonly Label _updateState = new() { AutoSize = true, MaximumSize = new Size(580, 0) };
     private readonly CheckBox _updateCheck = new() { Text = "Look for a newer .NET once a day, and tell me", AutoSize = true };
 
+    private readonly CheckBox _firmwareCheck = new() { Text = "Look for newer firmware once a week, and tell me", AutoSize = true };
+    private readonly Label _bios = FirmwareLabel(), _mouseFirmware = FirmwareLabel(), _controllerFirmware = FirmwareLabel(), _keyboardFirmware = FirmwareLabel(), _firmwareState = new() { AutoSize = true, MaximumSize = new Size(580, 0) };
+    private readonly Button _biosPage, _mousePage;
+    private static Label Said(string text) { var l = FirmwareLabel(); l.Text = text; return l; }
+    private static Label FirmwareLabel() => new() { AutoSize = true, MaximumSize = new Size(300, 0), Margin = new Padding(3, 8, 6, 3) };
+
     private sealed record Entry(string Id, string Text)
     {
         public override string ToString() => Text;
@@ -111,6 +117,22 @@ internal sealed class GeneralTab : SettingsTab
         _updateCheck.Checked = Tray.Settings.Updates.Check;
         _updateCheck.CheckedChanged += (_, _) => { Tray.Settings.Updates.Check = _updateCheck.Checked; Tray.SaveSettings(); };
 
+        var firmware = AddSection("firmware", "Firmware");
+        firmware.Row("Motherboard", Section.Line(_bios, _biosPage = Ui.Button("ASUS's page…", (_, _) => OpenPage(FirmwareCheck.Page(FirmwareCheck.Motherboard()!.Value.Board)))));
+        firmware.Row("Mouse", Section.Line(_mouseFirmware, _mousePage = Ui.Button("ASUS's page…", (_, _) => OpenPage(FirmwareCheck.Page(FirmwareCheck.Listed(MouseShown)!)))));
+        firmware.Row("Controller", Section.Line(_controllerFirmware, Ui.Button("How to update…", (_, _) => OpenPage(FirmwareCheck.ControllerPage))));
+        firmware.Row("Keyboard", Section.Line(_keyboardFirmware, Ui.Button("Razer's page…", (_, _) => OpenPage(FirmwareCheck.KeyboardPage))));
+        firmware.Row("Headset", Section.Line(Said(FirmwareCheck.HeadsetText), Ui.Button("SteelSeries GG…", (_, _) => OpenPage(FirmwareCheck.HeadsetPage))));
+        firmware.Row("Tablet", Section.Line(Said(FirmwareCheck.TabletText), Ui.Button("Wacom's page…", (_, _) => OpenPage(FirmwareCheck.TabletPage))));
+        firmware.Span(_firmwareState);
+        firmware.Span(_firmwareCheck);
+        firmware.Span(Ui.Button("Check now", async (_, _) => await CheckFirmwareNow()));
+        firmware.Note("GearTray only tells you: updating is done with the maker's own program, or in the BIOS. To look, it asks ASUS's support site for the names of " +
+                      "your motherboard and mouse, and sends nothing else. Where it can't check, because the maker publishes nothing a program could compare, it " +
+                      "reminds you twice a year to look yourself. An update can go wrong, so do one for a problem you have or for security, not just because it's newer.");
+        _firmwareCheck.Checked = Tray.Settings.Firmware.Check;
+        _firmwareCheck.CheckedChanged += (_, _) => { Tray.Settings.Firmware.Check = _firmwareCheck.Checked; Tray.SaveSettings(); };
+
         var about = AddSection("about", "About");
         about.Note($"GearTray {Application.ProductVersion}. Device protocols follow these open-source projects: G-Helper and libratbag (ROG mouse), " +
                    "OpenRazer and OpenRGB (Razer keyboard), HeadsetControl, Linux-Arctis-Manager, arctis-omni-linux and ggoled (Arctis headset), " +
@@ -166,6 +188,7 @@ internal sealed class GeneralTab : SettingsTab
     {
         ShowBackups();
         ShowUpdates();
+        ShowFirmware();
         return Task.CompletedTask;
     }
 
@@ -173,6 +196,7 @@ internal sealed class GeneralTab : SettingsTab
     {
         ShowBackups();
         ShowUpdates();
+        ShowFirmware();
     }
 
     private static string Documents => Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
@@ -367,6 +391,38 @@ internal sealed class GeneralTab : SettingsTab
               "GearTray keeps running until then.";
         if (MessageBox.Show(Page.FindForm(), question, "Update GearTray", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         Status(TrayContext.StartUpdate() ?? "The update runs in its own window.");
+    }
+
+    // ---------- firmware ----------
+
+    private string? MouseShown => Tray.MouseName ?? (Tray.Settings.Firmware.Mouse.Of is { Length: > 0 } seen ? seen : null);
+
+    private void ShowFirmware()
+    {
+        if (_bios.IsDisposed) return;
+        var f = Tray.Settings.Firmware;
+        var board = FirmwareCheck.Motherboard();
+        _bios.Text = FirmwareCheck.BiosText(board, f.Motherboard);
+        _biosPage.Visible = board is not null;
+        _mouseFirmware.Text = FirmwareCheck.MouseText(MouseShown, f.Mouse);
+        _mousePage.Visible = FirmwareCheck.Listed(MouseShown) is not null;
+        _controllerFirmware.Text = FirmwareCheck.ControllerText(f.Controller);
+        _keyboardFirmware.Text = FirmwareCheck.KeyboardText(Tray.Devices.Get<Devices.RazerHuntsmanElite>()?.Firmware);
+        _firmwareState.Text = (f.LastChecked is { } at ? $"Checked {Day(at)}." : "Not checked yet.") + (Tray.FirmwareProblem is { } why ? $" The last check didn't work: {why}" : "");
+    }
+
+    private async Task CheckFirmwareNow()
+    {
+        Status("Asking ASUS…");
+        await Tray.AskForFirmwareAsync();
+        ShowFirmware();
+        Status(Tray.FirmwareProblem is { } why ? "Not everything could be checked: " + why : "Checked.");
+    }
+
+    private void OpenPage(string url)
+    {
+        try { ShellOpen.Open(url); }
+        catch (Exception ex) { Log.Warn($"Couldn't open {url}: {ex.Message}"); Status("The page couldn't be opened: " + ex.Message); }
     }
 
     /// <summary>Opens it with the user's normal rights, never GearTray's admin rights; else copies the path.</summary>

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.29.0 (2026-12-23)
+
+- **Newer firmware is noticed.** Once a week GearTray looks whether ASUS has a
+  newer BIOS for the motherboard or new firmware for the mouse, and whether an
+  Xbox One S controller still has firmware from before 2021. It notifies you once
+  per version, and the new Firmware block on the General tab says what is known
+  and opens the maker's page. It installs nothing. ASUS is asked with the names
+  of the motherboard and mouse only, and the check can be switched off.
+- **A reminder for the rest.** Razer, SteelSeries and Wacom publish nothing a
+  program could compare, so for the keyboard, headset and tablet the block has a
+  button to the maker's page, and GearTray reminds you twice a year to look.
+- **An update no longer stops because the PC is busy.** One of the offline checks
+  failed while three other programs used more of the CPU than its own test did
+  (Steam downloading a game, say). It now measures what really was busy.
+
 ## 0.28.0 (2026-12-23)
 
 - **PC tab: Windows' own settings.** Each screen's refresh rate and HDR, mouse

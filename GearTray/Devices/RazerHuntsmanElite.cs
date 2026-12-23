@@ -35,6 +35,8 @@ public sealed class RazerHuntsmanElite : GearDevice
 
     public override string Name => "Razer Huntsman Elite";
     public override DeviceKind Kind => DeviceKind.Keyboard;
+    /// <summary>Its firmware version, once it has been connected.</summary>
+    public string? Firmware { get; private set; }
     public override bool Matches(ushort vid, ushort pid) => vid == 0x1532 && pid == 0x0226;
 
     public override void Attach(IReadOnlyList<HidDeviceInfo> interfaces, bool hotPlug)
@@ -57,7 +59,8 @@ public sealed class RazerHuntsmanElite : GearDevice
         var effects = GetSupportedEffects();
         HardwareRipple = effects.Contains(0x06);
         byte profile = ActiveProfile();
-        Detail = $"firmware v{fw[9]}.{fw[10]}" + (Layout != 0 ? $", {HuntsmanLayout.LayoutName(Layout)} layout" : "") + $", onboard profile {profile}";
+        Firmware = $"{fw[9]}.{fw[10]}";
+        Detail = $"firmware v{Firmware}" + (Layout != 0 ? $", {HuntsmanLayout.LayoutName(Layout)} layout" : "") + $", onboard profile {profile}";
         Log.Info($"Razer effects reported by firmware: {(effects.Count == 0 ? "none listed" : string.Join(" ", effects.Select(e => e.ToString("X2"))))}");
         Problem = null;
         Connected = true;

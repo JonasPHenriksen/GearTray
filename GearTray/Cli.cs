@@ -752,7 +752,7 @@ internal static partial class Cli
         ("--audio-test", "the audio meter reads the playback device"),
         ("--sound-test", "sound follows the headset: when, and between which outputs"),
         ("--backup-test", "backups: copies, a second folder, and putting settings, mouse and headset back"),
-        ("--update-test", "which .NET is newer, and answers that aren't the release list"),
+        ("--update-test", "which .NET and firmware are newer, and answers that aren't the lists"),
         ("--pc-test", "Windows' settings changed and put back on a stand-in, what stands out, before and after"),
     ];
 

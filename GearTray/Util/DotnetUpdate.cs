@@ -59,6 +59,6 @@ internal static class DotnetUpdate
     public static bool IsNewer(string newest, Version inside) =>
         Version.TryParse(newest, out var v) && new Version(v.Major, v.Minor, Math.Max(v.Build, 0)) > new Version(inside.Major, inside.Minor, Math.Max(inside.Build, 0));
 
-    /// <summary>Asked less than a day ago (a clock that was ahead then counts as long ago).</summary>
-    public static bool AskedLately(DateTime? last, DateTime now) => last is { } at && at <= now && now - at < TimeSpan.FromDays(1);
+    /// <summary>Asked less than so many days ago (a clock that was ahead then counts as long ago).</summary>
+    public static bool AskedLately(DateTime? last, DateTime now, int days = 1) => last is { } at && at <= now && now - at < TimeSpan.FromDays(days);
 }

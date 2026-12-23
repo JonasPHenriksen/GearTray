@@ -24,6 +24,7 @@ public sealed class AppSettings
     public HistorySettings History { get; set; } = new();
     public BackupSettings Backup { get; set; } = new();
     public UpdateSettings Updates { get; set; } = new();
+    public FirmwareSettings Firmware { get; set; } = new();
     public List<ProgramProfile> ProgramProfiles { get; set; } = [];
     public bool LightsOff { get; set; }
     public MouseLightingSettings? MouseLightingBeforeOff { get; set; }
@@ -169,6 +170,30 @@ public sealed class UpdateSettings
     public DateTime? SupportEnds { get; set; }
     /// <summary>The version the user was last told about, so each is told once.</summary>
     public string Told { get; set; } = "";
+}
+
+/// <summary>Looking for newer firmware (see FirmwareCheck), and what was found.</summary>
+public sealed class FirmwareSettings
+{
+    /// <summary>Once a week, ask ASUS about the motherboard and mouse, and look at the controller's version.</summary>
+    public bool Check { get; set; } = true;
+    public DateTime? LastChecked { get; set; }
+    public FirmwareNote Motherboard { get; set; } = new();
+    public FirmwareNote Mouse { get; set; } = new();
+    /// <summary>Newest is the controller's own version here, while it's one that's known to be old.</summary>
+    public FirmwareNote Controller { get; set; } = new();
+    /// <summary>When the user was last reminded to look for the devices GearTray can't check (at first: when it began to count).</summary>
+    public DateTime? Reminded { get; set; }
+}
+
+public sealed class FirmwareNote
+{
+    /// <summary>The product this is about.</summary>
+    public string Of { get; set; } = "";
+    public string Newest { get; set; } = "";
+    public DateTime? Released { get; set; }
+    /// <summary>When the user was told, or null when there's nothing to tell.</summary>
+    public DateTime? Noticed { get; set; }
 }
 
 /// <summary>Xbox controller preferences.</summary>

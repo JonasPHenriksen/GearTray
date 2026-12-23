@@ -335,8 +335,43 @@ internal static partial class Cli
             Check(Elevation.SourceOf(exe) == dir && Elevation.SourceOf(Path.Combine(dir, "GearTray.exe")) is null && Elevation.SourceOf(@"C:\GearTray.exe") is null, "the folder above publish is, when it has the source");
         }
         finally { try { Directory.Delete(dir, recursive: true); } catch (Exception) { } }
+        // Firmware: ASUS's list, and what counts as news.
+        string File_(string version, string release, string title = "", string date = "2026/09/21") => $$"""{ "Version": "{{version}}", "Title": "{{title}}", "ReleaseDate": "{{date}}", "IsRelease": "{{release}}" }""";
+        string Asus(string group, params string[] files) => $$"""{ "Result": { "Count": 1, "Obj": [{ "Name": "BIOS Utilities", "Files": [{{File_("9999", "1")}}] }, { "Name": "{{group}}", "Files": [{{string.Join(",", files)}}] }] }, "Status": "SUCCESS" }""";
+        const string fail = """{ "Result": null, "Status": "FAIL", "Message": "FAIL" }""";
+        Check(FirmwareCheck.Parse(Asus("BIOS", File_("4016", "0", date: "2026/12/10"), File_("3886", "0"), File_("3881", "1"), File_("4004", "1")), null) == new FirmwareCheck.Package("4004", new DateTime(2026, 9, 21)),
+            "the newest finished BIOS counts, not a beta or another tool, whatever the order");
+        const string harpe = "ROG HARPE ACE AIM LAB EDITION";
+        Check(FirmwareCheck.Parse(Asus("Firmware", File_("1.0.0.3", "1", "ROG Polling Rate Booster -Firmware Update Tool"), File_("1.0.0.9", "1", harpe + " FW update"), File_("1.0.0.11", "1", harpe + " FW update", "soon")), harpe)
+              == new FirmwareCheck.Package("1.0.0.11", null), "the mouse's own firmware, not the booster's; 11 is newer than 9; a date that isn't one is left out");
+        Check(FirmwareCheck.Parse(fail, null) is null && FirmwareCheck.Parse(Asus("BIOS", File_("4016", "0"), File_("40 16", "1"), File_("4017<br>", "1")), null) is null, "a board ASUS doesn't list, or only betas and odd versions: none");
+        string RefusedAsus(string json) { try { FirmwareCheck.Parse(json, null); return "taken"; } catch (InvalidDataException) { return "refused"; } }
+        Check(new[] { "<html>wifi</html>", "[]", "{}", "null", "{ \"Result\": 5 }", "{ \"Result\": null }", "{ \"Result\": { \"Obj\": 1 } }" }.All(j => RefusedAsus(j) == "refused"), "answers that aren't ASUS's list are refused");
+        Check(FirmwareCheck.Asus("ASUSTeK COMPUTER INC.", "TUF GAMING B650-PLUS WIFI", "4004") == ("TUF GAMING B650-PLUS WIFI", "4004") && FirmwareCheck.Asus("Gigabyte", "B650", "F1") is null
+              && FirmwareCheck.Asus("ASUSTeK COMPUTER INC.", "X&model=Y", "4004") is null && FirmwareCheck.Asus("ASUS", "G814JI", "G814JI.331") is null && FirmwareCheck.Asus(null, null, null) is null, "only ASUS boards with a plain name and version are asked about");
+        FirmwareNote bios = new(), mouse = new();
+        FirmwareCheck.Package Of(string v) => new(v, null);
+        Check(!FirmwareCheck.Take(bios, "B650", Of("4004"), "4004", now) && bios.Noticed is null && FirmwareCheck.Take(bios, "B650", Of("4020"), "4004", now) && !FirmwareCheck.Take(bios, "B650", Of("4020"), "4004", now.AddDays(7)) && bios.Noticed == now,
+            "a newer BIOS is told once");
+        var set = new FirmwareSettings { Motherboard = bios, Mouse = mouse };
+        Check(FirmwareCheck.News(set, "4004", now.AddDays(1)) is [{ Target: "general.firmware" }] && FirmwareCheck.News(set, "4020", now.AddDays(1)).Count == 0 && FirmwareCheck.News(set, "4004", now.AddDays(31)).Count == 0, "and stands at the top of Insights until it's installed, a month at most");
+        Check(FirmwareCheck.Take(bios, "B650", Of("4030"), "4004", now.AddDays(8)) && !FirmwareCheck.Take(bios, "B650", Of("4030"), "4030", now.AddDays(9)) && bios.Noticed is null && !FirmwareCheck.Take(bios, "B650", Of("4030"), "4041", now), "the next one is told again; once installed, or with a beta that's newer, there's nothing to tell");
+        Check(!FirmwareCheck.Take(mouse, "Harpe", Of("1.0.0.11"), null, now) && !FirmwareCheck.Take(mouse, "Harpe", null, null, now) && mouse.Newest == "1.0.0.11" && FirmwareCheck.Take(mouse, "Harpe", Of("1.0.0.12"), null, now) && !FirmwareCheck.Take(mouse, "Harpe", Of("1.0.0.12"), null, now)
+              && !FirmwareCheck.Take(mouse, "Keris", Of("1.0.0.19"), null, now) && mouse.Noticed is null, "the mouse: the first answer isn't news, a newer one after it is; another mouse starts over");
+        var remind = new FirmwareSettings();
+        Check(!FirmwareCheck.TimeToLook(remind, now) && remind.Reminded == now && !FirmwareCheck.TimeToLook(remind, now.AddDays(181)) && FirmwareCheck.TimeToLook(remind, now.AddDays(182)) && !FirmwareCheck.TimeToLook(remind, now.AddDays(189)) && remind.Reminded == now.AddDays(182),
+            "the reminder to look yourself: twice a year, not at the start");
+        remind.Reminded = now.AddYears(3);
+        Check(!FirmwareCheck.TimeToLook(remind, now) && remind.Reminded == now, "a clock that was ahead starts the count again");
+        Devices.GipDevice Pad(ushort pid, string? firmware) => new(1, 0x045E, pid, firmware);
+        Check(FirmwareCheck.OldController([Pad(0x02EA, "3.1.1221.0")]) == "3.1.1221.0" && FirmwareCheck.OldController([Pad(0x02EA, "5.17.3202.0"), Pad(0x0B12, "4.2.0.0"), Pad(0x02EA, null)]) is null, "an Xbox One S controller below firmware 5 is old; other models aren't judged");
         if (ask)
         {
+            var (board, has) = FirmwareCheck.Motherboard() ?? ("", "");
+            var newest = Task.Run(() => FirmwareCheck.NewestBiosAsync(board));
+            var forMouse = Task.Run(() => FirmwareCheck.NewestForMouseAsync(harpe));
+            if (board.Length > 0) Console.WriteLine($"ASUS's newest BIOS for the {board}: {newest.GetAwaiter().GetResult()?.ToString() ?? "not listed"}; here: {has}");
+            Console.WriteLine($"ASUS's newest for the {harpe}: {forMouse.GetAwaiter().GetResult()?.ToString() ?? "not listed"}");
             var real = DotnetUpdate.AskAsync().GetAwaiter().GetResult();
             Console.WriteLine($"Microsoft's newest: {real}; inside this exe: {DotnetUpdate.Inside}, {(DotnetUpdate.IsNewer(real.Newest, DotnetUpdate.Inside) ? "older" : "the newest")}");
         }

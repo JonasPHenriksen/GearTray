@@ -141,6 +141,7 @@ public sealed partial class TrayContext : ApplicationContext
             ShowHeldAlerts();
             KeepBackup();
             CheckForUpdate();
+            CheckForFirmware();
             if (Pc.Trying) Task.Run(Pc.EndStuckTrial);
         };
         _statusTimer.Start();
@@ -1423,6 +1424,8 @@ public sealed partial class TrayContext : ApplicationContext
         imported.Backup.Warned = false;
         imported.HeadsetSound.WasOn = Settings.HeadsetSound.WasOn;
         (imported.Updates.LastChecked, imported.Updates.Told) = (null, Settings.Updates.Told);
+        Settings.Firmware.Check = imported.Firmware.Check;
+        imported.Firmware = Settings.Firmware;
         _importOnExit = imported;
         _ui.Post(_ => ExitThread(), null); // after the click that asked: exiting closes the window that button is on
     }

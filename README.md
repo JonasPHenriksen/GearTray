@@ -205,8 +205,8 @@ there describes every column):
 - **What stands out**, at the top: only what is worth doing something about, with
   a button to where that's done if there is such a place. A screen well below the refresh rate it
   offers, a program that has started with Windows for less than a week, a disk
-  warning, the CPU or GPU running hot, and games stuttering while Windows'
-  background recording is on.
+  warning, the CPU or GPU running hot, games stuttering while Windows'
+  background recording is on, and newer firmware.
 - **Before and after a change**: for each change on the PC tab that can matter to
   games, and each new graphics driver, a game's frame rate, 1% low, GPU
   temperature and power in the sessions before it and after it. It takes at least
@@ -319,7 +319,28 @@ second and minute rows are deleted after 90 days and frame times after 14
   (that takes Wacom's driver, or Windows Ink pen injection, which GearTray
   doesn't do). The ExpressKeys are shown but do nothing yet. By Bluetooth the
   tablet sends other reports, so GearTray knows it only by USB cable.
-- Firmware updates for any device.
+- Firmware updates for any device: GearTray can only say that there is newer
+  firmware, or remind you to look (below).
+
+## Newer firmware
+
+GearTray looks once a week whether there's newer firmware, notifies you once per
+version, and keeps it at the top of Insights for a month. The **Firmware** block on
+the General tab shows what is known, opens the maker's page, and can switch the
+check off. It installs nothing. What it can say depends on what the makers
+publish and the devices tell:
+
+| | What GearTray compares |
+|---|---|
+| ASUS motherboard | its BIOS version with the newest finished one on ASUS's support site; betas don't count |
+| ROG mouse (Harpe Ace Aim Lab Edition, Gladius III and Keris Wireless Aimpoint) | the newest firmware package on ASUS's site with the one there last time. The mouse's own version isn't documented, so GearTray can't tell whether it has the newest already |
+| Xbox One S controller (045E:02EA, by cable or Xbox Wireless Adapter) | its version with 5.0, the line Microsoft started in 2021. Microsoft publishes no list, so anything newer than that isn't noticed |
+| Razer keyboard, Arctis headset, Wacom tablet | nothing: Razer's download page is made for people only, and the other two name no versions a program could compare. The block has a button to each maker's page, and twice a year a notification reminds you to look yourself |
+
+The question goes to rog.asus.com, to the address its own download pages use, and
+has the public names of the motherboard and the mouse in it, nothing else about
+you or the PC. ASUS doesn't document that address: if it changes, the block says
+that the check didn't work.
 
 ## Install, update, remove
 
@@ -497,6 +518,9 @@ it to get them. GearTray:
   from Microsoft's release list nothing but version numbers and dates. What it
   installs always goes through Windows' admin prompt: without that, any program
   that can change the source folder could get admin rights;
+- takes from ASUS's list of downloads nothing but version numbers and dates too
+  (`Util/FirmwareCheck.cs`), and never downloads firmware. The pages its buttons
+  open are fixed addresses, opened with your normal rights;
 - lets programs without admin rights ask it for two things only: to show its
   window, and to write `status.json` into its own folder (`--status`). Neither
   request carries a path or any data. (Explorer's notice that the taskbar was
@@ -620,7 +644,8 @@ whole test run), except `--screenshot` and `--uninstall`.
 --sound-test [live]                  offline checks of when sound follows the headset, and this PC's outputs; live: also sets
                                      each default output to what it is already, to see whether Windows takes that
 --backup-test                        offline checks of the backups on a made-up mouse and headset, in a temp folder
---update-test [ask]                  offline checks of which .NET is newer; ask: also asks Microsoft now
+--update-test [ask]                  offline checks of which .NET and firmware are newer; ask: also asks Microsoft and
+                                     ASUS now
 --pc                                 the settings on the PC tab as Windows has them now, and what they were before GearTray
                                      changed them (only reads)
 --pc-test                            offline checks: Windows' settings changed and put back on a stand-in, the refresh rates

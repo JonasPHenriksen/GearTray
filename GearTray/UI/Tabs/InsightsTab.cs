@@ -234,6 +234,7 @@ internal sealed class InsightsTab : SettingsTab
             string dir = Tray.History.Directory;
             int days = Ui.Value<int>(_range);
             var history = Tray.History;
+            var firmware = Tray.Settings.Firmware;
             var data = await Task.Run(() =>
             {
                 var now = DateTime.Now;
@@ -247,6 +248,7 @@ internal sealed class InsightsTab : SettingsTab
                 s.Disks = History.ReadLatestDisks(dir);
                 s.Usage = history.Usage();
                 s.Findings = LookNow(now, s.Events, s.NotLookedAt);
+                s.Findings.AddRange(FirmwareCheck.News(firmware, FirmwareCheck.Motherboard()?.Bios, now));
                 s.Compared = GearTray.Util.Findings.Compare(s.Events, s.Sessions);
                 try
                 {
