@@ -15,7 +15,11 @@ internal sealed class HeadsetTab : SettingsTab
     private readonly LabeledSlider _transparency = new(1, 10);
     private readonly LabeledSlider _volume = new(0, 100, v => $"{v}%");
     private readonly ComboBox _gain = Ui.Combo(new Item<bool>("Low", false), new("High (for high-impedance listening)", true));
-    private readonly ComboBox _sidetone = Ui.Combo(new Item<int>("Off", 0), new("Low", 1), new("Medium", 2), new("High", 3));
+    private readonly CheckBox _follow = new() { Text = "Switch Windows' sound output when the headset is turned on or off", AutoSize = true };
+    private readonly ComboBox _outputOn = Ui.Combo<string>(), _outputOff = Ui.Combo<string>();
+    private readonly Label _followNote;
+    private bool _fillingOutputs;
+    private readonly ComboBox _sidetone =Ui.Combo(new Item<int>("Off", 0), new("Low", 1), new("Medium", 2), new("High", 3));
     private readonly LabeledSlider _micVol = new(1, 10);
     private readonly LabeledSlider _micLed = new(1, 10);
     private readonly ComboBox _eq = Ui.Combo(ArctisNovaProWireless.EqPresetNames.Select((n, i) => new Item<int>(n, i)).ToArray());
@@ -62,6 +66,20 @@ internal sealed class HeadsetTab : SettingsTab
         sound.Row("Volume", _volume);
         sound.Row("Headphone gain", _gain);
         sound.Note("Volume is the same as turning the base station's dial.");
+
+        var follow = AddSection("follow", "Sound follows the headset");
+        _outputOn.Width = _outputOff.Width = 320;
+        follow.Span(_follow);
+        follow.Row("While it's on", _outputOn);
+        follow.Row("While it's off", _outputOff);
+        _followNote = follow.Note("");
+        follow.Note("Turn the headset on and what plays on the other output moves to it. Turn it off and sound moves away after ten " +
+                    "seconds, so swapping the battery doesn't count. An output you pick by hand stays until then, and programs set to an " +
+                    "output of their own, and the microphone, are left alone. Windows has no official way for a program to do this, so a " +
+                    "Windows update could stop it from working.");
+        _follow.CheckedChanged += (_, _) => SaveFollow();
+        _outputOn.SelectedIndexChanged += (_, _) => SaveFollow();
+        _outputOff.SelectedIndexChanged += (_, _) => SaveFollow();
 
         var mic = AddSection("mic", "Microphone");
         mic.Row("Mic volume", _micVol);
@@ -211,6 +229,57 @@ internal sealed class HeadsetTab : SettingsTab
 
     private readonly Action _updatePageBoxes;
 
+    /// <summary>The outputs there are now, and the two chosen ones. Nothing chosen yet: the headset, and the first other one.</summary>
+    private void FillOutputs()
+    {
+        List<SoundOutput> outputs = [];
+        string? failed = null;
+        try { outputs = SoundOutputs.List(); }
+        catch (Exception ex) { failed = ex.Message; Log.Warn("Sound outputs: " + ex.Message); }
+        var s = Tray.Settings.HeadsetSound;
+        var headset = outputs.FirstOrDefault(o => o.Name.Contains("Arctis", StringComparison.OrdinalIgnoreCase));
+        _fillingOutputs = true;
+        try
+        {
+            _follow.Checked = s.Follow;
+            foreach (var (combo, id, name, first) in new[] { (_outputOn, s.OnId, s.OnName, headset), (_outputOff, s.OffId, s.OffName, outputs.FirstOrDefault(o => o != headset)) })
+            {
+                combo.Items.Clear();
+                foreach (var o in outputs) combo.Items.Add(new Item<string>(o.Name, o.Id));
+                if (id.Length == 0) { if (first is not null) Ui.Select(combo, first.Id); }
+                else Ui.Select(combo, SoundOutputs.Find(outputs, id, name)?.Id ?? id, $"{name} (not there now)");
+            }
+        }
+        finally { _fillingOutputs = false; }
+        // Switched on without outputs of its own (with --setting, say): the ones shown are the ones used.
+        if (s.Follow && (s.OnId.Length == 0 || s.OffId.Length == 0) && _outputOn.SelectedItem is not null && _outputOff.SelectedItem is not null) SaveFollow();
+        ShowFollowState(failed is null ? null : "Windows didn't list its sound outputs: " + failed);
+    }
+
+    private void ShowFollowState(string? problem = null)
+    {
+        _outputOn.Enabled = _outputOff.Enabled = _follow.Enabled && _follow.Checked;
+        problem ??= !_follow.Checked ? null
+            : _outputOn.SelectedItem is null || _outputOff.SelectedItem is null ? "Choose an output for both: without, nothing switches."
+            : _outputOn.SelectedIndex == _outputOff.SelectedIndex ? "Choose two different outputs: with these, nothing switches."
+            : Tray.SoundProblem is string p ? "The last switch didn't work: " + p : null;
+        _followNote.Text = problem ?? "";
+        _followNote.Visible = problem is not null;
+    }
+
+    private void SaveFollow()
+    {
+        if (_fillingOutputs) return;
+        var s = Tray.Settings.HeadsetSound;
+        if (_follow.Checked && !s.Follow) s.WasOn = null; // starts from how the headset is now, not from when this was last on
+        s.Follow = _follow.Checked;
+        if (_outputOn.SelectedItem is Item<string> on && on.Value != s.OnId) (s.OnId, s.OnName) = (on.Value, on.Text);
+        if (_outputOff.SelectedItem is Item<string> off && off.Value != s.OffId) (s.OffId, s.OffName) = (off.Value, off.Text);
+        Tray.SaveSettings();
+        Tray.ApplyHeadsetSound();
+        ShowFollowState();
+    }
+
     /// <summary>Closing the window right after typing a town: it's still looked up.</summary>
     public override void Closed()
     {
@@ -271,6 +340,7 @@ internal sealed class HeadsetTab : SettingsTab
     protected override async Task LoadAsync()
     {
         _have = null;
+        FillOutputs(); // first: the choice shows also while the base station isn't there
         if (Headset is not { } h) { Unavailable("Base station not connected."); return; }
         try
         {
@@ -320,6 +390,7 @@ internal sealed class HeadsetTab : SettingsTab
             _apply.Enabled = true;
             UpdateControls();
             _updatePageBoxes();
+            ShowFollowState();
         }
         catch (Exception ex) { Unavailable("Couldn't read the base station: " + ex.Message); }
     }
@@ -361,6 +432,7 @@ internal sealed class HeadsetTab : SettingsTab
         {
             await Load();
             Tray.RefreshSoon();
+            Tray.DeviceChanged();
             Status("Saved to the base station.");
         }
     }

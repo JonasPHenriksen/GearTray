@@ -75,6 +75,8 @@ public sealed class MouseSettings
     public int Deceleration { get; set; }
     /// <summary>Degrees, −30…+30.</summary>
     public int AngleTuning { get; set; }
+    /// <summary>Every part was read. False: some of the values above are only what a new object has.</summary>
+    public bool Complete { get; set; } = true;
 
     public MouseSettings Clone()
     {
@@ -94,7 +96,7 @@ public sealed class MouseAsleepException() : Exception("The mouse is asleep or o
 /// model is read from collection 1 (usage page 0xFF02, report ID 0x01, command A0); by cable the product ID names it.
 /// Only commands those projects use are sent.
 /// </summary>
-public sealed class RogOmniMouse : GearDevice, IHasBattery
+public sealed class RogOmniMouse : GearDevice, IHasBattery, IMouseStore
 {
     public static readonly int[] PollingTable = [125, 250, 500, 1000, 2000, 4000, 8000, 16000];
     public static readonly int[] DebounceTable = [4, 8, 12, 16, 20, 24, 28, 32];
@@ -141,6 +143,7 @@ public sealed class RogOmniMouse : GearDevice, IHasBattery
 
     public bool CanWriteSettings => Model is { Experimental: false };
     public bool HasLighting => Model is { Zones.Length: > 0 };
+    public (int Min, int Max) DpiRange => (Model?.MinDpi ?? 0, Model?.MaxDpi ?? 0);
 
     /// <summary>The cable was plugged in or pulled while connected: switch between cable and receiver.</summary>
     public override bool NeedsReattach(IReadOnlyList<HidDeviceInfo> interfaces) =>
@@ -256,7 +259,7 @@ public sealed class RogOmniMouse : GearDevice, IHasBattery
             s.Acceleration = Math.Clamp((int)acc[5], 0, 9);
             s.Deceleration = Math.Clamp((int)acc[7], 0, 9);
         }
-        catch (Exception ex) { Log.Warn($"Mouse acceleration read: {ex.Message}"); }
+        catch (Exception ex) { s.Complete = false; Log.Warn($"Mouse acceleration read: {ex.Message}"); }
 
         // Mice with separate X/Y DPI keep the authoritative values in block 02 (X at 5+4i).
         try
@@ -265,7 +268,7 @@ public sealed class RogOmniMouse : GearDevice, IHasBattery
             var x = Enumerable.Range(0, 4).Select(i => (xy[5 + 4 * i] | (xy[6 + 4 * i] << 8)) * 50 + 50).ToArray();
             if (Model is not null && x.All(v => v >= Model.MinDpi && v <= Model.MaxDpi)) s.Dpi = x;
         }
-        catch (Exception ex) { Log.Warn($"Mouse X/Y DPI read: {ex.Message}"); }
+        catch (Exception ex) { s.Complete = false; Log.Warn($"Mouse X/Y DPI read: {ex.Message}"); }
 
         var col = Send([0x12, 0x04, 0x03], requireReply: true)!;
         for (int i = 0; i < 4; i++) s.DpiColors[i] = Color.FromArgb(col[5 + 3 * i], col[6 + 3 * i], col[7 + 3 * i]);

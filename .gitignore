@@ -33,6 +33,9 @@ git.bat
 # of the settings window (they can show the mouse's serial number).
 # ---------------------------------------------------------------------
 GearTray settings*.json
+GearTray 20*.json
+backups/
+source-folder.txt
 settings.json*
 settings.unreadable-*.json
 status.json

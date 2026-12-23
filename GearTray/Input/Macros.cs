@@ -55,6 +55,41 @@ public sealed class Macro
         : $"{Steps.Count(s => !s.Up)} key presses";
 
     public override string ToString() => $"{(Enabled ? "" : "(off) ")}{TriggerName}  →  {Name}: {Summary}";
+
+    // ---------- the Screen keys block: one key per screen, kept as macros ----------
+
+    /// <summary>The macro the Screen keys block shows for this screen: the first one that's on, or null.</summary>
+    public static Macro? KeyOfScreen(IEnumerable<Macro> macros, int screen) => macros.FirstOrDefault(m => m.Screen == screen && m.Enabled);
+
+    /// <summary>
+    /// The screen keys as set in their block, then the other macros. An unchanged key stays as it was saved, another key
+    /// keeps its Ctrl, Shift and Alt, and no key takes it away.
+    /// </summary>
+    /// <param name="keys">Screen 1, 2, 3…: the macro it had, if any, and the key it has now (0 = none).</param>
+    public static List<Macro> WithScreenKeys(IReadOnlyList<(Macro? Saved, int Vk)> keys, IEnumerable<Macro> others)
+    {
+        var list = new List<Macro>();
+        for (int i = 0; i < keys.Count; i++)
+        {
+            var (saved, vk) = keys[i];
+            if (vk == 0) continue;
+            if (saved?.TriggerVk == vk) { list.Add(saved); continue; }
+            var m = saved?.Clone() ?? new Macro { Name = $"Screen {i + 1}", Screen = i + 1 };
+            m.TriggerVk = vk;
+            list.Add(m);
+        }
+        list.AddRange(others);
+        return list;
+    }
+
+    /// <summary>Two macros that are on and start with the same keys, one of them a screen key: only one of them would work.</summary>
+    public static (Macro First, Macro Second)? Clash(IReadOnlyList<Macro> macros)
+    {
+        var on = macros.Where(m => m.Enabled && m.TriggerVk != 0 && m.HasAction).ToList();
+        foreach (var a in on.Where(m => m.Screen > 0))
+            if (on.FirstOrDefault(b => b != a && b.TriggerName == a.TriggerName) is { } b) return (a, b);
+        return null;
+    }
 }
 
 /// <summary>

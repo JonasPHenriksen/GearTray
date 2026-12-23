@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using GearTray.Util;
 
 namespace GearTray.Effects;
 
@@ -8,22 +9,6 @@ namespace GearTray.Effects;
 /// </summary>
 internal sealed class AudioMeter : IDisposable
 {
-    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    private class MMDeviceEnumeratorClass { }
-
-    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDeviceEnumerator
-    {
-        int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
-        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint);
-    }
-
-    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDevice
-    {
-        int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
-    }
-
     [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioMeterInformation
     {
@@ -49,8 +34,7 @@ internal sealed class AudioMeter : IDisposable
             {
                 if (DateTime.UtcNow < _nextReopen) return (0, 0);
                 _nextReopen = DateTime.UtcNow.AddSeconds(3);
-                var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorClass();
-                Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0 /* render */, 1 /* multimedia */, out var device));
+                Marshal.ThrowExceptionForHR(CoreAudio.Enumerator().GetDefaultAudioEndpoint(CoreAudio.Render, CoreAudio.Multimedia, out var device));
                 var iid = typeof(IAudioMeterInformation).GUID;
                 Marshal.ThrowExceptionForHR(device.Activate(ref iid, 0x17 /* CLSCTX_ALL */, IntPtr.Zero, out var meter));
                 _meter = (IAudioMeterInformation)meter;

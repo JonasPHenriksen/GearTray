@@ -3,7 +3,11 @@ using GearTray.Input;
 
 namespace GearTray.UI;
 
-/// <summary>Create or edit a macro: trigger key, then either recorded key presses (with timing) or a text to type.</summary>
+/// <summary>
+/// Create or edit a macro: trigger key, then either recorded key presses (with timing) or a text to type. Screen keys have
+/// a block of their own on the Keyboard tab; here only a screen macro that isn't in it (an older one, or a second key for
+/// a screen) shows that choice.
+/// </summary>
 internal sealed class MacroEditorForm : Form
 {
     protected override void OnLoad(EventArgs e)
@@ -78,6 +82,7 @@ internal sealed class MacroEditorForm : Form
         _recorded.AddRange(Result.Steps);
         _timing.Checked = Result.KeepTiming;
         _text.Text = Result.Text ?? "";
+        _modeScreen.Visible = _screen.Visible = _screenHint.Visible = Result.IsScreenAction;
         // the older screen macros (switch to the other screen, show both) open as a screen key
         if (Result.IsScreenAction)
         {

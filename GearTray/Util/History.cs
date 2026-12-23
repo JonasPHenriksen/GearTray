@@ -525,6 +525,9 @@ public sealed class History : IDisposable
         public DateTime? ScansUntil { get; set; }
         public DateTime? LastDaily { get; set; }
         public DateTime? SummarizedUntil { get; set; }
+        /// <summary>The disk warnings that last (DiskWarning.Key): each is written down and told once, and again only after it was gone.</summary>
+        public List<string>? DiskWarned { get; set; }
+        public List<string>? DiskTold { get; set; }
     }
 
     private string StatePath => Path.Combine(Directory, "state.json");
@@ -619,7 +622,7 @@ public sealed class History : IDisposable
             if (cfg.Hardware)
             {
                 Step("hardware list", HardwareList);
-                Step("disks", DiskRows);
+                Step("disks", () => DiskRows(state));
             }
             // Just after midnight yesterday's last rows may still wait in memory, and the summary reads the files.
             Step("summary", () => { Flush(); Summarize(state); });
@@ -671,8 +674,20 @@ public sealed class History : IDisposable
         SafeFile.Write(path, JsonSerializer.Serialize(now, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }), durable: true);
     }
 
-    private void DiskRows()
+    private void DiskRows(State state)
     {
+        var disks = DiskHealth.Read();
+        List<string> written = state.DiskWarned ?? [], told = state.DiskTold ?? [];
+        var warnings = DiskHealth.Warnings(disks, written);
+        (written, told) = (DiskHealth.Lasting(warnings, disks, written), DiskHealth.Lasting(warnings, disks, told));
+        bool tell = _settings() is { Notify: true, NotifyProblems: true }; // switched off: told once it's on again, if it still lasts
+        foreach (var w in warnings)
+        {
+            if (!written.Contains(w.Key)) { Event("disk", w.Text); written.Add(w.Key); }
+            if (tell && !told.Contains(w.Key)) { Alert("problems", w.Title, w.Text); told.Add(w.Key); }
+        }
+        (state.DiskWarned, state.DiskTold) = (written, told);
+
         var today = DateTime.Today;
         List<Dictionary<string, string>> before = [];
         try { before = ReadLatestDisks(Directory); } catch (Exception) { }
@@ -681,7 +696,7 @@ public sealed class History : IDisposable
         if (before.Any(r => r.Str("date") == date)) return;
         lock (_gate)
             if (_pending.TryGetValue("disks.csv", out var waiting) && ("\n" + waiting).Contains("\n" + date + ",", StringComparison.Ordinal)) return;
-        foreach (var d in DiskHealth.Read())
+        foreach (var d in disks)
         {
             Add("disks.csv", DiskHeader, Csv.Line(date, d.Name, d.Model, Math.Round(d.SizeGb),
                 d.FreeGb is double f ? Math.Round(f, 1) : null, d.Drives, d.TempC, d.WearPct, d.SparePct, d.MediaErrors, d.PowerOnHours, d.UnsafeShutdowns));

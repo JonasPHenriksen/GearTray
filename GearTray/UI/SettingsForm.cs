@@ -145,6 +145,9 @@ public sealed class SettingsForm : Form
         if (!_loading && Visible) await ReloadAll(keepEdits: true);
     }
 
+    /// <summary>Every tab as the devices and settings are now, for a tab that changed them itself.</summary>
+    internal Task Reload() => ReloadAll(keepEdits: true);
+
     /// <param name="keepEdits">Leave tabs with changes that aren't applied yet as they are.</param>
     private async Task ReloadAll(bool keepEdits = false)
     {
@@ -225,7 +228,10 @@ public sealed class SettingsForm : Form
         var file = new AppSettings();
         file.KeyboardFeatures.Macros.Add(new Input.Macro { Name = "Greeting", TriggerVk = 0x7B, Ctrl = true, Text = "Hello, and thanks for the message.\nI'll look at it tonight." });
         file.KeyboardFeatures.Remaps.Add(new Input.KeyRemap(0x14, 0xA2));
-        using var ask = new ImportForm("GearTray settings 2026-12-22.json", file, [new SettingFix("LowBatteryPercent", "can't be 900 (it goes from 5 to 50)", "now 50")])
+        using var ask = new ImportForm("GearTray settings 2026-12-22.json", file, [new SettingFix("LowBatteryPercent", "can't be 900 (it goes from 5 to 50)", "now 50")],
+                ["LowBatteryPercent: 15 → 50", "Tablet.LeftHanded: false → true"],
+                new("Mouse (ROG Harpe Ace Aim Lab Edition), 5 profiles", ["Profile 1: DPI: 800, 1600, 3200, 6400 → 400, 800, 1600, 3200", "Profile 1: Forward (side): Forward → Key F13 (use as a macro trigger)"]),
+                new("Headset and base station", [], "the base station isn't connected"))
             { StartPosition = FormStartPosition.Manual, Location = new Point(-4000, -4000) };
         ask.Show();
         await Task.Delay(300);

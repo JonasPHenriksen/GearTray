@@ -233,6 +233,9 @@ public static unsafe class Displays
         return Slots(connected, [.. Mem().Order], out _);
     }
 
+    /// <summary>The same for showing in the settings window: nothing is learned or written.</summary>
+    public static Monitor?[] NumberedNow() => Slots(List(), [.. Mem().Order], out _);
+
     /// <summary>
     /// What to go back to when nobody answers "Keep this screen?", or null when there's nothing to ask. Soon after an
     /// earlier switch that also changed every screen, that's the screens from before the earlier one: pressing the next

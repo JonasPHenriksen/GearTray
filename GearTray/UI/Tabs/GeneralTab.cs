@@ -13,6 +13,12 @@ internal sealed class GeneralTab : SettingsTab
     private readonly CheckBox _lowNotify = new() { Text = "Show a notification", AutoSize = true };
     private readonly CheckedListBox _shown = new() { Width = 420, Height = 300, CheckOnClick = true, IntegralHeight = false };
     private bool _filling;
+    private readonly CheckBox _autoBackup = new() { Text = "Make a copy of all settings by itself", AutoSize = true };
+    private readonly ComboBox _copies = Ui.Combo<string?>();
+    private readonly Label _folder = new() { AutoSize = true, MaximumSize = new Size(300, 0), Margin = new Padding(3, 8, 6, 3) };
+    private readonly Button _restore, _noFolder;
+    private readonly Label _updateState = new() { AutoSize = true, MaximumSize = new Size(580, 0) };
+    private readonly CheckBox _updateCheck = new() { Text = "Look for a newer .NET once a day, and tell me", AutoSize = true };
 
     private sealed record Entry(string Id, string Text)
     {
@@ -75,14 +81,35 @@ internal sealed class GeneralTab : SettingsTab
             files.Note($"With admin rights, GearTray keeps its settings and log in {Log.Directory}, where only administrators " +
                        "can change them. They open with your normal rights, so you can read them there but not edit them.");
 
-        var settingsFile = AddSection("settingsfile", "Settings file");
-        settingsFile.Span(Section.Line(
-            Ui.Button("Export settings…", (_, _) => ExportSettings()),
-            Ui.Button("Import settings…", (_, _) => ImportSettings())));
-        settingsFile.Note("Export saves all of GearTray's settings into a file you keep: keyboard lighting, macros and screen keys, shortcuts, " +
-                          "program profiles, the tablet, the base-station screen (weather place included), notifications and what the history " +
-                          "records. Import puts them back, for example after installing GearTray on a new PC, and restarts GearTray to use them. " +
-                          "Most mouse and headset settings (DPI, EQ and so on) are kept in the devices themselves, so they aren't in the file.");
+        var backup = AddSection("settingsfile", "Backup");
+        backup.Span(_autoBackup);
+        _copies.Width = 260;
+        backup.Row("Copies", Section.Line(_copies, _restore = Ui.Button("Put back…", async (_, _) => await Alone(RestoreCopy)),
+            Ui.Button("Back up now", async (_, _) => await Alone(BackUpNow))));
+        backup.Row("Also copy to", Section.Line(_folder, Ui.Button("Choose…", async (_, _) => await ChooseFolder()),
+            _noFolder = Ui.Button("Stop", async (_, _) => { await Tray.SetBackupFolderAsync(""); ShowBackups(); Status("Copies are only kept in GearTray's own folder now."); })));
+        backup.Row("As a file", Section.Line(
+            Ui.Button("Export settings…", async (_, _) => await Alone(ExportSettings)),
+            Ui.Button("Import settings…", async (_, _) => await Alone(ImportSettings))));
+        backup.Note("A copy has all of GearTray's settings, and what the mouse (all five profiles) and the headset keep themselves: DPI, buttons, EQ and so on. " +
+                    $"One is made shortly after you change something. The last {Backups.Keep} are kept, among them one for each of the last {Backups.KeepDays} days with a change. A second folder, on another drive or in the " +
+                    "cloud, survives this drive failing. Other programs can read what's there: text in macros and your weather place too. “Back up now”, " +
+                    "Export and Put back switch the mouse through its five profiles for a moment.");
+        _autoBackup.Checked = Tray.Settings.Backup.Automatic;
+        _autoBackup.CheckedChanged += (_, _) => { Tray.Settings.Backup.Automatic = _autoBackup.Checked; Tray.SaveSettings(); };
+
+        var updates = AddSection("updates", "Updates");
+        updates.Span(_updateState);
+        updates.Span(_updateCheck);
+        updates.Span(Section.Line(
+            Ui.Button("Check now", async (_, _) => await CheckNow()),
+            Ui.Button("Update…", (_, _) => StartUpdate())));
+        updates.Note("GearTray.exe carries .NET inside it, so Windows Update doesn't keep that part up to date. Update builds GearTray again with the " +
+                     "newest .NET from Microsoft, on this PC, in the folder it was built in. It compares the source with GitHub first, checks the " +
+                     "download, runs GearTray's own checks and a Microsoft Defender scan, and then asks for admin rights once. If the new one " +
+                     "doesn't start, the old one comes back. The daily check reads Microsoft's public release list and sends nothing about you.");
+        _updateCheck.Checked = Tray.Settings.Updates.Check;
+        _updateCheck.CheckedChanged += (_, _) => { Tray.Settings.Updates.Check = _updateCheck.Checked; Tray.SaveSettings(); };
 
         var about = AddSection("about", "About");
         about.Note($"GearTray {Application.ProductVersion}. Device protocols follow these open-source projects: G-Helper and libratbag (ROG mouse), " +
@@ -135,12 +162,89 @@ internal sealed class GeneralTab : SettingsTab
         finally { _shown.EndUpdate(); _filling = false; }
     }
 
-    protected override Task LoadAsync() => Task.CompletedTask;
+    protected override Task LoadAsync()
+    {
+        ShowBackups();
+        ShowUpdates();
+        return Task.CompletedTask;
+    }
+
+    public override void Activated()
+    {
+        ShowBackups();
+        ShowUpdates();
+    }
 
     private static string Documents => Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 
-    /// <summary>All settings into a file the user picks (the same JSON as settings.json).</summary>
-    private void ExportSettings()
+    // ---------- backup ----------
+
+    private bool _busy;
+
+    /// <summary>One backup action at a time: a second click while the devices are read would open a second question.</summary>
+    private async Task Alone(Func<Task> action)
+    {
+        if (_busy) { Status("Still busy with the last one…"); return; }
+        _busy = true;
+        try { await action(); }
+        finally { _busy = false; }
+    }
+
+    private void ShowBackups()
+    {
+        if (_copies.IsDisposed) return;
+        string? chosen = Ui.Value<string?>(_copies);
+        _copies.Items.Clear();
+        try { foreach (var (path, made) in Tray.Backups.List()) _copies.Items.Add(new Item<string?>(Day(made), path)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Warn("Backups: " + ex.Message); }
+        if (_copies.Items.Count == 0) _copies.Items.Add(new Item<string?>("none yet", null));
+        Ui.Select(_copies, chosen);
+        if (_copies.SelectedIndex < 0) _copies.SelectedIndex = 0;
+        _restore.Enabled = Ui.Value<string?>(_copies) is not null;
+        var b = Tray.Settings.Backup;
+        _folder.Text = b.Folder.Length == 0 ? "no second folder" : b.Folder + (Tray.BackupProblem is { } why ? $"\nThe newest copy isn't there: {why}" : "");
+        _noFolder.Enabled = b.Folder.Length > 0;
+    }
+
+    private static string Day(DateTime made) => made.Date == DateTime.Today ? $"today, {made:HH:mm}"
+        : made.Date == DateTime.Today.AddDays(-1) ? $"yesterday, {made:HH:mm}" : $"{made:d MMMM yyyy, HH:mm}";
+
+    private async Task BackUpNow()
+    {
+        Status("Reading the mouse and headset…");
+        try
+        {
+            Tray.SaveSettingsIfPending();
+            var (made, problems) = await Tray.BackUpAsync(allProfiles: true);
+            if (_copies.IsDisposed) return;
+            ShowBackups();
+            Status((made is null ? "Nothing has changed since the newest copy." : "Backup made.")
+                   + (problems.Count > 0 ? $" Not read now, so as last known: {string.Join("; ", problems)}." : "")
+                   + (Tray.BackupProblem is { } why ? $" The second folder: {why}" : ""));
+        }
+        catch (Exception ex) { Log.Error("Backup", ex); Status("The backup couldn't be made: " + ex.Message); }
+    }
+
+    private async Task ChooseFolder()
+    {
+        using var dlg = new FolderBrowserDialog { Description = "Where should copies of the backups go?", UseDescriptionForTitle = true, ShowNewFolderButton = true };
+        if (Tray.Settings.Backup.Folder is { Length: > 0 } now && Directory.Exists(now)) dlg.InitialDirectory = now;
+        if (dlg.ShowDialog(Page.FindForm()) != DialogResult.OK) return;
+        Status("Copying the newest backup there…");
+        await Tray.SetBackupFolderAsync(dlg.SelectedPath);
+        if (_copies.IsDisposed) return;
+        ShowBackups();
+        Status(Tray.BackupProblem is { } why ? $"That folder can't be used: {why}" : $"Copies also go to {dlg.SelectedPath} from now on.");
+    }
+
+    private async Task RestoreCopy()
+    {
+        if (Ui.Value<string?>(_copies) is not { } path) return;
+        await PutBack(path, $"the backup of {_copies.Text}");
+    }
+
+    /// <summary>Everything into a file the user picks.</summary>
+    private async Task ExportSettings()
     {
         using var dlg = new SaveFileDialog
         {
@@ -151,12 +255,12 @@ internal sealed class GeneralTab : SettingsTab
             OverwritePrompt = true,
         };
         if (dlg.ShowDialog(Page.FindForm()) != DialogResult.OK) return;
+        Status("Reading the mouse and headset…");
         try
         {
-            Tray.SaveSettingsIfPending(); // a change still waiting goes into the file too
-            SettingsStore.Export(Tray.Settings, dlg.FileName);
+            var problems = await Tray.ExportAsync(dlg.FileName);
             Log.Info($"Settings exported to {dlg.FileName}");
-            Status($"Settings exported to {dlg.FileName}");
+            Status($"Settings exported to {dlg.FileName}" + (problems.Count > 0 ? $". Not read now, so as last known: {string.Join("; ", problems)}." : ""));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -165,8 +269,8 @@ internal sealed class GeneralTab : SettingsTab
         }
     }
 
-    /// <summary>Settings from a file the user picks, in place of all the current ones (GearTray restarts with them).</summary>
-    private void ImportSettings()
+    /// <summary>Settings from a file the user picks.</summary>
+    private async Task ImportSettings()
     {
         using var dlg = new OpenFileDialog
         {
@@ -175,21 +279,94 @@ internal sealed class GeneralTab : SettingsTab
             InitialDirectory = Documents,
         };
         if (dlg.ShowDialog(Page.FindForm()) != DialogResult.OK) return;
-        AppSettings imported;
+        await PutBack(dlg.FileName, Path.GetFileName(dlg.FileName));
+    }
+
+    /// <summary>
+    /// A backup or a settings file: shows what would change, then puts back what's ticked. The devices first, since taking
+    /// GearTray's own settings restarts it.
+    /// </summary>
+    private async Task PutBack(string path, string name)
+    {
+        AppSettings settings;
+        Devices.DeviceBackup? saved;
         List<SettingFix> fixes;
-        try { imported = SettingsStore.Import<AppSettings>(dlg.FileName, out fixes); }
+        try { (settings, saved, fixes) = Backups.Read(path); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
         {
             string why = ex is System.Text.Json.JsonException ? "It isn't a GearTray settings file." : ex.Message;
-            Log.Warn($"Settings import from {dlg.FileName}: {ex.Message}");
-            MessageBox.Show(Page.FindForm(), $"{Path.GetFileName(dlg.FileName)} wasn't imported. {why}", "Import settings",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            Log.Warn($"Settings from {path}: {ex.Message}");
+            MessageBox.Show(Page.FindForm(), $"Nothing was put back from {name}. {why}", "Put settings back", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        foreach (var fix in fixes) Log.Warn($"Settings import from {dlg.FileName}: {fix}");
-        using var ask = new ImportForm(Path.GetFileName(dlg.FileName), imported, fixes);
+        foreach (var fix in fixes) Log.Warn($"Settings from {path}: {fix}");
+
+        Tray.KeepNow(settings);
+        DevicePart? mouse = null, headset = null;
+        if (saved is not null)
+        {
+            Status("Reading the mouse and headset…");
+            var problems = new List<string>();
+            var now = await Tray.ReadDevicesAsync(allProfiles: true, problems);
+            if (_copies.IsDisposed) return;
+            string Why(string what) => problems.FirstOrDefault(p => p.Contains(what) || p.Contains("program profile")) ?? "it can't be read now";
+            if (saved.Mouse is { Profiles.Count: > 0 } m)
+                mouse = new($"Mouse ({m.Model}), {(m.Profiles.Count == 1 ? "1 profile" : $"{m.Profiles.Count} profiles")}",
+                    now.Mouse is null || now.Mouse.Model != m.Model ? [] : Devices.MouseBackup.Changes(now.Mouse, m),
+                    now.Mouse is null ? Why("mouse") : now.Mouse.Model != m.Model ? $"another mouse is connected ({now.Mouse.Model})" : null);
+            if (saved.Headset is { } h)
+                headset = new("Headset and base station", now.Headset is null ? [] : Devices.HeadsetBackup.Changes(now.Headset, h), now.Headset is null ? Why("base station") : null);
+            Status("");
+        }
+
+        using var ask = new ImportForm(name, settings, fixes, Backups.Changes(Tray.Settings, settings), mouse, headset);
         if (ask.ShowDialog(Page.FindForm()) != DialogResult.OK) return;
-        Tray.RestartWithSettings(imported);
+        if (ask.TakeMouse || ask.TakeHeadset)
+        {
+            Status("Putting the devices' settings back…");
+            var report = await Tray.RestoreDevicesAsync(ask.TakeMouse ? saved!.Mouse : null, ask.TakeHeadset ? saved!.Headset : null, ask.TakeSettings ? settings : Tray.Settings);
+            // The window can have been closed meanwhile (or made anew in the other look): what was chosen is finished all the same.
+            bool open = !_copies.IsDisposed;
+            if (open)
+            {
+                await Form.Reload();
+                Status(report.Count == 0 ? "Put back." : "Not everything was put back.");
+            }
+            if (report.Count > 0)
+                MessageBox.Show(open ? Page.FindForm() : null, "Not everything was put back:\n\n" + string.Join("\n", report.Take(20)), "Put settings back", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        if (ask.TakeSettings) await Tray.RestartWithBackupAsync(settings);
+    }
+
+    // ---------- updates ----------
+
+    private void ShowUpdates()
+    {
+        if (_updateState.IsDisposed) return;
+        var u = Tray.Settings.Updates;
+        string inside = $".NET inside GearTray: {DotnetUpdate.Inside}";
+        _updateState.Text = u.Newest.Length == 0 ? $"{inside}. The newest: not checked yet."
+            : (Tray.UpdateWaiting ? $"{inside}. Microsoft has {u.Newest}{(u.Security ? ", which fixes security holes" : "")}: press Update." : $"{inside}, the newest.")
+              + $" Checked {(u.LastChecked is { } at ? Day(at) : "never")}."
+              + (u.SupportEnds is { } end ? $" Microsoft supports this line until {end:d MMMM yyyy}." : "");
+        if (Tray.UpdateProblem is { } why) _updateState.Text += $"\nThe last check didn't work: {why}";
+    }
+
+    private async Task CheckNow()
+    {
+        Status("Asking Microsoft…");
+        await Tray.AskForUpdateAsync();
+        ShowUpdates();
+        Status(Tray.UpdateProblem is { } why ? "The check didn't work: " + why : Tray.UpdateWaiting ? "There's a newer .NET: press Update." : "GearTray has the newest .NET.");
+    }
+
+    private void StartUpdate()
+    {
+        string question = (Tray.UpdateWaiting || Tray.Settings.Updates.Newest.Length == 0 ? "" : "GearTray has the newest .NET already, so this only builds the same again.\n\n")
+            + "Update GearTray now? A window shows each step. It downloads up to 400 MB, takes a few minutes, and Windows asks for admin rights before anything is replaced. " +
+              "GearTray keeps running until then.";
+        if (MessageBox.Show(Page.FindForm(), question, "Update GearTray", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        Status(TrayContext.StartUpdate() ?? "The update runs in its own window.");
     }
 
     /// <summary>Opens it with the user's normal rights, never GearTray's admin rights; else copies the path.</summary>

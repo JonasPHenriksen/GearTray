@@ -32,7 +32,7 @@ internal sealed class InsightsTab : SettingsTab
     private readonly CheckBox _notifyOn = new() { Text = "Notify me when something looks wrong", AutoSize = true };
     private readonly CheckBox _nSecurity = Check("Defender: a threat it didn't deal with, its protection turned off, or something excluded from its scans");
     private readonly CheckBox _nStartup = Check("A new program set to start by itself (Windows' own left out)");
-    private readonly CheckBox _nProblems = Check("A game crashed, Windows wasn't shut down cleanly, hardware, driver or disk errors");
+    private readonly CheckBox _nProblems = Check("A game crashed, Windows wasn't shut down cleanly, hardware, driver or disk errors, a disk nearly full or worn out");
     private readonly CheckBox _nBusy = Check("Busy without a game: GPU for 10 min, CPU for 30 min, uploading for 10 min, memory nearly full");
     private readonly CheckBox _nHot = Check("Running hot: the CPU at 95 °C or the GPU at 85 °C for 2 minutes");
     private readonly Label _cost = new() { AutoSize = true, MaximumSize = new Size(580, 0), Margin = new Padding(3, 4, 3, 4) };

@@ -40,6 +40,16 @@ internal sealed class KeyboardTab : SettingsTab
     private readonly KeyCaptureBox _remapFrom = new(), _remapTo = new();
     private readonly CheckBox _remapDisable = new() { Text = "Disable the key instead", AutoSize = true };
     private readonly ListBox _macros = new() { Width = 460, Height = 110, IntegralHeight = false };
+
+    /// <summary>One row of the Screen keys block, and the macro its key is kept in (null: none).</summary>
+    private sealed class ScreenKeyRow
+    {
+        public readonly KeyCaptureBox Key = new();
+        public readonly Label About = Section.Caption("");
+        public Control Caption = null!, Line = null!;
+        public Macro? Saved;
+    }
+    private readonly ScreenKeyRow[] _screenKeys = [.. Enumerable.Range(0, 6).Select(_ => new ScreenKeyRow())]; // as many as Macro.Screen can be
     private readonly Section _lighting;
     private readonly Button _admin, _apply;
     /// <summary>The lighting as it was filled in: Apply leaves the keyboard's light alone unless it was changed.</summary>
@@ -83,6 +93,16 @@ internal sealed class KeyboardTab : SettingsTab
         off.Row("Automatically", _offDisplay);
         off.Row("After no input for", _idle);
 
+        var screens = AddSection("screenkeys", "Screen keys");
+        for (int i = 0; i < _screenKeys.Length; i++)
+        {
+            var row = _screenKeys[i];
+            row.Line = screens.Row($"Screen {i + 1}", Section.Line(row.Key, Ui.Button("No key", (_, _) => row.Key.Clear()), row.About));
+            row.Caption = screens.Controls[screens.Controls.Count - 2];
+        }
+        screens.Note("A screen's key shows that screen only. Hold several of them, or press them within a second of each other, to show those screens " +
+                     "together. Screens are numbered left to right. Click a box and press the key; press Apply to save changes.");
+
         var gm = AddSection("gamemode", "Game mode");
         gm.Row("Game mode", _gmManual);
         gm.Row("", _gmAuto);
@@ -121,7 +141,7 @@ internal sealed class KeyboardTab : SettingsTab
         _apply = AddButton("Apply", Apply);
         _apply.Enabled = false; // until the settings are filled in: applying the empty lists would delete every macro and remap
         AddButton("Reload", Load);
-        WatchEdits(_lighting, off, gm, sc);
+        WatchEdits(_lighting, off, screens, gm, sc);
         _shortcuts.Changed += MarkEdited;
         Tray.GameModeChanged += UpdateGameModeStatus;
     }
@@ -238,7 +258,8 @@ internal sealed class KeyboardTab : SettingsTab
         _remaps.Items.Clear();
         foreach (var r in f.Remaps) _remaps.Items.Add(r);
         _macros.Items.Clear();
-        foreach (var m in f.Macros) _macros.Items.Add(m);
+        ShowScreenKeys(f.Macros);
+        foreach (var m in f.Macros.Where(m => !_screenKeys.Any(r => r.Saved == m))) _macros.Items.Add(m);
         UpdateGameModeStatus();
 
         // Never set up: nothing chosen, so applying some other block doesn't replace the keyboard's own effect.
@@ -286,9 +307,37 @@ internal sealed class KeyboardTab : SettingsTab
         }
     }
 
+    /// <summary>
+    /// The key of each screen, with the screen's name. Rows for the screens there are, and for a key whose screen isn't
+    /// connected now. A second key for the same screen stays in the Macros list, as do one that's off and the older
+    /// screen macros.
+    /// </summary>
+    private void ShowScreenKeys(List<Macro> macros)
+    {
+        Displays.Monitor?[] now = [];
+        try { now = Displays.NumberedNow(); }
+        catch (InvalidOperationException ex) { Log.Warn("Screen keys: " + ex.Message); } // Windows is in the middle of a screen change
+        int rows = Math.Max(now.Length, macros.Select(m => m.Screen).DefaultIfEmpty(0).Max());
+        for (int i = 0; i < _screenKeys.Length; i++)
+        {
+            var row = _screenKeys[i];
+            row.Saved = Macro.KeyOfScreen(macros, i + 1);
+            if (row.Saved is { TriggerVk: > 0 } m) row.Key.SetKey(m.TriggerVk); else row.Key.Clear();
+            string with = row.Saved is not { } k ? "" : string.Join("+", new[] { k.Ctrl ? "Ctrl" : "", k.Shift ? "Shift" : "", k.Alt ? "Alt" : "" }.Where(x => x.Length > 0));
+            row.About.Text = (with.Length > 0 ? $"with {with} · " : "") + (i < now.Length && now[i] is { } screen ? screen.Name : "not connected now");
+            row.Caption.Visible = row.Line.Visible = i < rows;
+        }
+    }
+
     private async Task Apply()
     {
         var s = Tray.Settings;
+        var macros = Macro.WithScreenKeys([.. _screenKeys.Select(r => (r.Saved, r.Key.Vk))], _macros.Items.Cast<Macro>());
+        if (Macro.Clash(macros) is var (one, other))
+        {
+            Status($"Nothing saved: {one.TriggerName} would start both “{one.Name}” and “{other.Name}”. Choose another key for one of them.");
+            return;
+        }
         bool relight = Keyboard is not null && _effect.Enabled && _effect.SelectedIndex >= 0 && (LightingNow() != _lightingShown || _previewShown);
         bool lightsOn = false;
         if (relight)
@@ -318,7 +367,7 @@ internal sealed class KeyboardTab : SettingsTab
             else f.Shortcuts[entry.Id] = new ShortcutChoice { Off = off, OffInGames = offInGames };
         }
         f.Remaps = _remaps.Items.Cast<KeyRemap>().ToList();
-        f.Macros = _macros.Items.Cast<Macro>().ToList();
+        f.Macros = macros;
         Tray.SaveSettings();
         Applied();
         _previewShown = false;

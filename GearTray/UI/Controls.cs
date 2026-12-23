@@ -271,6 +271,15 @@ internal sealed class DeviceChangeWindow : NativeWindow, IDisposable
     /// <summary>Whether another GearTray runs (its window is there).</summary>
     public static bool IsRunning() => FindRunning() != IntPtr.Zero;
 
+    /// <summary>The running GearTray's process, or 0.</summary>
+    public static int RunningPid()
+    {
+        var h = FindRunning();
+        if (h == IntPtr.Zero) return 0;
+        GetWindowThreadProcessId(h, out uint pid);
+        return (int)pid;
+    }
+
     /// <summary>Ask the already running GearTray to open its settings window.</summary>
     public static bool SignalRunningInstance()
     {

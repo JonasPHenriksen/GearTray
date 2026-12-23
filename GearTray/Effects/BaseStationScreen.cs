@@ -89,6 +89,12 @@ public sealed partial class BaseStationScreen : IDisposable
 
     public bool Running => _running;
 
+    /// <summary>It has read the headset in the last ten seconds, so nobody else needs to.</summary>
+    public bool ReadsHeadset => _running && DateTime.UtcNow - _liveReadAt < TimeSpan.FromSeconds(10);
+
+    /// <summary>Each reading of the headset, every 3 s while GearTray's screen is on: whether it's on (raised on the device thread).</summary>
+    public event Action<bool>? HeadsetSeen;
+
     public void Start()
     {
         if (_running) return;
@@ -223,9 +229,10 @@ public sealed partial class BaseStationScreen : IDisposable
                 if (liveDue || h.LastKnobUse > _liveReadAt)
                 {
                     var (online, volume, battery, spare) = h.ReadLive();
-                    _live = new LiveHeadset(online, volume, battery, spare);
+                    _live = new LiveHeadset(online == true, volume, battery, spare);
                     _liveReadAt = DateTime.UtcNow;
                     _nextLiveRead = _liveReadAt.AddSeconds(3);
+                    if (online is bool seen) HeadsetSeen?.Invoke(seen);
                 }
                 if (DateTime.UtcNow - h.LastKnobUse < TimeSpan.FromSeconds(3.5))
                 {

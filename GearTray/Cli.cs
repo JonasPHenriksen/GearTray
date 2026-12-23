@@ -46,7 +46,7 @@ namespace GearTray;
 ///   --screen-keys-test                        offline checks of the screen keys: held keys, numbering, closing gaps
 /// Global: --trace (log every HID report), --out FILE. Several commands can be chained with ";;".
 /// </summary>
-internal static class Cli
+internal static partial class Cli
 {
     public static readonly string[] Commands =
         ["--probe", "--list-hid", "--mouse", "--mouse-light", "--kb-light", "--kb-gamemode", "--headset", "--install-startup", "--uninstall-startup",
@@ -55,7 +55,7 @@ internal static class Cli
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
          "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive",
-         "--export-settings", "--import-settings", "--status", "--self-test", "--setting", "--clean-start-test", "--ambient-test", "--help", "--start-installed"];
+         "--export-settings", "--import-settings", "--status", "--self-test", "--setting", "--clean-start-test", "--ambient-test", "--help", "--start-installed", "--sound-test", "--backup-test", "--update-test"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -89,6 +89,13 @@ internal static class Cli
                     foreach (var i in HidEnumerator.Enumerate()) Console.WriteLine(i);
                     return 0;
                 case "--install-startup":
+                    // update: from build.bat -Update, which wants the GearTray from before back if this one doesn't come up.
+                    if (rest.Count > 1 && rest[1] == "update")
+                    {
+                        string? wrong = Elevation.InstallUpdate();
+                        Console.WriteLine(wrong ?? $"GearTray {Application.ProductVersion.Split('+')[0]} with .NET {Environment.Version} is installed and running.");
+                        return wrong is null ? 0 : 1;
+                    }
                     // later: build.bat starts it itself, without admin rights, as a click on the Start menu does.
                     bool copied = Elevation.InstallStartupTask();
                     Console.WriteLine($"GearTray {Application.ProductVersion.Split('+')[0]} is installed: it starts with admin rights when you sign in.");
@@ -107,6 +114,12 @@ internal static class Cli
                     return 0;
                 case "--clean-start-test":
                     return CleanStartTest(child: rest.Count > 1 && rest[1] == "child");
+                case "--sound-test":
+                    return SoundTest(live: rest.Count > 1 && rest[1] == "live");
+                case "--backup-test":
+                    return BackupTest();
+                case "--update-test":
+                    return UpdateTest(ask: rest.Count > 1 && rest[1] == "ask");
                 case "--ambient-test":
                     return AmbientTest(screens: rest.Count > 1 && rest[1] == "screens");
                 case "--open-test":
@@ -733,6 +746,9 @@ internal static class Cli
         ("--endsession-test", "history saved when Windows shuts down"),
         ("--ambient-test", "Ambient: the picture of a turned screen"),
         ("--audio-test", "the audio meter reads the playback device"),
+        ("--sound-test", "sound follows the headset: when, and between which outputs"),
+        ("--backup-test", "backups: copies, a second folder, and putting settings, mouse and headset back"),
+        ("--update-test", "which .NET is newer, and answers that aren't the release list"),
     ];
 
     /// <summary>
@@ -2392,6 +2408,23 @@ internal static class Cli
         Check(p is [(0, 0), (2560, -560)], $"2-3 with the main screen gone: the same-size upright one doesn't become main ({string.Join(" ", p)})");
         p = Displays.Compact([(-2560, 0, 2560, 1440), (0, 0, 3440, 1440)]);
         Check(p is [(-2560, 0), (0, 0)], "nothing gone: nothing moves");
+
+        // the Screen keys block: which macros it shows, and what it saves
+        Input.Macro Key(string name, int vk, int screen, bool on = true) => new() { Name = name, TriggerVk = vk, Screen = screen, Enabled = on };
+        var text = new Input.Macro { Name = "Text", TriggerVk = 0x70, Text = "hello" };
+        var older = new Input.Macro { Name = "Both", TriggerVk = 0x71, BothScreens = true };
+        Input.Macro s1 = Key("Screen 1", 0x2C, 1), s2off = Key("Off", 0x72, 2, on: false), s2 = Key("Mine", 0x91, 2);
+        s1.Ctrl = true;
+        List<Input.Macro> saved = [text, s2off, s1, s2, older];
+        Check(Input.Macro.KeyOfScreen(saved, 1) == s1 && Input.Macro.KeyOfScreen(saved, 2) == s2 && Input.Macro.KeyOfScreen(saved, 3) is null, "each screen's key, not one that's off");
+        List<Input.Macro> others = [text, s2off, older];
+        var same = Input.Macro.WithScreenKeys([(s1, 0x2C), (s2, 0x91), (null, 0)], others);
+        Check(same.Count == 5 && saved.All(same.Contains) && s1.Ctrl, "nothing changed: every macro is kept as it was");
+        var changed = Input.Macro.WithScreenKeys([(s1, 0x73), (s2, 0), (null, 0x13)], others);
+        Check(changed.Count == 5 && changed[0] is { Screen: 1, TriggerVk: 0x73, Ctrl: true, Enabled: true } && changed[1] is { Screen: 3, TriggerVk: 0x13, Name: "Screen 3", Enabled: true }
+              && !changed.Contains(s2) && s1.TriggerVk == 0x2C, "another key, no key and a new key; the ones in use don't change before Apply");
+        Check(Input.Macro.Clash(changed) is null && Input.Macro.Clash([.. changed, Key("Again", 0x13, 2)]) is not null
+              && Input.Macro.Clash([.. changed, Key("Again", 0x13, 2, on: false)]) is null, "one key for two things is noticed, unless one of them is off");
         return ok ? 0 : 1;
     }
 

@@ -21,8 +21,9 @@ REM   build.bat -NoOptional   yes to what the build needs, no to the rest
 REM   build.bat -Check        also runs every offline check after the build
 REM                           (combine: build.bat -NoOptional -Check)
 REM
-REM Settings move between PCs as a file: GearTray's settings window, General
-REM tab, Settings file (Export settings / Import settings).
+REM update.bat updates an installed GearTray, with a few checks more (it runs
+REM build.bat -Update). Settings move between PCs as a file: GearTray's settings
+REM window, General tab, Backup (Export settings / Import settings).
 REM No labels: cmd can miss them in a file with LF line endings, as this one
 REM is stored.
 setlocal

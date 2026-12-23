@@ -50,6 +50,9 @@ public static class SettingsStore
         Converters = { new JsonStringEnumConverter() },
     };
 
+    /// <summary>How settings are written: indented, choices by name.</summary>
+    internal static JsonSerializerOptions Json => Options;
+
     public static T Load<T>() where T : new()
     {
         try
@@ -107,9 +110,14 @@ public static class SettingsStore
         catch (Exception ex) { Log.Warn("Couldn't set the unreadable settings file aside: " + ex.Message); return "settings.json"; }
     }
 
+    /// <summary>This GearTray is done with its settings file: imported settings are in it, for the next one.</summary>
+    public static void Close() => _closed = true;
+    private static volatile bool _closed;
+
     /// <returns>False when it didn't work; the log says why.</returns>
     public static bool Save<T>(T settings)
     {
+        if (_closed) return false;
         try
         {
             Directory.CreateDirectory(Folder);

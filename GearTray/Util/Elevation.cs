@@ -86,6 +86,7 @@ public static class Elevation
             // The signed PawnIO module for CPU temperature travels next to the exe when it's there.
             string module = Path.Combine(Path.GetDirectoryName(ExePath)!, "AMDFamily17.bin");
             if (File.Exists(module)) File.Copy(module, Path.Combine(InstallDir, "AMDFamily17.bin"), overwrite: true);
+            if (SourceOf(ExePath) is { } source) File.WriteAllText(SourceFile, source);
             try { File.Copy(ExePath, InstalledExe, overwrite: true); }
             catch (IOException ex) { throw new IOException("Couldn't update GearTray in Program Files. Exit the running GearTray first.", ex); }
         }
@@ -99,6 +100,111 @@ public static class Elevation
         if (StartupTaskExists()) UninstallStartupTask();
         RegisterTask(TaskName, xml, user, keep: true);
         return copied;
+    }
+
+    /// <summary>
+    /// An update (build.bat -Update): installs this exe and starts it. If that fails halfway, or the new one doesn't come
+    /// up or stay up, the one from before is put back and started.
+    /// </summary>
+    /// <returns>Null when the new GearTray runs, else what happened.</returns>
+    public static string? InstallUpdate()
+    {
+        if (IsInstalledExe(ExePath)) return "This is the installed GearTray itself: there's nothing to update.";
+        string previous = Path.Combine(InstallDir, "GearTray.previous.exe");
+        bool had = File.Exists(InstalledExe);
+        if (had) File.Copy(InstalledExe, previous, overwrite: true); // failing here ends the update with nothing changed
+        string wrong;
+        try
+        {
+            InstallStartupTask();
+            if (StartInstalled() && StaysUp()) return null;
+            wrong = "The new GearTray doesn't come up";
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Update: installing", ex);
+            wrong = $"The new GearTray couldn't be installed ({ex.Message})";
+        }
+        return had ? $"{wrong}. {PutBack(previous)}" : $"{wrong}. {NotStartedNote}";
+    }
+
+    /// <summary>The GearTray from before an update in its place again, with a logon task, and running. Each step on its own: the next can still help.</summary>
+    private static string PutBack(string previous)
+    {
+        Log.Warn("Update: putting the GearTray from before back");
+        string? problem = null;
+        void Try(string what, Action step)
+        {
+            try { step(); }
+            catch (Exception ex) { Log.Error($"Update: {what}", ex); problem ??= ex.Message; }
+        }
+        Try("ending the new one", StopInstalled);
+        // Moved, which needs no room on the disk. Not at all when the new one never got there: it may still be in use.
+        Try("the exe from before", () => { if (!SameContents(previous, InstalledExe)) File.Move(previous, InstalledExe, overwrite: true); });
+        Try("the logon task", () =>
+        {
+            if (StartupTaskExists()) return;
+            using var me = WindowsIdentity.GetCurrent();
+            RegisterTask(TaskName, TaskXml(me.Name, me.User!.Value, InstalledExe), me.User, keep: true);
+        });
+        Try("the entry in Installed apps", RegisterUninstallEntry);
+        if (StartInstalled() && problem is null) return "The one from before is back and running.";
+        return (problem is null ? "The one from before is back, but it doesn't start. " : $"Putting the one from before back didn't work either ({problem}). ") + NotStartedNote;
+    }
+
+    private static bool SameContents(string a, string b)
+    {
+        if (!File.Exists(b) || new FileInfo(a).Length != new FileInfo(b).Length) return false;
+        using FileStream x = File.OpenRead(a), y = new(b, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return System.Security.Cryptography.SHA256.HashData(x).AsSpan().SequenceEqual(System.Security.Cryptography.SHA256.HashData(y));
+    }
+
+    /// <summary>
+    /// The same GearTray is still there after a while, with admin rights, and answers: its window alone is there before
+    /// the rest of its start has run.
+    /// </summary>
+    private static bool StaysUp()
+    {
+        int first = UI.DeviceChangeWindow.RunningPid();
+        for (int s = 0; s < 15; s++)
+        {
+            Thread.Sleep(1000);
+            if (first == 0 || UI.DeviceChangeWindow.RunningPid() != first) return false;
+        }
+        return UI.DeviceChangeWindow.RequestStatus(out int pid) == UI.DeviceChangeWindow.StatusInDataFolder && pid == first;
+    }
+
+    /// <summary>Asks the installed GearTray to exit, and ends it if it doesn't. Only in this session: another user's is theirs.</summary>
+    private static void StopInstalled()
+    {
+        UI.DeviceChangeWindow.AskRunningInstanceToExit(10_000);
+        using var me = Process.GetCurrentProcess();
+        foreach (var p in Process.GetProcessesByName("GearTray"))
+            using (p)
+                try
+                {
+                    if (p.Id == me.Id || p.SessionId != me.SessionId || !IsInstalledExe(p.MainModule?.FileName ?? "?")) continue;
+                    p.Kill();
+                    p.WaitForExit(5000);
+                }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { } // gone already
+    }
+    private static string SourceFile => Path.Combine(DataDir, "source-folder.txt");
+
+    /// <summary>The folder this exe was built in: the one above publish\, with update.bat and the source in it. Null: it wasn't.</summary>
+    internal static string? SourceOf(string exe)
+    {
+        string? publish = Path.GetDirectoryName(Path.GetFullPath(exe)), folder = Path.GetDirectoryName(publish);
+        return folder is not null && Path.GetFileName(publish)!.Equals("publish", StringComparison.OrdinalIgnoreCase)
+               && File.Exists(Path.Combine(folder, "update.bat")) && File.Exists(Path.Combine(folder, "GearTray", "GearTray.csproj")) ? folder : null;
+    }
+
+    /// <summary>Where the installed GearTray was built, as its installer noted, or this exe if it isn't installed. Null: not known.</summary>
+    public static string? SourceFolder()
+    {
+        if (SourceOf(ExePath) is { } here) return here;
+        try { return File.ReadAllText(SourceFile).Trim() is { Length: > 0 } folder && Path.IsPathFullyQualified(folder) ? folder : null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>The Data folder's own rights, not Program Files': SYSTEM and administrators change it, this user reads it.</summary>
@@ -264,12 +370,12 @@ public static class Elevation
     /// <summary>The entry in Settings > Apps > Installed apps (and Control Panel's Programs and Features).</summary>
     private static void RegisterUninstallEntry()
     {
-        var version = typeof(Elevation).Assembly.GetName().Version;
+        string version = FileVersionInfo.GetVersionInfo(InstalledExe).ProductVersion?.Split('+')[0] ?? ""; // an update may have put the one before back
         long sizeKb = new DirectoryInfo(InstallDir).EnumerateFiles().Sum(f => f.Length) / 1024;
         using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         using var key = hklm.CreateSubKey(UninstallKey);
         key.SetValue("DisplayName", "GearTray");
-        key.SetValue("DisplayVersion", version?.ToString(3) ?? "");
+        key.SetValue("DisplayVersion", version);
         key.SetValue("Publisher", "Jonas Henriksen");
         key.SetValue("DisplayIcon", InstalledExe + ",0");
         key.SetValue("InstallLocation", InstallDir);

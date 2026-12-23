@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.27.0 (2026-12-23)
+
+- **Backups, with the mouse and headset in them.** What the devices keep
+  themselves (DPI, buttons, lighting and the rest of all five mouse profiles;
+  the headset's EQ, microphone, noise control and so on) was in no file. Now a
+  dated copy of everything is made shortly after a change, and the last 20 are
+  kept, one for each of the last ten days among them. A second folder, on another drive say, can get them too: GearTray writes
+  there with your normal rights, and says so when it hasn't been able to for a
+  week. "Put back" on the General tab shows what would change, takes back
+  GearTray's settings, the mouse or the headset, and reads the device again to
+  see whether it took. Export and Import settings use the same file; older
+  files still import. No new commands are sent to the devices.
+- **A newer .NET is noticed, and one click updates.** GearTray.exe carries .NET
+  inside it, which Windows Update doesn't patch. GearTray now asks Microsoft's
+  public release list once a day (it can be switched off) and notifies you.
+  Update on the General tab, or `update.bat`, compares every source file with
+  the version on GitHub, fetches and checks the newer .NET, builds, runs the
+  offline checks, has Microsoft Defender scan the new exe, and installs it after
+  one admin prompt. If the new GearTray doesn't come up, the one from before is
+  put back.
+- **Sound follows the headset.** Turned on, what plays on the other output you
+  chose moves to it; turned off, sound moves away after ten seconds (a battery
+  swap doesn't count). Off until you switch it on, on the Headset tab. The base
+  station stays an output with the headset off, so Windows doesn't do this.
+- **Screen keys have a block of their own** on the Keyboard tab, a key per
+  screen with the screen's name. The Macros block can now be hidden without
+  losing them, and one key for two things is refused.
+- **Disk warnings.** A notification when a drive has less than 10% and less
+  than 50 GB free, and when an NVMe disk is 90% worn, short of spare, or reports
+  a fault itself. Each comes once for as long as it lasts.
+- **Notifications** open the tab they are about.
+- **Command line.** `build.bat -Update` is what `update.bat` runs.
+  `--sound-test`, `--backup-test` and `--update-test` are new, and `--self-test`
+  runs them. A build no longer takes in MSBuild files from folders above this
+  one.
+
 ## 0.26.0 (2026-12-22)
 
 Getting ready for 1.0.0: a review of all the code, and the fixes for what it

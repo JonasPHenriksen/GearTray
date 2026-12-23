@@ -98,10 +98,10 @@ GearTray does those parts itself:
   `%APPDATA%\GearTray`: untick Block in it before you remove it). Win+L
   and Ctrl+Alt+Del can't be blocked by any program. Your own macros win over a
   shortcut on the same key.
-- **Screen keys** for three monitors: a macro can be "Screen key: screen N"
-  (here Print Screen, Scroll Lock and Pause are screens 1, 2 and 3, set up by
-  `--screen-keys`). Screens are numbered left to right as they're arranged in
-  Windows. Press one key to show exactly that screen; hold several together,
+- **Screen keys** for three monitors: a key per screen, chosen under Screen keys
+  on the Keyboard tab (here Print Screen, Scroll Lock and Pause are screens 1, 2
+  and 3, as `--screen-keys` sets them up). Screens are numbered left to right as
+  they're arranged in Windows. Press one key to show exactly that screen; hold several together,
   or tap them within a second of each other, to show exactly those. The switch
   comes a second after the last key is let go. The order is learned whenever
   every screen is on and kept in `Data\screen-order.txt`, so a screen keeps its
@@ -125,6 +125,15 @@ GearTray does those parts itself:
 - **Program profiles**: while a listed program is in front, GearTray switches
   keyboard lighting, game mode, the mouse's onboard profile and/or the headset
   EQ preset, and switches back afterwards.
+- **Sound follows the headset**: turned on, what plays on the other output you
+  chose moves to it; turned off, sound moves away after ten seconds, so swapping
+  the battery doesn't count. (The base station stays a sound output with the
+  headset off, so Windows doesn't switch by itself.) Only at those moments, and
+  only between the two chosen outputs; the microphone and programs set to an
+  output of their own are left alone. Windows offers programs no documented way
+  to change the default output, so this uses the one its own Sound settings use
+  (`IPolicyConfig`), as SoundSwitch and EarTrumpet do; a Windows update could
+  stop it from working.
 - **Lights off** when the screen turns off or after a chosen idle time. A
   keyboard whose lighting was never set in GearTray is only turned down and up
   again, since it can't say which effect it's showing.
@@ -196,6 +205,9 @@ there describes every column):
 - a new program starting by itself (not Windows' own)
 - a game crash, an unclean shutdown, hardware, driver or disk errors, or a
   disk's error count going up
+- a drive with less than 10% and less than 50 GB free, or an NVMe disk that is
+  90% worn, short of spare or reports a fault itself (checked daily, each told
+  once for as long as it lasts)
 - the GPU busy without a game for 10 minutes or the CPU for 30, a long upload,
   or memory nearly full
 - the CPU or GPU running hot
@@ -311,9 +323,26 @@ Windows' long paths are turned on, the folder's own path must stay under about
 90 characters: the SDK's deepest files are 160 characters further down, and
 Windows stops at 260.
 
-To update, run `build.bat` again and say yes to updating: the installer asks
-the running GearTray to exit before replacing it, and its settings stay
-(versions before 0.3.0 have to be exited from the tray icon first).
+To update, press **Update** on the General tab, or run `update.bat`. It stops at
+the first thing that's wrong, and until its last step the installed GearTray
+runs on as it is:
+
+1. every source file is compared, by its contents, with the version on GitHub;
+   if any differs, or there are files GitHub doesn't have, it lists them and
+   asks whether to go on;
+2. a newer .NET 10 is fetched from Microsoft and checked against its SHA-512;
+3. GearTray is built with it, and the new exe runs every offline check;
+4. Microsoft Defender scans the new exe (if it's the PC's antivirus);
+5. one admin prompt, and it is installed and started. If that fails, or the new
+   one doesn't come up, stay up and answer, the one from before (kept as
+   `GearTray.previous.exe`) is put back.
+
+GearTray looks once a day whether there is a newer .NET than the one inside it,
+in Microsoft's public release list (`releases-index.json` on
+builds.dotnet.microsoft.com, 7 KB; the request says nothing about you or the
+PC), and notifies you once per version. The General tab can switch that off.
+Running `build.bat` again and saying yes to updating still works too, without
+the comparison, the scan and the way back.
 
 To remove it, choose **Uninstall** on GearTray in Settings > Apps > Installed
 apps (or run `GearTray.exe --uninstall`). It asks whether your settings, log
@@ -342,17 +371,28 @@ signed by namazso.eu, and leaves clicking through it to you. PawnIO is a
 driver, so it is installed system-wide and listed in Installed apps, where it
 can be removed again.
 
-To keep your settings, or take them to another PC, use **Settings file** on
-the General tab. **Export settings** saves all of GearTray's settings into a
-file you choose, the same JSON as `settings.json`. **Import settings** puts
-them back, for example after installing on a new PC, and restarts GearTray to
-use them. It first shows the macros and key remaps in the file, since GearTray
-will type them, and refuses a file that isn't GearTray's settings. A value that
+**Backup** on the General tab keeps dated copies of everything GearTray sets:
+its own settings (the same JSON as `settings.json`), and in a part called
+"Devices" what the mouse and the headset keep themselves, except the volume. A
+copy is made shortly after a change, and a daily look catches what was changed
+on a device. The last 20 are kept, among them the newest of each of the last ten
+days that have one, in `Data\backups` and, if you choose one, in a second folder. **Put back** shows what a copy would change, and you tick what to
+take: GearTray's settings (it restarts), the mouse, the headset. A device is
+written only where it differs, with the same commands the tabs use, and read
+again afterwards. The mouse's settings only go to the same model, and a button
+action GearTray doesn't know is left out and named. Reading or writing all five
+mouse profiles switches the mouse through them for a moment; the copies made by
+themselves read only the one in use, except the first time, and have the others
+as they were when GearTray last read or changed them.
+
+**Export settings** saves the same into a file you choose, and **Import
+settings** puts one back, for example on a new PC. Import and Put back first
+show the macros and key remaps in the file, since GearTray will type them, and
+refuse a file that isn't GearTray's settings. Whether the lights are off stays
+as it is now. A value that
 can't be used (a colour that isn't one, a number out of range, something
 missing) gets its default or the nearest allowed value, here and at every
-start, and the log says which. Most mouse and
-headset settings are kept in the devices themselves, so they aren't in the
-file.
+start, and the log says which.
 
 With admin rights (the installed GearTray) the settings and the log
 (`settings.json`, `log.txt`) are in `C:\Program Files\GearTray\Data`: you can
@@ -401,6 +441,13 @@ it to get them. GearTray:
   too: Windows keeps that message from programs without them, and GearTray
   doesn't let it through. Any program can change a file in your folders, so
   look at that list, also for a file you exported yourself;
+- writes copies of its backups into the second folder with your normal rights,
+  not its own (`Util/AsUser.cs`): any program can change that folder, and could
+  otherwise send the write somewhere else with a link;
+- only opens `update.bat` through Explorer, with your normal rights, and takes
+  from Microsoft's release list nothing but version numbers and dates. What it
+  installs always goes through Windows' admin prompt: without that, any program
+  that can change the source folder could get admin rights;
 - lets programs without admin rights ask it for two things only: to show its
   window, and to write `status.json` into its own folder (`--status`). Neither
   request carries a path or any data. (Explorer's notice that the taskbar was
@@ -421,9 +468,13 @@ What's left:
   only when you have just asked for one.
 - **The build.** GearTray is built, and installed from, a folder your programs
   can write to, and the exe isn't signed. `build.bat` keeps the exe from being
-  changed between building and installing it, but an install is only as
+  changed between building and installing it, and an update compares the source
+  with GitHub and has Defender scan the exe. That catches a changed file and
+  known malware, not a program that goes after the tools in this folder: the
+  comparison itself (`build.ps1`, `git.bat`, `.mingit\`, the address in
+  `.git\config`) or the .NET SDK in `.dotnet\`. An install is only as
   trustworthy as the PC it's built on.
-- **File dialogs** (Export and Import settings) run with GearTray's admin
+- **File dialogs** (Export and Import settings, the backup folder) run with GearTray's admin
   rights, and so would a program you started from their right-click menu.
 
 Doing away with these would take a separate admin service, with GearTray itself
@@ -504,7 +555,8 @@ whole test run), except `--screenshot` and `--uninstall`.
 --clean-start-test                   offline checks of the clean start: the variables GearTray gets, that it runs with
                                      only those, the logon task and the rights the installer gives
 --install-startup / --uninstall-startup
-                                     install this exe and start it / remove the logon task (admin)
+                                     install this exe and start it / remove the logon task (admin). --install-startup
+                                     update: put the one from before back if the new one doesn't come up
 --start-installed                    start the installed GearTray through its logon task, as the Start menu does (no admin
                                      rights needed)
 --start-for ID                       what the logon task runs, as SYSTEM (see "Running with admin rights"); by hand it
@@ -516,10 +568,15 @@ whole test run), except `--screenshot` and `--uninstall`.
                                      restarts with it; reading needs no admin rights
 --status [json]                      what the running GearTray knows now: devices, batteries, CPU temperature, game mode,
                                      program profile, tablet driver (json: for scripts and agents); no admin rights needed
---export-settings FILE               the running GearTray writes its settings to FILE, as Export settings does (with none
+--sound-test [live]                  offline checks of when sound follows the headset, and this PC's outputs; live: also sets
+                                     each default output to what it is already, to see whether Windows takes that
+--backup-test                        offline checks of the backups on a made-up mouse and headset, in a temp folder
+--update-test [ask]                  offline checks of which .NET is newer; ask: also asks Microsoft now
+--export-settings FILE               the running GearTray writes its settings to FILE, as Export settings does, with the
+                                     mouse's and headset's as last read (with none
                                      running, the installed GearTray's saved settings are copied)
 --import-settings FILE               the running GearTray takes FILE's settings and restarts with them, as Import settings
-                                     does; this waits for the new GearTray
+                                     does, but leaves the mouse and headset alone; this waits for the new GearTray
 --open-test PATH                     open PATH through the desktop's Explorer, as the Open buttons do with admin rights
 --write-icon FILE.ico [PREVIEW.png]  write the app icon (and a sheet of all its sizes) from the logo drawing
 --theme-preview FILE.png             a sample window and menu in the light and the dark look, captured from the screen
@@ -597,7 +654,7 @@ that also stores it.
 GearTray/
 ├── GearTray.ico            the app icon, written from UI/Logo.cs by --write-icon
 ├── Program.cs              entry: tray mode, CLI, single instance
-├── Cli.cs                  command-line mode
+├── Cli.cs                  command-line mode (Cli.Checks.cs: more of its offline checks)
 ├── HistorySample.cs        the made-up history for previews, and the history's tests and measurements
 ├── Hid/                    SetupAPI enumeration, overlapped HID I/O, feature reports
 ├── Devices/                one class per device, the keyboard's LED map, Xbox controllers, the device thread

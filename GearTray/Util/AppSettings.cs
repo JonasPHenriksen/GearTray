@@ -20,7 +20,10 @@ public sealed class AppSettings
     public ControllerSettings Controller { get; set; } = new();
     public TabletSettings Tablet { get; set; } = new();
     public HeadsetScreenSettings HeadsetScreen { get; set; } = new();
+    public HeadsetSoundSettings HeadsetSound { get; set; } = new();
     public HistorySettings History { get; set; } = new();
+    public BackupSettings Backup { get; set; } = new();
+    public UpdateSettings Updates { get; set; } = new();
     public List<ProgramProfile> ProgramProfiles { get; set; } = [];
     public bool LightsOff { get; set; }
     public MouseLightingSettings? MouseLightingBeforeOff { get; set; }
@@ -75,6 +78,21 @@ public sealed class HeadsetScreenSettings
 }
 
 /// <summary>
+/// Sound follows the headset (see HeadsetSound): Windows' default output while the headset is on, and while it's off. An
+/// output is kept by Windows' id for it and by its name, since the id changes with the USB port.
+/// </summary>
+public sealed class HeadsetSoundSettings
+{
+    public bool Follow { get; set; }
+    public string OnId { get; set; } = "";
+    public string OnName { get; set; } = "";
+    public string OffId { get; set; } = "";
+    public string OffName { get; set; } = "";
+    /// <summary>Whether the headset was on when last seen, so turning it on or off while GearTray wasn't running counts too.</summary>
+    public bool? WasOn { get; set; }
+}
+
+/// <summary>
 /// The PC's history (Insights tab): what is recorded and how long it's kept. Never recorded, whatever is ticked: key
 /// presses, mouse or controller input, window titles, which (non-game) programs are used, music, the screen, sound,
 /// serial numbers, network addresses or the weather place.
@@ -112,7 +130,7 @@ public sealed class HistorySettings
     public bool NotifySecurity { get; set; } = true;
     /// <summary>A new program that starts by itself, Windows' own left out.</summary>
     public bool NotifyStartup { get; set; } = true;
-    /// <summary>Game crashes, unexpected shutdowns, hardware, driver and disk errors.</summary>
+    /// <summary>Game crashes, unexpected shutdowns, hardware, driver and disk errors, a disk nearly full or worn out.</summary>
     public bool NotifyProblems { get; set; } = true;
     /// <summary>Busy without a game for long (GPU 10 min, CPU 30 min), uploading for 10 min, memory nearly full.</summary>
     public bool NotifyBusy { get; set; } = true;
@@ -125,6 +143,32 @@ public sealed class HistorySettings
     [Between(0, 3650)] public int KeepDetailDays { get; set; } = 90;
     /// <summary>Delete frame-time files after this many days; 0 = keep them.</summary>
     [Between(0, 365)] public int KeepFrameTimesDays { get; set; } = 14;
+}
+
+/// <summary>The dated copies of all settings (see Backups).</summary>
+public sealed class BackupSettings
+{
+    /// <summary>Make copies by itself.</summary>
+    public bool Automatic { get; set; } = true;
+    /// <summary>A second folder for the copies, or empty.</summary>
+    public string Folder { get; set; } = "";
+    /// <summary>When the second folder last had the newest copy (at first: when it was picked), and whether the user was told that it has been long.</summary>
+    public DateTime? LastCopied { get; set; }
+    public bool Warned { get; set; }
+}
+
+/// <summary>Looking for a newer .NET, which is built into GearTray.exe (see DotnetUpdate).</summary>
+public sealed class UpdateSettings
+{
+    /// <summary>Once a day, read Microsoft's public list of .NET releases.</summary>
+    public bool Check { get; set; } = true;
+    public DateTime? LastChecked { get; set; }
+    /// <summary>The answer: the newest version (empty: never asked), whether it fixes security holes, and when Microsoft's support for this line ends.</summary>
+    public string Newest { get; set; } = "";
+    public bool Security { get; set; }
+    public DateTime? SupportEnds { get; set; }
+    /// <summary>The version the user was last told about, so each is told once.</summary>
+    public string Told { get; set; } = "";
 }
 
 /// <summary>Xbox controller preferences.</summary>

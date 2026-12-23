@@ -12,7 +12,7 @@ namespace GearTray.UI;
 /// keyboard lighting (hardware or software effects, dark when idle / screen off), game mode, key remaps and the
 /// mouse's low-battery light.
 /// </summary>
-public sealed class TrayContext : ApplicationContext
+public sealed partial class TrayContext : ApplicationContext
 {
     // Created first so WinForms installs its SynchronizationContext before we capture it.
     private readonly ContextMenuStrip _menu = new();
@@ -35,6 +35,7 @@ public sealed class TrayContext : ApplicationContext
     private readonly KeyboardHook _hook = new();
     private readonly GameDetector _games;
     private readonly BaseStationScreen _screen;
+    private readonly HeadsetSound _sound;
     private SettingsForm? _form;
     private Icon? _currentIcon;
     /// <summary>The Wacom tablet's pen as the cursor (null in the preview, which must not move the cursor).</summary>
@@ -108,6 +109,11 @@ public sealed class TrayContext : ApplicationContext
         // screen switches, idle time or the program in front, since each of those writes to a device or a file.
         if (!PreviewOnly) Sampler.Sampled += History.OnSample;
         _screen = new BaseStationScreen(Devices, DashboardSnapshot, Sampler);
+        _sound = new HeadsetSound(Devices, _screen, () => Settings.HeadsetSound, on => _ui.Post(_ =>
+        {
+            Settings.HeadsetSound.WasOn = on;
+            SettingsStore.Save(Settings);
+        }, null));
         Devices.DevicesChanged += () => _ui.Post(_ => OnDevicesChanged(), null);
         if (!PreviewOnly)
             Devices.DeviceArrived += d =>
@@ -121,7 +127,7 @@ public sealed class TrayContext : ApplicationContext
         _icon.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowSettings(); };
         // NotifyIcon doesn't remember which balloon it showed (BalloonTipTitle is only what was assigned to it), so the
         // balloon helper keeps track of whether the last one was an alert.
-        _icon.BalloonTipClicked += (_, _) => { if (_alertShown) ShowSettings(null, "insights"); };
+        _icon.BalloonTipClicked += (_, _) => { if (_alertTab is not null) ShowSettings(null, _alertTab); };
         History.AlertRaised += (title, text) => _ui.Post(_ => ShowAlert(title, text), null);
         _menu.Opening += (_, e) => { BuildMenu(); e.Cancel = false; };
         Log.Info("startup: tray icon created");
@@ -132,6 +138,8 @@ public sealed class TrayContext : ApplicationContext
             if (Devices.NeedsRescan) _ = RescanAsync();
             RefreshStatus();
             ShowHeldAlerts();
+            KeepBackup();
+            CheckForUpdate();
         };
         _statusTimer.Start();
         _rescanTimer.Tick += async (_, _) => { _rescanTimer.Stop(); await RescanAsync(); CheckControllers(); };
@@ -190,6 +198,7 @@ public sealed class TrayContext : ApplicationContext
         Step("tablet", ApplyTablet);
         Step("status", RefreshStatus);
         Step("base station screen", ApplyHeadsetScreen);
+        Step("sound output", ApplyHeadsetSound);
         Step("controller light", ReapplyControllerLight);
         Step("history", ApplyHistory);
         Step("held notifications", TakeHeldAlerts);
@@ -211,32 +220,33 @@ public sealed class TrayContext : ApplicationContext
 
     // ---------- notifications ----------
 
-    /// <summary>The last balloon shown was an alert (clicking it opens Insights).</summary>
-    private bool _alertShown;
-    private readonly List<(string Title, string Text)> _heldAlerts = [];
+    /// <summary>The tab a click on the last balloon opens: null when it wasn't an alert.</summary>
+    private string? _alertTab;
+    private readonly List<(string Title, string Text, string Tab)> _heldAlerts = [];
 
     /// <summary>Every balloon goes through here, so the click handler knows whether the one on show is an alert.</summary>
-    private void ShowBalloon(int timeout, string title, string text, ToolTipIcon icon, bool alert = false)
+    private void ShowBalloon(int timeout, string title, string text, ToolTipIcon icon, string? tab = null)
     {
         if (PreviewOnly) return;
-        _alertShown = alert;
+        _alertTab = tab;
         _icon.ShowBalloonTip(timeout, title, text, icon);
     }
 
     /// <summary>
-    /// Something looks wrong (from the history): a notification that opens Insights when clicked. While a game runs it
-    /// waits until the game has ended. Only the title is logged (the text can name programs).
+    /// Something looks wrong (from the history) or is worth doing: a notification that opens a tab when clicked, Insights
+    /// unless it says another. While a game runs it waits until the game has ended. Only the title is logged (the text
+    /// can name programs).
     /// </summary>
-    private void ShowAlert(string title, string text, bool evenInGame = false)
+    private void ShowAlert(string title, string text, bool evenInGame = false, string tab = "insights")
     {
         if (PreviewOnly) return;
         if (!evenInGame && _games?.RunningGame() is not null)
         {
-            _heldAlerts.Add((title, text));
+            _heldAlerts.Add((title, text, tab));
             Log.Info($"Notification held until the game ends: {title}");
             return;
         }
-        ShowBalloon(15_000, title.Length <= 63 ? title : title[..62] + "…", text.Length <= 250 ? text : text[..249] + "…", ToolTipIcon.Warning, alert: true);
+        ShowBalloon(15_000, title.Length <= 63 ? title : title[..62] + "…", text.Length <= 250 ? text : text[..249] + "…", ToolTipIcon.Warning, tab);
         Log.Info($"Notification: {title}");
     }
 
@@ -246,7 +256,7 @@ public sealed class TrayContext : ApplicationContext
         if (_heldAlerts.Count == 0 || _games?.RunningGame() is not null) return;
         var held = _heldAlerts.ToList();
         _heldAlerts.Clear();
-        if (held.Count == 1) ShowAlert(held[0].Title, held[0].Text);
+        if (held.Count == 1) ShowAlert(held[0].Title, held[0].Text, tab: held[0].Tab);
         else ShowAlert($"{held.Count} things happened while you played", string.Join("\n", held.Select(h => h.Title)));
     }
 
@@ -256,7 +266,7 @@ public sealed class TrayContext : ApplicationContext
     private void KeepHeldAlerts()
     {
         if (_heldAlerts.Count == 0) return;
-        try { SafeFile.Write(HeldAlertsFile, System.Text.Json.JsonSerializer.Serialize(_heldAlerts.Select(h => new[] { h.Title, h.Text }))); }
+        try { SafeFile.Write(HeldAlertsFile, System.Text.Json.JsonSerializer.Serialize(_heldAlerts.Select(h => new[] { h.Title, h.Text, h.Tab }))); }
         catch (Exception ex) { Log.Warn("Notifications not shown yet couldn't be kept: " + ex.Message); }
     }
 
@@ -266,7 +276,7 @@ public sealed class TrayContext : ApplicationContext
         if (!File.Exists(HeldAlertsFile)) return;
         var kept = System.Text.Json.JsonSerializer.Deserialize<List<string[]>>(File.ReadAllText(HeldAlertsFile)) ?? [];
         File.Delete(HeldAlertsFile);
-        _heldAlerts.AddRange(kept.Where(k => k is [not null, not null]).Select(k => (k[0], k[1])));
+        _heldAlerts.AddRange(kept.Where(k => k is [not null, not null, ..]).Select(k => (k[0], k[1], k is [_, _, "general"] ? "general" : "insights")));
     }
 
     /// <summary>The Insights tab's test button: shows one now, even in a game.</summary>
@@ -387,6 +397,15 @@ public sealed class TrayContext : ApplicationContext
             if (s.WasShowing) { s.WasShowing = false; SettingsStore.Save(Settings); }
         }
     }
+
+    /// <summary>Start or stop switching Windows' sound output with the headset, per the setting.</summary>
+    public void ApplyHeadsetSound()
+    {
+        if (!PreviewOnly) _sound.Apply();
+    }
+
+    /// <summary>Why the last switch of the sound output didn't work, or null.</summary>
+    public string? SoundProblem => _sound.Problem;
 
     /// <summary>Called on the screen's timer thread five times a second.</summary>
     private DashboardData DashboardSnapshot()
@@ -864,7 +883,7 @@ public sealed class TrayContext : ApplicationContext
             {
                 if (target is int t)
                 {
-                    _mouseProfileBefore ??= mouse.GetProfile();
+                    _mouseProfileBefore ??= _mouseHome ?? mouse.GetProfile();
                     mouse.SwitchProfile(t);
                 }
                 else if (_mouseProfileBefore is int back)
@@ -932,6 +951,7 @@ public sealed class TrayContext : ApplicationContext
             CheckLowBattery();
             UpdateMouseBatteryLight();
             if (_mouseProfileWaits && mb is not null && !PreviewOnly) _ = SwitchMouseProfileAsync();
+            if (_mouseHome is not null && mb is not null) BringMouseHome();
         }
         catch (Exception ex) { Log.Error("Status refresh", ex); }
         finally { _refreshing = false; }
@@ -1265,6 +1285,7 @@ public sealed class TrayContext : ApplicationContext
         if (PreviewOnly) return; // the settings file belongs to the installed GearTray
         _saveTimer.Stop();        // this writes everything, including a change still waiting
         SettingsStore.Save(Settings);
+        BackupSoon();
         UpdateIcon();
     }
 
@@ -1298,7 +1319,7 @@ public sealed class TrayContext : ApplicationContext
                 try
                 {
                     SaveSettingsIfPending();
-                    SettingsStore.Export(Settings, path);
+                    SafeFile.Write(path, Backups.Compose(Settings, KnownDevices), durable: true, shared: true);
                     Log.Info($"Settings exported to {path} (from the command line)");
                     return DeviceChangeWindow.Done;
                 }
@@ -1321,6 +1342,8 @@ public sealed class TrayContext : ApplicationContext
                     return DeviceChangeWindow.NotSettings;
                 }
                 Log.Info($"Settings to import from {path} (from the command line)");
+                // A file from before the backups says nothing about the second folder; one with that part may say "none".
+                if (!Backups.KnowsFolder(path)) imported.Backup.Folder = Settings.Backup.Folder;
                 RestartWithSettings(imported);
                 return DeviceChangeWindow.Done;
             case DeviceChangeWindow.CommandWriteStatus:
@@ -1392,6 +1415,11 @@ public sealed class TrayContext : ApplicationContext
     {
         if (PreviewOnly) return;
         Log.Info("Settings imported: GearTray restarts to use them");
+        // GearTray's own notes are about now, not about when the file was made.
+        imported.Backup.LastCopied = DateTime.Now;
+        imported.Backup.Warned = false;
+        imported.HeadsetSound.WasOn = Settings.HeadsetSound.WasOn;
+        (imported.Updates.LastChecked, imported.Updates.Told) = (null, Settings.Updates.Told);
         _importOnExit = imported;
         _ui.Post(_ => ExitThread(), null); // after the click that asked: exiting closes the window that button is on
     }
@@ -1516,6 +1544,7 @@ public sealed class TrayContext : ApplicationContext
         }
         _effects.Dispose();
         if (!PreviewOnly) RestoreProfileDevices();
+        _sound.Dispose();
         if (_screen.Running && !PreviewOnly)
         {
             _screen.Stop();                                   // hand the base station screen back…
@@ -1534,7 +1563,8 @@ public sealed class TrayContext : ApplicationContext
         Devices.Dispose();
         if (_importOnExit is { } imported)
         {
-            SettingsStore.Save(imported); // last: nothing above may write the old settings over it
+            SettingsStore.Save(imported); // last: nothing above may write the old settings over it …
+            SettingsStore.Close();        // … nor anything still on its way back to this thread
             Program.StartAgainAfterExit();
         }
         Log.Info("GearTray exited");

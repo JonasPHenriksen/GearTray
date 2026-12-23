@@ -99,14 +99,19 @@ Several commands can run in one go, separated by `;;`.
   blocks every later request to the app until the dialog closes. Use the
   commands above.
 - Most mouse and headset settings (DPI, EQ and so on) live in the devices, not
-  in `settings.json`. The device commands (`--mouse`, `--headset`,
+  in `settings.json`; the backups in `Data\backups` have them as last read. The
+  device commands (`--mouse`, `--headset`,
   `--kb-light` and the rest) read and change them directly, beside the running
   GearTray, which shows a change after Reload or when its window opens again.
   Ask the person before changing a device.
 
 ## Install (a person approves)
 
-Run `build.bat` and answer yes to installing, or run
+`update.bat` is the person's way: it compares the source with GitHub, builds,
+checks, scans and installs, and puts the old exe back if the new one doesn't come
+up. It asks when the source isn't what's on GitHub, which it isn't while a change
+hasn't been pushed. For a build in progress, run `build.bat` and answer yes to
+installing, or run
 `publish\GearTray.exe --install-startup` as administrator. It replaces the
 running GearTray and starts the new one; `--status` then shows its version. The
 installed GearTray keeps its settings and log in

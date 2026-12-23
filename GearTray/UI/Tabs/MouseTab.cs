@@ -216,6 +216,7 @@ internal sealed class MouseTab : SettingsTab
         if (await Run("Restoring the default buttons…", m.RestoreDefaultButtons))
         {
             await Load();
+            Tray.DeviceChanged();
             Status("Buttons are back to their defaults.");
         }
     }
@@ -279,6 +280,7 @@ internal sealed class MouseTab : SettingsTab
             if (lightsOn) Tray.ApplyKeyboardLook(persist: true);
             Tray.RefreshSoon();
             await Load();
+            Tray.DeviceChanged();
             Status("Saved to the mouse.");
         }
     }

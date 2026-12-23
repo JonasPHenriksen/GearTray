@@ -393,7 +393,10 @@ internal static class HistorySample
             GameSeconds(g0.AddSeconds(40), 30, 0); // smooth again
             Console.WriteLine("  " + written.LastOrDefault().Text);
             Check(written.Count == 1 && written[0].Text.StartsWith("Test game stuttered: 10 frames over 50 ms in 20 s"), "a stutter burst is one event with its hitch count");
-            Check(written.Count == 1 && written[0].Text.Contains("the game itself") && !written[0].Text.Contains($"{me} "), "the game's own share is apart from the others");
+            // The installed GearTray has the same name and may be doing something too: a small share of its own is fine.
+            double Share(string before) => System.Text.RegularExpressions.Regex.Match(written.FirstOrDefault().Text ?? "", System.Text.RegularExpressions.Regex.Escape(before) + @" ([\d.]+)%") is { Success: true } m
+                ? double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : 0;
+            Check(written.Count == 1 && Share("the game itself") > 3 && Share(me) < Share("the game itself") / 2, $"the game's own share is apart from the others ({Share("the game itself")}%, others of its name {Share(me)}%)");
 
             // 2 hitches in 10 s isn't stutter.
             written.Clear();
@@ -506,6 +509,20 @@ internal static class HistorySample
         Check(StartupPrograms.IsNotable(new("driver", "vgk", @"\SystemRoot\System32\drivers\vgk.sys")), "a new kernel driver (anti-cheat, say): notified");
         Check(!StartupPrograms.IsNotable(new("driver", "usbxhci2", @"\SystemRoot\System32\DriverStore\FileRepository\x.inf_amd64_0123456789abcdef\x.sys")),
             "a device's driver from the driver store: no notification");
+
+        // Disks: nearly full, worn out, failing; each warned about once for as long as it lasts.
+        DiskInfo Disk(double free, double size, int? wear = 3, int? spare = 100, int critical = 0) => new("Disk 0", "Some SSD", size, free, "C:", 40, wear, spare, 0, 1000, 5)
+            { Volumes = [new("C:", free, size)], SpareLimitPct = 10, Critical = critical };
+        string[] Keys(DiskInfo d, params string[] known) => [.. DiskHealth.Warnings([d], known).Select(w => w.Title)];
+        Check(Keys(Disk(1382, 1862)).Length == 0 && Keys(Disk(60, 1862)).Length == 0 && Keys(Disk(40, 250)).Length == 0, "room enough, or more than 10% free: no disk warning");
+        Check(Keys(Disk(40, 1862)) is ["C: is nearly full"] && Keys(Disk(20, 250)) is ["C: is nearly full"] && Keys(Disk(0.2, 0.5)).Length == 0, "less than 50 GB and 10% free: warned, but not a tiny partition");
+        Check(Keys(Disk(55, 1862), "space C:").Length == 1 && Keys(Disk(55, 1862)).Length == 0 && Keys(Disk(61, 1862), "space C:").Length == 0, "warned before: it's over at 60 GB, not back and forth at 50");
+        Check(Keys(Disk(1000, 1862, wear: 90)) is ["A disk is nearly worn out"] && Keys(Disk(1000, 1862, wear: 89)).Length == 0 && Keys(Disk(1000, 1862, wear: null, spare: null)).Length == 0, "90% of its rated writing used: warned");
+        Check(Keys(Disk(1000, 1862, spare: 9)) is ["A disk is failing"] && Keys(Disk(1000, 1862, critical: 8)) is ["A disk is failing"] && Keys(Disk(1000, 1862, critical: 2)).Length == 0,
+            "short of spare or a warning from the disk itself: warned; its heat bit alone isn't");
+        string[] marks = ["space C:", "space E:", "wear Some SSD C:", "failing USB disk E:"];
+        Check(DiskHealth.Lasting(DiskHealth.Warnings([Disk(40, 1862)], []), [Disk(40, 1862)], marks).SequenceEqual(["space C:", "space E:", "failing USB disk E:"]),
+            "what lasts and what isn't connected now stays noted, what is over doesn't");
 
         // Paths that only look like Windows' own, and folders in Windows that any program can write to.
         string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);

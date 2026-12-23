@@ -38,6 +38,8 @@ public sealed class HeadsetState
     public bool WirelessRange { get; set; }      // false = speed, true = range
     public int BluetoothMode { get; set; }       // 1 off, 2 pairing, 4 linked
     public int BluetoothStatus { get; set; }     // 1 ready, 2 lost, 4 busy, 8 error
+    /// <summary>Every part was read (ReadState). False: some of the values above are only what a new object has.</summary>
+    public bool Complete { get; set; }
 
     public HeadsetState Clone()
     {
@@ -53,7 +55,7 @@ public sealed class HeadsetState
 /// interface 4, collection 1 (usage page 0xFFC0). Queries are echoed back (06 xx …). Writes are followed by 06 09 to save
 /// in the base station. The base station's 128×64 screen is drawn with 1024-byte feature reports (06 93).
 /// </summary>
-public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
+public sealed class ArctisNovaProWireless : GearDevice, IHasBattery, IHeadsetStore
 {
     public static readonly int[] AutoOffMinutes = [0, 1, 5, 10, 15, 30, 60];
     public static readonly int[] DimMinutes = [0, 1, 5, 10, 15, 30, 60];
@@ -121,14 +123,15 @@ public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
 
     /// <summary>
     /// For the base-station screen: is the headset on, the dial's volume, the headset's battery and the spare battery
-    /// charging in the base station (two queries; the spare comes with the status).
+    /// charging in the base station (two queries; the spare comes with the status). Online is null when the base station
+    /// didn't say.
     /// </summary>
-    public (bool Online, int? Volume, BatteryInfo? Battery, int? Spare) ReadLive()
+    public (bool? Online, int? Volume, BatteryInfo? Battery, int? Spare) ReadLive()
     {
         var s = Query(0xB0);
         var status = s is null ? null : ParseStatus(s);
-        bool online = status is { HeadsetOnline: true };
-        var battery = online && status!.BatteryPercent is int p ? new BatteryInfo(p, status.Charging) : null;
+        bool? online = status?.HeadsetOnline;
+        var battery = online == true && status!.BatteryPercent is int p ? new BatteryInfo(p, status.Charging) : null;
         var a = Query(0x20);
         int? volume = a is null ? null : (int)Math.Round((56 - Math.Min(a[3], (byte)56)) * 100 / 56.0);
         return (online, volume, battery, status?.SpareBatteryPercent);
@@ -164,6 +167,7 @@ public sealed class ArctisNovaProWireless : GearDevice, IHasBattery
             h.OledBrightness = d[3];
             h.HomeScreenSimple = d[5] == 1;
         }
+        h.Complete = a is not null && d is not null;
         return h;
     }
 
