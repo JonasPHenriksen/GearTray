@@ -105,6 +105,7 @@ public sealed partial class TrayContext : ApplicationContext
         Sampler = new PcSampler(() => _games?.RunningGame(), SamplerNeedsNow);
         History = new History(HistoryDirectoryOverride ?? History.DefaultDirectory, () => Settings.History, () => Devices.Devices,
             path => GameDetector.IsGamePath(path, Settings.KeyboardFeatures.ExtraGames, Settings.KeyboardFeatures.IgnoredApps));
+        StartPc();
         // Preview mode (--screenshot): no history is recorded, and nothing reacts to devices arriving, the power state,
         // screen switches, idle time or the program in front, since each of those writes to a device or a file.
         if (!PreviewOnly) Sampler.Sampled += History.OnSample;
@@ -128,7 +129,7 @@ public sealed partial class TrayContext : ApplicationContext
         // NotifyIcon doesn't remember which balloon it showed (BalloonTipTitle is only what was assigned to it), so the
         // balloon helper keeps track of whether the last one was an alert.
         _icon.BalloonTipClicked += (_, _) => { if (_alertTab is not null) ShowSettings(null, _alertTab); };
-        History.AlertRaised += (title, text) => _ui.Post(_ => ShowAlert(title, text), null);
+        History.AlertRaised += (title, text, target) => _ui.Post(_ => ShowAlert(title, text, tab: target), null);
         _menu.Opening += (_, e) => { BuildMenu(); e.Cancel = false; };
         Log.Info("startup: tray icon created");
 
@@ -140,6 +141,7 @@ public sealed partial class TrayContext : ApplicationContext
             ShowHeldAlerts();
             KeepBackup();
             CheckForUpdate();
+            if (Pc.Trying) Task.Run(Pc.EndStuckTrial);
         };
         _statusTimer.Start();
         _rescanTimer.Tick += async (_, _) => { _rescanTimer.Stop(); await RescanAsync(); CheckControllers(); };
@@ -220,7 +222,7 @@ public sealed partial class TrayContext : ApplicationContext
 
     // ---------- notifications ----------
 
-    /// <summary>The tab a click on the last balloon opens: null when it wasn't an alert.</summary>
+    /// <summary>The tab a click on the last balloon opens ("general"), or a block in it ("pc.startup"): null when it wasn't an alert.</summary>
     private string? _alertTab;
     private readonly List<(string Title, string Text, string Tab)> _heldAlerts = [];
 
@@ -276,7 +278,7 @@ public sealed partial class TrayContext : ApplicationContext
         if (!File.Exists(HeldAlertsFile)) return;
         var kept = System.Text.Json.JsonSerializer.Deserialize<List<string[]>>(File.ReadAllText(HeldAlertsFile)) ?? [];
         File.Delete(HeldAlertsFile);
-        _heldAlerts.AddRange(kept.Where(k => k is [not null, not null, ..]).Select(k => (k[0], k[1], k is [_, _, "general"] ? "general" : "insights")));
+        _heldAlerts.AddRange(kept.Where(k => k is [not null, not null, ..]).Select(k => (k[0], k[1], k is [_, _, { } tab, ..] && System.Text.RegularExpressions.Regex.IsMatch(tab, @"^[a-z]+(\.[a-z]+)?$") ? tab : "insights")));
     }
 
     /// <summary>The Insights tab's test button: shows one now, even in a game.</summary>
@@ -300,7 +302,7 @@ public sealed partial class TrayContext : ApplicationContext
         var h = Settings.History;
         bool screenStats = _screen.Running && Settings.HeadsetScreen.ShowPcStats && gameRunning;
         bool history = h.Enabled && (h.Performance || h.BusyPrograms || (gameRunning && (h.Sessions || h.FrameTimes)));
-        return new SamplerNeeds(Stats: screenStats || history, Fps: gameRunning && (screenStats || history));
+        return new SamplerNeeds(Stats: screenStats || history || _hardwareShown, Fps: gameRunning && (screenStats || history));
     }
 
     private void RecordDevices()
@@ -342,6 +344,7 @@ public sealed partial class TrayContext : ApplicationContext
     /// <summary>The Ambient effect follows one screen: once screens came or went it's started again, to find its own or else the main one.</summary>
     private void FollowScreens()
     {
+        if (!PreviewOnly) PcScreensChanged();
         if (_effects.Running && !KeyboardShouldBeDark && EffectiveKeyboard.Effect == KeyboardEffect.Ambient) ApplyKeyboardLook(persist: false);
     }
 
@@ -1531,6 +1534,7 @@ public sealed partial class TrayContext : ApplicationContext
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         Displays.Switched -= OnScreenSwitched;
+        StopPc();
         _pen?.Dispose(); // lets go of anything the pen holds down, before the tablet closes
         _keepScreen?.Finish();
         _statusTimer.Dispose();

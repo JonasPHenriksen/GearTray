@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.28.0 (2026-12-23)
+
+- **PC tab: Windows' own settings.** Each screen's refresh rate and HDR, mouse
+  acceleration and pointer speed, the power plan and when the screens turn off
+  and the PC sleeps, the programs that start with Windows, Windows' Game Mode and
+  background recording. A change counts at once, only when you click, and "Put
+  back" brings back exactly what was there before GearTray changed it. The
+  hardware (the graphics card's power and limits, fan, clocks, temperatures) is
+  only shown.
+- **Refresh rates that last.** A new rate goes back by itself after 15 seconds
+  unless you keep it. The rate you choose for a screen also stays when the screen
+  keys switch screens: Windows remembers one for each combination, so it could
+  come up on another.
+- **Insights: what stands out.** At the top, only what is worth doing something
+  about, with a button to the setting: a screen below its refresh rate, a new
+  program that starts with Windows, a disk warning, heat, and stutter while
+  background recording is on.
+- **Insights: before and after a change.** A game's frame rate, 1% low, GPU
+  temperature and power before and after a change on the PC tab or a new graphics
+  driver, once there are enough sessions on both sides.
+- **Notifications** about a new program that starts with Windows open its switch
+  on the PC tab.
+- **Command line.** `--pc` lists those settings; `--pc-test` is new, and
+  `--self-test` runs it.
+
 ## 0.27.0 (2026-12-23)
 
 - **Backups, with the mouse and headset in them.** What the devices keep

@@ -97,6 +97,7 @@ internal static class HistorySample
         var events = new List<(DateTime, string, string)>
         {
             (now.AddDays(-12).AddHours(-3), "update", "Installed: 2026-11 Cumulative Update for Windows 11 Version 25H2 for x64-based Systems"),
+            (now.AddDays(-20).AddHours(-5), "setting", "Power plan: Balanced → High performance"),
             (now.AddDays(-9).AddHours(-5), "change", "GPU driver: 591.44 → 592.10"),
             (now.AddDays(-6).AddHours(-2), "shutdown", "Unexpected restart or power loss (Windows wasn't shut down cleanly: a crash, freeze or power cut)"),
             (now.AddDays(-4).AddHours(-6), "hardware", "Corrected hardware error: Component: PCI Express Root Port; Error Source: Advanced Error Reporting (PCI Express)"),

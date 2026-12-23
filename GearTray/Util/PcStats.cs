@@ -242,6 +242,20 @@ public static unsafe class PcStats
             Text("nvmlDeviceGetVbiosVersion", true), Number("nvmlDeviceGetCurrPcieLinkWidth"), Number("nvmlDeviceGetMaxPcieLinkWidth"));
     }
 
+    /// <summary>The graphics card's power limit now, as it comes, and the lowest and highest it can be set to, in W; null when it doesn't say. Only read.</summary>
+    public static (double Now, double Default, double Min, double Max)? GpuPowerLimits()
+    {
+        lock (NvmlGate)
+        {
+            if (!Nvml()) return null;
+            uint now, normal, min, max;
+            if (!NativeLibrary.TryGetExport(_nvml, "nvmlDeviceGetPowerManagementLimit", out var a) || ((delegate* unmanaged[Cdecl]<IntPtr, uint*, int>)a)(_gpu, &now) != 0
+                || !NativeLibrary.TryGetExport(_nvml, "nvmlDeviceGetPowerManagementDefaultLimit", out var b) || ((delegate* unmanaged[Cdecl]<IntPtr, uint*, int>)b)(_gpu, &normal) != 0
+                || !NativeLibrary.TryGetExport(_nvml, "nvmlDeviceGetPowerManagementLimitConstraints", out var c) || ((delegate* unmanaged[Cdecl]<IntPtr, uint*, uint*, int>)c)(_gpu, &min, &max) != 0) return null;
+            return new[] { now, normal, min, max }.All(v => GpuSane.PowerW(v / 1000.0)) ? (now / 1000.0, normal / 1000.0, min / 1000.0, max / 1000.0) : null;
+        }
+    }
+
     /// <summary>Diagnostics (--recovery-test): let go of NVML as after a driver update.</summary>
     public static void SimulateGpuLoss() { lock (NvmlGate) ResetNvml("test"); }
 

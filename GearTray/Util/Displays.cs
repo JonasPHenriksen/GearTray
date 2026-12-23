@@ -129,6 +129,152 @@ public static unsafe class Displays
         return list.OrderBy(m => m.Adapter.High).ThenBy(m => m.Adapter.Low).ThenBy(m => m.TargetId).ToList();
     }
 
+    // ---------- refresh rate, HDR and graphics scheduling (the PC tab) ----------
+
+    /// <summary>A screen in use.</summary>
+    /// <param name="Key">The same for this screen on this output across restarts.</param>
+    /// <param name="Device">Windows' name for the desktop on it (\\.\DISPLAY1), which can change.</param>
+    /// <param name="Rates">The refresh rates it offers at its resolution, highest first.</param>
+    /// <param name="Hdr">Null: it has none.</param>
+    public sealed record ScreenInfo(string Name, string Key, string Device, int Width, int Height, int Hz, IReadOnlyList<int> Rates, bool Main, bool? Hdr, LUID Adapter = default, uint TargetId = 0);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SourceName
+    {
+        public int Type;
+        public uint Size;
+        public LUID Adapter;
+        public uint Id;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
+    }
+    [DllImport("user32.dll")] private static extern int DisplayConfigGetDeviceInfo(ref SourceName info);
+
+    /// <summary>
+    /// Type 15 (Windows 11 24H2 and later, 36 bytes) or the older 9 (the first 32). Bits of Value in 15: 4 HDR is
+    /// possible, 5 it's switched on; in 9: 0 possible, 1 on.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ColorInfo { public int Type; public uint Size; public LUID Adapter; public uint Id, Value; public int Encoding; public uint Bits; public int Mode; }
+    [DllImport("user32.dll")] private static extern int DisplayConfigGetDeviceInfo(ref ColorInfo info);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ColorState { public int Type; public uint Size; public LUID Adapter; public uint Id, On; }
+    [DllImport("user32.dll")] private static extern int DisplayConfigSetDeviceInfo(ref ColorState state);
+
+    private static bool? ReadHdr(LUID adapter, uint target, out bool older)
+    {
+        older = false;
+        var info = new ColorInfo { Type = 15, Size = 36, Adapter = adapter, Id = target };
+        if (DisplayConfigGetDeviceInfo(ref info) == 0) return (info.Value & 0x10) != 0 ? (info.Value & 0x20) != 0 : null;
+        older = true;
+        info = new ColorInfo { Type = 9, Size = 32, Adapter = adapter, Id = target };
+        return DisplayConfigGetDeviceInfo(ref info) == 0 && (info.Value & 1) != 0 ? (info.Value & 2) != 0 : null;
+    }
+
+    public static void SetHdr(ScreenInfo screen, bool on)
+    {
+        if (ReadHdr(screen.Adapter, screen.TargetId, out bool older) is null) throw new InvalidOperationException("the screen has no HDR");
+        var state = new ColorState { Type = older ? 10 : 16, Size = (uint)sizeof(ColorState), Adapter = screen.Adapter, Id = screen.TargetId, On = on ? 1u : 0 };
+        int err = DisplayConfigSetDeviceInfo(ref state);
+        if (err != 0) throw new System.ComponentModel.Win32Exception(err);
+        for (int i = 0; i < 20 && ReadHdr(screen.Adapter, screen.TargetId, out _) != on; i++) Thread.Sleep(100); // it takes a moment
+    }
+
+    /// <summary>DEVMODEW, only what's used here.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 220)]
+    private struct Mode
+    {
+        [FieldOffset(68)] public ushort Size;
+        [FieldOffset(72)] public uint Fields;
+        [FieldOffset(168)] public uint Bits;
+        [FieldOffset(172)] public uint Width;
+        [FieldOffset(176)] public uint Height;
+        [FieldOffset(180)] public uint Flags;
+        [FieldOffset(184)] public uint Hz;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool EnumDisplaySettingsExW(string device, int index, Mode* mode, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int ChangeDisplaySettingsExW(string device, Mode* mode, IntPtr window, uint flags, IntPtr param);
+    private const int ENUM_CURRENT_SETTINGS = -1;
+    private const uint DM_PELSWIDTH = 0x80000, DM_PELSHEIGHT = 0x100000, DM_DISPLAYFREQUENCY = 0x400000, DM_INTERLACED = 2;
+    private const uint CDS_UPDATEREGISTRY = 1, CDS_TEST = 2;
+
+    private static Mode? Current(string device)
+    {
+        var mode = new Mode { Size = (ushort)sizeof(Mode) };
+        return EnumDisplaySettingsExW(device, ENUM_CURRENT_SETTINGS, &mode, 0) ? mode : null;
+    }
+
+    /// <summary>The screens showing the desktop, left to right.</summary>
+    public static List<ScreenInfo> Screens()
+    {
+        var (paths, modes) = Query(QDC_ONLY_ACTIVE_PATHS);
+        var list = new List<(int X, int Y, ScreenInfo Info)>();
+        foreach (var p in paths)
+        {
+            var source = new SourceName { Type = 1, Size = (uint)Marshal.SizeOf<SourceName>(), Adapter = p.Source.Adapter, Id = p.Source.Id };
+            if (DisplayConfigGetDeviceInfo(ref source) != 0 || Current(source.Device) is not { } now) continue;
+            var rates = new SortedSet<int>();
+            var mode = new Mode { Size = (ushort)sizeof(Mode) };
+            for (int i = 0; EnumDisplaySettingsExW(source.Device, i, &mode, 0); i++)
+                if (mode.Width == now.Width && mode.Height == now.Height && mode.Bits == now.Bits && (mode.Flags & DM_INTERLACED) == 0 && mode.Hz > 1) rates.Add((int)mode.Hz);
+            var (offered, hz) = Rates(rates, (int)now.Hz);
+            var (name, id) = NameOf(p.Target.Adapter, p.Target.Id);
+            var rect = SourceRect(p, modes) ?? default;
+            list.Add((rect.X, rect.Y, new ScreenInfo(name, id.Length > 0 ? id : name, source.Device, (int)now.Width, (int)now.Height, hz, offered,
+                rect.X == 0 && rect.Y == 0, ReadHdr(p.Target.Adapter, p.Target.Id, out _), p.Target.Adapter, p.Target.Id)));
+        }
+        return [.. list.OrderBy(s => s.X).ThenBy(s => s.Y).Select(s => s.Info)];
+    }
+
+    /// <summary>
+    /// The rates to offer, highest first, and the one it has. Windows lists a rate like 59.95 Hz twice, as 59 and 60, and
+    /// calls it either: it's 60 here, once.
+    /// </summary>
+    internal static (List<int> Offered, int Now) Rates(IEnumerable<int> listed, int now)
+    {
+        var all = new SortedSet<int>(listed) { now };
+        return ([.. all.Where(r => !all.Contains(r + 1)).Reverse()], all.Contains(now + 1) ? now + 1 : now);
+    }
+
+    public static ScreenInfo? Find(string key) => Screens().FirstOrDefault(s => s.Key == key);
+
+    /// <summary>
+    /// Sets the refresh rate at the present resolution. Not saved, Windows goes back to the old one by itself at the next
+    /// change or sign-in, so a rate the screen can't show doesn't outlast a restart.
+    /// </summary>
+    public static void SetRate(string device, int hz, bool save)
+    {
+        var mode = Current(device) ?? throw new InvalidOperationException("the screen isn't on now");
+        mode.Hz = (uint)hz;
+        mode.Fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        int result = ChangeDisplaySettingsExW(device, &mode, IntPtr.Zero, CDS_TEST, IntPtr.Zero);
+        if (result == 0) result = ChangeDisplaySettingsExW(device, &mode, IntPtr.Zero, save ? CDS_UPDATEREGISTRY : 0, IntPtr.Zero);
+        if (result != 0) throw new InvalidOperationException($"Windows says the screen can't do {hz} Hz now ({result})");
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct OpenAdapter { public LUID Adapter; public uint Handle; }
+    [StructLayout(LayoutKind.Sequential)] private struct QueryAdapter { public uint Handle; public int Type; public void* Data; public uint Size; }
+    [DllImport("gdi32.dll")] private static extern int D3DKMTOpenAdapterFromLuid(OpenAdapter* open);
+    [DllImport("gdi32.dll")] private static extern int D3DKMTQueryAdapterInfo(QueryAdapter* query);
+    [DllImport("gdi32.dll")] private static extern int D3DKMTCloseAdapter(uint* handle);
+
+    /// <summary>
+    /// Hardware-accelerated GPU scheduling on the main screen's graphics card, as its driver runs with it now. Null: the
+    /// card has none, or Windows doesn't say.
+    /// </summary>
+    public static bool? GpuScheduling()
+    {
+        if (Screens().OrderByDescending(s => s.Main).FirstOrDefault() is not { } screen) return null;
+        var open = new OpenAdapter { Adapter = screen.Adapter };
+        if (D3DKMTOpenAdapterFromLuid(&open) != 0) return null;
+        try
+        {
+            uint caps = 0; // D3DKMT_WDDM_2_7_CAPS: bit 0 supported, bit 1 on
+            var query = new QueryAdapter { Handle = open.Handle, Type = 70 /* KMTQAITYPE_WDDM_2_7_CAPS */, Data = &caps, Size = sizeof(uint) };
+            return D3DKMTQueryAdapterInfo(&query) == 0 && (caps & 1) != 0 ? (caps & 2) != 0 : null;
+        }
+        finally { D3DKMTCloseAdapter(&open.Handle); }
+    }
+
     // ---------- what's remembered: numbering left to right, and the whole layout ----------
 
     /// <summary>
@@ -273,9 +419,16 @@ public static unsafe class Displays
         if (absent.Count > 0) Log.Info($"Screen keys: screen {string.Join(" and ", absent)} isn't connected");
         if (want.Count == 0) return false;
         var before = slots.OfType<Monitor>().Where(m => m.Active).ToList();
+        Switching?.Invoke();
         try { return ShowSet(want); }
-        finally { AskIfAllChanged(before); } // also when it failed with an error: something may have changed all the same
+        finally { SwitchDone?.Invoke(); AskIfAllChanged(before); } // also when it failed with an error: something may have changed all the same
     }
+
+    /// <summary>
+    /// Raised (on the switching thread) before GearTray turns screens on or off, and once they are: to keep each screen's
+    /// refresh rate. The handlers don't throw.
+    /// </summary>
+    public static event Action? Switching, SwitchDone;
 
     /// <summary>
     /// Raises Switched by what is really showing now, not by whether the switch counted as a success: a switch that
@@ -307,8 +460,9 @@ public static unsafe class Displays
         if (monitors.Count < 2) return null;
         int current = monitors.FindIndex(m => m.Active);
         var next = monitors[(current + 1) % monitors.Count];
+        Switching?.Invoke();
         try { return Show(next) ? next.Name : null; }
-        finally { AskIfAllChanged(monitors.Where(m => m.Active).ToList()); }
+        finally { SwitchDone?.Invoke(); AskIfAllChanged(monitors.Where(m => m.Active).ToList()); }
     }
 
     /// <summary>
@@ -318,14 +472,21 @@ public static unsafe class Displays
     public static bool Restore(IReadOnlyList<Monitor> before)
     {
         string why = "failed";
-        try { if (ShowSet(before)) return true; }
+        try { if (ShowSet(before)) { SwitchDone?.Invoke(); return true; } }
         catch (InvalidOperationException ex) { why = $"failed ({ex.Message})"; }
         Log.Warn($"Screen switch: going back to {Describe(before)} {why}, turning every screen on instead");
-        return ShowAll();
+        return ShowAll(fallback: true);
     }
 
     /// <summary>Shows the desktop on every connected monitor, as last set up in Windows for all of them.</summary>
-    public static bool ShowAll() => ShowSet(List());
+    /// <param name="fallback">Part of another switch, which has said that it starts.</param>
+    public static bool ShowAll(bool fallback = false)
+    {
+        if (!fallback) Switching?.Invoke();
+        bool ok = ShowSet(List());
+        SwitchDone?.Invoke();
+        return ok;
+    }
 
     /// <summary>Turns every other monitor off and shows the desktop on this one only.</summary>
     public static bool Show(Monitor monitor) => ShowSet([monitor]);

@@ -21,7 +21,7 @@ internal sealed class InsightsTab : SettingsTab
     private readonly CheckBox _net = Check("Network speed");
     private readonly CheckBox _sessionsOn = Check("Game sessions");
     private readonly CheckBox _batteriesOn = Check("Battery levels (when they change)");
-    private readonly CheckBox _eventsOn = Check("Devices connecting, sleep and wake, displays on and off");
+    private readonly CheckBox _eventsOn = Check("Devices connecting, sleep and wake, displays on and off, changes on the PC tab");
     private readonly CheckBox _hardwareOn = Check("Hardware list and disk health (once a day)");
     private readonly CheckBox _windowsOn = Check("Problems Windows reports: crashes, shutdowns, hardware and driver errors, Defender alerts (hourly)");
     private readonly CheckBox _framesOn = Check("Every frame's time in games, for finding stutter (about 4 MB per hour of play at 240 FPS)");
@@ -42,6 +42,17 @@ internal sealed class InsightsTab : SettingsTab
     private readonly NumericUpDown _keepFrames = new() { Minimum = 0, Maximum = 365, Width = 60 };
     private readonly Label _usage = new() { AutoSize = true, MaximumSize = new Size(580, 0), Margin = new Padding(3, 4, 3, 4) };
 
+    private sealed class FindingRow
+    {
+        public readonly Label Text = new() { AutoSize = true, MaximumSize = new Size(430, 0), Margin = new Padding(3, 10, 6, 3) };
+        public readonly Button Go = Ui.Button("", (_, _) => { });
+        public Control Line = null!;
+        public string? Target;
+    }
+    private readonly FindingRow[] _findings = [.. Enumerable.Range(0, 8).Select(_ => new FindingRow())];
+    private readonly Label _nothing;
+    private readonly TextTable _compare = new();
+
     private DateTime _loadedAt;
     private bool _loading;
     private Snapshot? _data;
@@ -51,6 +62,14 @@ internal sealed class InsightsTab : SettingsTab
     public InsightsTab(SettingsForm form, TrayContext tray) : base(form, tray, "insights", "Insights")
     {
         Info.Text = "What this PC has been doing, from GearTray's own history. Everything stays on this PC.";
+
+        var standsOut = AddSection("standsout", "What stands out");
+        foreach (var row in _findings)
+        {
+            row.Line = standsOut.Span(Section.Line(row.Text, row.Go));
+            row.Go.Click += (_, _) => { if (row.Target is { } target) GoTo(target); };
+        }
+        _nothing = standsOut.Note("Looking…");
 
         var week = AddSection("week", "Last 7 days");
         var tiles = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
@@ -73,6 +92,13 @@ internal sealed class InsightsTab : SettingsTab
         sessions.Note("FPS is the session's average; 1% low the frame rate of its slowest 1% of frames; hitches the frames that took " +
                       "over 50 ms. Limited by is a best guess from the loads: GPU (graphics card at 95%+), CPU (busiest core at 90%+) " +
                       "or cap (neither busy: a frame cap or v-sync). CPU and GPU are the highest temperatures in °C.");
+
+        var compare = AddSection("compare", "Before and after a change");
+        _compare.Columns([236, 112, 78, 74, 62, 72], "Changed", "Game", "FPS", "1% low", "GPU °C", "GPU W");
+        _compare.EmptyText = "Nothing to compare yet.";
+        compare.Span(_compare);
+        compare.Note($"A game before and after a change on the PC tab, or a new graphics driver. It takes at least {Findings.MinSessions} sessions of {Findings.MinMinutes} minutes on " +
+                     "each side, with no other change between them. The map, the game's own settings and its updates make a difference too, so a few percent say little.");
 
         var batteries = AddSection("batteries", "Batteries");
         _batteries.Columns([170, 110, 130, 220], "Device", "Now", "Used per day", "Last charged");
@@ -120,7 +146,7 @@ internal sealed class InsightsTab : SettingsTab
         foreach (var c in new[] { _nSecurity, _nStartup, _nProblems, _nBusy, _nHot }) notify.Span(c);
         notify.Note("Each comes from its part of the recording above, so it needs that part switched on. Windows' reports, Defender and " +
                     "new programs are checked hourly; the rest as it happens. While you play, they wait until the game has ended. " +
-                    "Click one to open this tab.");
+                    "Click one to open this tab, or the PC tab for a program that can be switched off there.");
         notify.Span(Ui.Button("Show a test notification", (_, _) => Tray.TestAlert()));
         Bind();
 
@@ -193,6 +219,9 @@ internal sealed class InsightsTab : SettingsTab
         public List<Dictionary<string, string>> Disks = [];
         public (long Bytes, int Files) Usage;
         public long TodayBytes;
+        public List<Finding> Findings = [];
+        public List<string> NotLookedAt = [];
+        public List<Findings.Comparison> Compared = [];
     }
 
     private async Task LoadHistory(bool force)
@@ -217,6 +246,8 @@ internal sealed class InsightsTab : SettingsTab
                 s.Hardware = History.ReadHardware(dir);
                 s.Disks = History.ReadLatestDisks(dir);
                 s.Usage = history.Usage();
+                s.Findings = LookNow(now, s.Events, s.NotLookedAt);
+                s.Compared = GearTray.Util.Findings.Compare(s.Events, s.Sessions);
                 try
                 {
                     s.TodayBytes = new DirectoryInfo(dir).Exists
@@ -238,6 +269,51 @@ internal sealed class InsightsTab : SettingsTab
     }
 
     private bool _again;
+
+    /// <summary>What stands out, from the history and the PC as it is right now. A part that can't be read is left out.</summary>
+    private static List<Finding> LookNow(DateTime now, IReadOnlyList<History.EventRow> events, List<string> notLookedAt)
+    {
+        List<T> Try<T>(string what, Func<List<T>> read)
+        {
+            try { return read(); }
+            catch (Exception ex) { Log.Warn($"What stands out, {what}: {ex.Message}"); notLookedAt.Add(what); return []; }
+        }
+        return GearTray.Util.Findings.Look(now, Try("screens", Displays.Screens),
+            Try("startup programs", () => StartupSwitch.List().Select(s => new StartingProgram(s.EventName, s.Title, s.Read() == "on")).ToList()),
+            Try("disks", () => DiskHealth.Warnings(DiskHealth.Read(), [])), events,
+            Try("recording", () => new List<bool> { RegistrySwitch.BackgroundRecording.Read() == "on" }).Contains(true));
+    }
+
+    private void ShowFindings(Snapshot d)
+    {
+        for (int i = 0; i < _findings.Length; i++)
+        {
+            var row = _findings[i];
+            row.Line.Visible = i < d.Findings.Count;
+            if (i >= d.Findings.Count) continue;
+            var f = d.Findings[i];
+            row.Text.Text = f.Text;
+            row.Target = f.Target;
+            row.Go.Text = f.Button ?? "";
+            row.Go.Visible = f.Button is not null;
+        }
+        _nothing.Visible = d.Findings.Count is 0 || d.Findings.Count > _findings.Length;
+        _nothing.Text = d.Findings.Count == 0 ? "Nothing right now." + (d.NotLookedAt.Count > 0 ? $" ({string.Join(" and ", d.NotLookedAt)} couldn't be looked at.)" : "") : $"… and {d.Findings.Count - _findings.Length} more.";
+        _compare.SetRows([.. d.Compared.Take(8).Select(c => new[]
+        {
+            $"{c.Time:d MMM}: {c.Change}", c.Game, $"{c.Before.Fps:0} → {c.After.Fps:0}",
+            Both(c.Before.Low, c.After.Low), Both(c.Before.GpuTemp, c.After.GpuTemp), Both(c.Before.GpuPower, c.After.GpuPower),
+        })]);
+
+        static string Both(double? a, double? b) => a is null || b is null ? "–" : $"{a:0} → {b:0}";
+    }
+
+    private void GoTo(string target)
+    {
+        if (!target.StartsWith("ms-settings:", StringComparison.Ordinal)) { Form.SelectTab(target); return; }
+        try { ShellOpen.Open(target); }
+        catch (Exception ex) { Log.Warn($"Couldn't open {target}: {ex.Message}"); Status("Windows' Settings couldn't be opened: " + ex.Message); }
+    }
 
     private void Show(Snapshot d)
     {
@@ -275,6 +351,7 @@ internal sealed class InsightsTab : SettingsTab
         _tProblems.Sub = bad.Count == 0 ? "none reported" : string.Join(", ", what);
         foreach (var t in new[] { _tGaming, _tFps, _tCpu, _tGpu, _tProblems }) t.Invalidate();
 
+        ShowFindings(d);
         ShowChart(d, now);
         ShowSessions(d);
         ShowBatteries(d, now);

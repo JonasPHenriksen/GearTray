@@ -55,7 +55,7 @@ internal static partial class Cli
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
          "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive",
-         "--export-settings", "--import-settings", "--status", "--self-test", "--setting", "--clean-start-test", "--ambient-test", "--help", "--start-installed", "--sound-test", "--backup-test", "--update-test"];
+         "--export-settings", "--import-settings", "--status", "--self-test", "--setting", "--clean-start-test", "--ambient-test", "--help", "--start-installed", "--sound-test", "--backup-test", "--update-test", "--pc", "--pc-test"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -116,6 +116,10 @@ internal static partial class Cli
                     return CleanStartTest(child: rest.Count > 1 && rest[1] == "child");
                 case "--sound-test":
                     return SoundTest(live: rest.Count > 1 && rest[1] == "live");
+                case "--pc":
+                    return PcList();
+                case "--pc-test":
+                    return PcTest();
                 case "--backup-test":
                     return BackupTest();
                 case "--update-test":
@@ -749,6 +753,7 @@ internal static partial class Cli
         ("--sound-test", "sound follows the headset: when, and between which outputs"),
         ("--backup-test", "backups: copies, a second folder, and putting settings, mouse and headset back"),
         ("--update-test", "which .NET is newer, and answers that aren't the release list"),
+        ("--pc-test", "Windows' settings changed and put back on a stand-in, what stands out, before and after"),
     ];
 
     /// <summary>

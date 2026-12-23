@@ -39,6 +39,7 @@ public sealed class SettingsForm : Form
             new ControllerTab(this, tray),
             new TabletTab(this, tray),
             new ProgramsTab(this, tray),
+            new PcTab(this, tray),
             new InsightsTab(this, tray),
             _general,
         ];
@@ -52,10 +53,10 @@ public sealed class SettingsForm : Form
         Controls.Add(bottom);
         ApplyVisibility();
         _general.FillVisibility(_all);
-        if (_all.FirstOrDefault(t => t.Key == tabKey)?.Page is { } page && _tabs.TabPages.Contains(page)) _tabs.SelectedTab = page;
+        if (tabKey is not null) SelectTab(tabKey.Split('.')[0]);
 
         _tabs.SelectedIndexChanged += (_, _) => SwitchTab();
-        Shown += async (_, _) => { await ReloadAll(); SwitchTab(); };
+        Shown += async (_, _) => { await ReloadAll(); SwitchTab(); if (tabKey?.Contains('.') == true) SelectTab(tabKey); };
         FormClosing += (_, _) => _active?.Deactivated();
         FormClosed += (_, _) =>
         {
@@ -75,10 +76,19 @@ public sealed class SettingsForm : Form
     /// <summary>The key of the tab on show.</summary>
     public string? SelectedTabKey => _all.FirstOrDefault(t => t.Page == _tabs.SelectedTab)?.Key;
 
-    /// <summary>Show a tab by its key (if it's shown at all).</summary>
+    /// <summary>Show a tab by its key ("pc"), or one of its blocks ("pc.startup"), if they're shown at all.</summary>
     public void SelectTab(string key)
     {
-        if (_all.FirstOrDefault(t => t.Key == key)?.Page is { } page && _tabs.TabPages.Contains(page)) _tabs.SelectedTab = page;
+        string tabKey = key.Split('.')[0];
+        if (_all.FirstOrDefault(t => t.Key == tabKey) is not { } tab) return;
+        var section = tab.Sections.FirstOrDefault(s => s.Id == key);
+        if (!_tabs.TabPages.Contains(tab.Page) || (section is not null && _tray.Settings.IsHidden(section.Id)))
+        {
+            Status($"“{section?.Title ?? tab.Title}” is hidden. The General tab lists it, to show it again.");
+            return;
+        }
+        _tabs.SelectedTab = tab.Page;
+        if (section?.Parent is ScrollableControl body) body.AutoScrollPosition = new Point(0, section.Top - body.AutoScrollPosition.Y);
     }
 
     protected override void OnLoad(EventArgs e)
@@ -147,6 +157,14 @@ public sealed class SettingsForm : Form
 
     /// <summary>Every tab as the devices and settings are now, for a tab that changed them itself.</summary>
     internal Task Reload() => ReloadAll(keepEdits: true);
+
+    /// <summary>Screens came, went or changed: the PC tab lists them.</summary>
+    public async void OnScreensChanged()
+    {
+        if (_loading || !Visible || _active is not PcTab pc) return;
+        try { await pc.Load(); }
+        catch (Exception ex) { Log.Error("Loading the PC tab", ex); }
+    }
 
     /// <param name="keepEdits">Leave tabs with changes that aren't applied yet as they are.</param>
     private async Task ReloadAll(bool keepEdits = false)

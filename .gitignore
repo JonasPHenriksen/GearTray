@@ -36,6 +36,7 @@ GearTray settings*.json
 GearTray 20*.json
 backups/
 source-folder.txt
+pc-settings.json
 settings.json*
 settings.unreadable-*.json
 status.json

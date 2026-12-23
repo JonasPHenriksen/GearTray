@@ -162,12 +162,56 @@ GearTray does those parts itself:
 - **Xbox button light**: controllers forget it on every reconnect, so GearTray
   sets it again each time.
 
+## The PC's own settings
+
+The **PC** tab shows some of Windows' settings and changes them:
+
+| Block | What | How |
+|---|---|---|
+| Screens | refresh rate and HDR of each screen | Windows' display functions (`ChangeDisplaySettingsEx`, `DisplayConfigSetDeviceInfo`) |
+| Mouse in Windows | mouse acceleration ("Enhance pointer precision"), pointer speed | `SystemParametersInfo` |
+| Power | the power plan; when the screens turn off and the PC sleeps | Windows' power functions (`powrprof.dll`) |
+| Programs that start with Windows | the Run keys and startup folders, on or off | the switch Task Manager uses (`StartupApproved` in the registry); the program's own entry isn't touched |
+| Games | Windows' Game Mode, background recording | `AutoGameModeEnabled` and `HistoricalCaptureEnabled` in the registry, as Windows' Settings app writes them |
+| Hardware | the graphics card's power and its limits, fan, clocks, temperatures, memory; graphics scheduling | **only shown** |
+
+- A change counts at once, and only when you click: nothing here is changed by
+  itself (but for a refresh rate you chose, see below), by a program profile, or
+  by a settings file or a backup.
+- What a setting was is written to `Data\pc-settings.json` before it is changed
+  the first time, and **Put back** next to it brings exactly that back. After
+  each change GearTray reads the setting again and says so if Windows kept
+  another value. (A GearTray run without admin rights keeps its own notes in
+  `%APPDATA%\GearTray`, and knows nothing of the installed one's.)
+- A new refresh rate is tried out first, without saving it: unless you press
+  "Keep" within 15 seconds the old one comes back, and so it does when a screen
+  key is pressed or GearTray ends meanwhile. Windows remembers a rate for each
+  combination of screens, so GearTray remembers the one you chose for a screen,
+  and sets it again when a screen key brings that screen up on another. "Put
+  back" therefore sets the old rate for all combinations too. A rate you set in
+  Windows counts instead, from then on.
+- Uninstalling GearTray leaves these settings as you set them.
+- Left alone on purpose: Defender, the firewall, UAC, Windows Update, services,
+  drivers and scheduled tasks, and overclocking, fans, voltages and power
+  limits. The last take the graphics card maker's program or the BIOS.
+  Graphics scheduling is only shown, since Windows doesn't say how it keeps it.
+
 ## Insights: the PC's history
 
 The **Insights** tab shows what the PC has been doing, from a history GearTray
 keeps in `C:\Program Files\GearTray\Data\history` (CSV files; a `README.txt`
 there describes every column):
 
+- **What stands out**, at the top: only what is worth doing something about, with
+  a button to where that's done if there is such a place. A screen well below the refresh rate it
+  offers, a program that has started with Windows for less than a week, a disk
+  warning, the CPU or GPU running hot, and games stuttering while Windows'
+  background recording is on.
+- **Before and after a change**: for each change on the PC tab that can matter to
+  games, and each new graphics driver, a game's frame rate, 1% low, GPU
+  temperature and power in the sessions before it and after it. It takes at least
+  two sessions of ten minutes on each side with no other change between them. The
+  changes are recorded with the devices' events, so it needs those ticked.
 - **Performance**: CPU load (and the busiest core), CPU and GPU temperature,
   GPU load, power, clocks, fan and what limits its clock, memory, video memory,
   FPS and 1% low, network speed. Every second while a game runs, otherwise one
@@ -213,7 +257,8 @@ there describes every column):
 - the CPU or GPU running hot
 
 They wait while a game runs (until the next start, if you shut down right after
-playing), and clicking one opens Insights.
+playing), and clicking one opens Insights, or the PC tab for a program that can
+be switched off there.
 - Optionally **every frame's time** in games, for finding stutter.
 
 Never recorded: key presses, mouse or controller input, window titles, which
@@ -444,6 +489,10 @@ it to get them. GearTray:
 - writes copies of its backups into the second folder with your normal rights,
   not its own (`Util/AsUser.cs`): any program can change that folder, and could
   otherwise send the write somewhere else with a link;
+- changes Windows' settings from its own window only (PC tab), never because a
+  file, a command line or another program asks: `Data\pc-settings.json` isn't part
+  of the settings file or the backups, and an entry another program made for its
+  start is only ever switched on or off, by its name;
 - only opens `update.bat` through Explorer, with your normal rights, and takes
   from Microsoft's release list nothing but version numbers and dates. What it
   installs always goes through Windows' admin prompt: without that, any program
@@ -572,6 +621,10 @@ whole test run), except `--screenshot` and `--uninstall`.
                                      each default output to what it is already, to see whether Windows takes that
 --backup-test                        offline checks of the backups on a made-up mouse and headset, in a temp folder
 --update-test [ask]                  offline checks of which .NET is newer; ask: also asks Microsoft now
+--pc                                 the settings on the PC tab as Windows has them now, and what they were before GearTray
+                                     changed them (only reads)
+--pc-test                            offline checks: Windows' settings changed and put back on a stand-in, the refresh rates
+                                     over a screen switch, "what stands out", before and after
 --export-settings FILE               the running GearTray writes its settings to FILE, as Export settings does, with the
                                      mouse's and headset's as last read (with none
                                      running, the installed GearTray's saved settings are copied)
@@ -654,7 +707,7 @@ that also stores it.
 GearTray/
 ├── GearTray.ico            the app icon, written from UI/Logo.cs by --write-icon
 ├── Program.cs              entry: tray mode, CLI, single instance
-├── Cli.cs                  command-line mode (Cli.Checks.cs: more of its offline checks)
+├── Cli.cs                  command-line mode (Cli.Checks.cs, Cli.Pc.cs: more of its offline checks)
 ├── HistorySample.cs        the made-up history for previews, and the history's tests and measurements
 ├── Hid/                    SetupAPI enumeration, overlapped HID I/O, feature reports
 ├── Devices/                one class per device, the keyboard's LED map, Xbox controllers, the device thread

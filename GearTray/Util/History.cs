@@ -67,8 +67,15 @@ public sealed class History : IDisposable
 
     // ---------- notifications ----------
 
-    /// <summary>Something looks wrong (title, text): raised on any thread; the tray shows it as a notification.</summary>
-    public event Action<string, string>? AlertRaised;
+    /// <summary>
+    /// Something looks wrong (title, text, and the tab or block it's about): raised on any thread; the tray shows it as a
+    /// notification.
+    /// </summary>
+    public event Action<string, string, string>? AlertRaised;
+
+    /// <summary>A program that can be switched off on the PC tab leads there, everything else to Insights.</summary>
+    internal static string Target(string category, string text) => category == "startup"
+        && System.Text.RegularExpressions.Regex.IsMatch(text, @"^(Run key entry|startup folder item) .+ \((you|all users|all users, 32-bit)\): ") ? "pc.startup" : "insights";
 
     private readonly object _alertGate = new();
     private readonly Dictionary<string, DateTime> _alertedAt = [];
@@ -104,7 +111,7 @@ public sealed class History : IDisposable
             // Only the upkeep's own finds wait for its end; the sampler's live alerts (busy, hot, memory) go out now.
             if (_alertBatch is not null && Environment.CurrentManagedThreadId == _alertBatchThread) { _alertBatch.Add((category, title, text)); return; }
         }
-        AlertRaised?.Invoke(title, text);
+        AlertRaised?.Invoke(title, text, Target(category, text));
     }
 
     /// <summary>The upkeep's notifications as one: a single one as it is, several as a count and their first lines.</summary>
@@ -117,7 +124,7 @@ public sealed class History : IDisposable
             _alertBatch = null;
         }
         if (batch.Count == 0) return;
-        if (batch.Count == 1) { AlertRaised?.Invoke(batch[0].Title, batch[0].Text); return; }
+        if (batch.Count == 1) { AlertRaised?.Invoke(batch[0].Title, batch[0].Text, Target(batch[0].Category, batch[0].Text)); return; }
         var kinds = batch.Select(b => b.Category).Distinct().ToList();
         string title = kinds.Count > 1 ? $"{batch.Count} things to look at" : kinds[0] switch
         {
@@ -126,7 +133,8 @@ public sealed class History : IDisposable
             "problems" => $"Windows reported {batch.Count} problems",
             _ => $"{batch.Count} things to look at",
         };
-        AlertRaised?.Invoke(title, string.Join("\n", batch.Select(b => kinds.Count > 1 ? $"{b.Title}: {b.Text}" : b.Text)));
+        var targets = batch.Select(b => Target(b.Category, b.Text)).Distinct().ToList();
+        AlertRaised?.Invoke(title, string.Join("\n", batch.Select(b => kinds.Count > 1 ? $"{b.Title}: {b.Text}" : b.Text)), targets is [var one] ? one : "insights");
     }
 
     /// <summary>What Windows reported, as a notification title, or null for kinds that aren't problems.</summary>
@@ -1261,7 +1269,8 @@ public sealed class History : IDisposable
         daily.csv               One row per day: hours on, gaming minutes, sessions, averages and maxima, network GB.
         events-YYYY-MM.csv      Things that happened: gear (GearTray start/stop), power (sleep, wake, displays, Windows
                                 start/shut down), device (connected/disconnected), game (start/end), change (in the
-                                hardware list, like a new driver or BIOS), and Windows' own reports: shutdown
+                                hardware list, like a new driver or BIOS), setting (one of Windows' own settings changed
+                                on GearTray's PC tab: what it was and is), and Windows' own reports: shutdown
                                 (unexpected), crash (games and GearTray only), hardware (WHEA errors), driver, disk, update,
                                 and security: what Microsoft Defender found (threat, severity, file) and did about it, files
                                 restored from its quarantine, protection switched off, and files, folders or programs it

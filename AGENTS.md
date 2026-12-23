@@ -22,6 +22,12 @@ a change.
   person says so.
 - Devices get only the commands of the open-source projects the README credits
   for them. Don't invent new ones.
+- Windows' own settings are changed only by a click on the PC tab, noted first and
+  read back (`GearTray/Util/PcSettings.cs`). No automatic changes (but for the
+  refresh rate a person chose, after a screen switch), none from a file or the
+  command line, and nothing that touches Defender, the firewall, UAC,
+  Windows Update, services, drivers or the hardware's limits. Ask the person before
+  a test changes one.
 - The installed GearTray runs with admin rights, so anything it reads from a
   place other programs can change is a risk. The README's "Running with admin
   rights" lists the rules; keep to them.
@@ -98,6 +104,10 @@ Several commands can run in one go, separated by `;;`.
   shows no tab items, and pressing a button that opens a dialog with Invoke
   blocks every later request to the app until the dialog closes. Use the
   commands above.
+  When a window itself has to be tested, plain window messages work, from a script with
+  admin rights and with the person's OK: `PostMessage` with BM_CLICK for buttons and
+  boxes, TCM_SETCURFOCUS for a tab, CB_SETCURSEL and then WM_COMMAND to the parent for
+  a list.
 - Most mouse and headset settings (DPI, EQ and so on) live in the devices, not
   in `settings.json`; the backups in `Data\backups` have them as last read. The
   device commands (`--mouse`, `--headset`,
