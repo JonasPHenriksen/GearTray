@@ -55,7 +55,7 @@ internal static partial class Cli
          "--open-test", "--write-icon", "--theme-preview", "--weather", "--screens", "--switch-screen", "--history-sample", "--history-bench",
          "--hardware", "--endsession-test", "--history-gaps-test", "--games", "--is-game", "--kb-hook-test", "--recovery-test", "--switch-notice-preview", "--settings-test", "--display-requests", "--shortcut-test", "--shortcut-hook-test", "--shortcut-live-test", "--shortcuts-preview", "--add-screen-macro", "--history-repair", "--history-repair-test",
          "--show-screens", "--screen-keys", "--screen-keys-test", "--busy-test", "--busy-bench", "--startup-check", "--tablet", "--tablet-test", "--tablet-drive",
-         "--export-settings", "--import-settings", "--status", "--self-test", "--setting", "--clean-start-test", "--ambient-test", "--help", "--start-installed", "--sound-test", "--backup-test", "--update-test", "--pc", "--pc-test"];
+         "--export-settings", "--import-settings", "--status", "--self-test", "--setting", "--clean-start-test", "--ambient-test", "--help", "--start-installed", "--sound-test", "--backup-test", "--update-test", "--pc", "--pc-test", "--hdr", "--hdr-watch", "--hdr-switch-test", "--hdr-test"];
 
     /// <summary>Runs one command, or several separated by ";;" (one elevation prompt for a whole test sequence).</summary>
     public static int Run(string[] args)
@@ -120,6 +120,14 @@ internal static partial class Cli
                     return PcList();
                 case "--pc-test":
                     return PcTest();
+                case "--hdr":
+                    return HdrList(ask: rest.Count > 1 && rest[1] == "ask");
+                case "--hdr-watch":
+                    return HdrWatch(rest.Count > 1 ? int.Parse(rest[1]) : 60);
+                case "--hdr-switch-test":
+                    return HdrSwitchTest();
+                case "--hdr-test":
+                    return HdrTest();
                 case "--backup-test":
                     return BackupTest();
                 case "--update-test":
@@ -754,6 +762,7 @@ internal static partial class Cli
         ("--backup-test", "backups: copies, a second folder, and putting settings, mouse and headset back"),
         ("--update-test", "which .NET and firmware are newer, and answers that aren't the lists"),
         ("--pc-test", "Windows' settings changed and put back on a stand-in, what stands out, before and after"),
+        ("--hdr-test", "HDR in games on a stand-in: when it's on, which games are there, what the stores say"),
     ];
 
     /// <summary>
@@ -1014,6 +1023,7 @@ internal static partial class Cli
         }
         Console.WriteLine($"CPU temperature: {(report.CpuTemperature is int t ? $"{t} °C" : $"not known ({report.CpuTemperatureStatus})")}");
         Console.WriteLine($"Game mode {(report.GameMode ? "on" : "off")}; game running: {report.Game ?? "none"}; program profile: {report.ProgramProfile ?? "none"}");
+        if (report.Hdr is { } hdr) Console.WriteLine($"HDR: {hdr}");
         Console.WriteLine(report.PenDrivesCursor
             ? "Tablet driver: on (the pen moves the cursor whenever the tablet is connected)"
             : "Tablet driver: off (turned off on the Tablet tab, or Wacom's driver is installed)");

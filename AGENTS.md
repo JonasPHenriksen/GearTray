@@ -24,8 +24,10 @@ a change.
   for them. Don't invent new ones.
 - Windows' own settings are changed only by a click on the PC tab, noted first and
   read back (`GearTray/Util/PcSettings.cs`). No automatic changes (but for the
-  refresh rate a person chose, after a screen switch), none from a file or the
-  command line, and nothing that touches Defender, the firewall, UAC,
+  refresh rate a person chose, after a screen switch, and HDR, once a person has
+  turned on "HDR in games" or clicked it in the tray menu:
+  `GearTray/Util/GameHdr.cs`), none from a file or the
+  command line (but for `--hdr-switch-test`, which puts HDR back), and nothing that touches Defender, the firewall, UAC,
   Windows Update, services, drivers or the hardware's limits. Ask the person before
   a test changes one.
 - The installed GearTray runs with admin rights, so anything it reads from a

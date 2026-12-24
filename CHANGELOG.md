@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.30.0 (2026-12-24)
+
+- **HDR in games.** Windows has one HDR switch for a whole screen, and the
+  desktop looks better without it. Turned on, the new block on the PC tab keeps
+  HDR off on the desktop and switches it on while a ticked game runs. A game is
+  ticked by itself if Steam or the Microsoft Store lists HDR for it, and your
+  own tick always counts. Not every game with HDR is listed, so GearTray says
+  so once when you've played one without it. Games from Steam, Epic, GOG, the
+  Xbox app and Windows' own list are found. You choose on which screens. Off
+  until you switch it on.
+- **HDR for once, in the tray menu.** "HDR for the next game" switches it on
+  before the game starts, for games that only look for HDR then. "HDR for this
+  video" keeps it on until no video has played for five minutes, or the browser
+  is closed; reload the page after switching it on.
+- **Command line.** `--hdr` lists the games, `--hdr-watch` shows when a starting
+  game can be noticed, `--hdr-switch-test` switches HDR and back, and
+  `--hdr-test` is new in `--self-test`. `--status` says what HDR is on for.
+
 ## 0.29.0 (2026-12-23)
 
 - **Newer firmware is noticed.** Once a week GearTray looks whether ASUS has a

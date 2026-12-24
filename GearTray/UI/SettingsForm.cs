@@ -166,6 +166,14 @@ public sealed class SettingsForm : Form
         catch (Exception ex) { Log.Error("Loading the PC tab", ex); }
     }
 
+    /// <summary>HDR in games: another game on the list, an answer from a store, or a game that started.</summary>
+    public async void OnHdrChanged()
+    {
+        if (_loading || !Visible || _active is not PcTab pc) return;
+        try { await pc.LoadHdr(); }
+        catch (Exception ex) { Log.Error("Loading HDR in games", ex); }
+    }
+
     /// <param name="keepEdits">Leave tabs with changes that aren't applied yet as they are.</param>
     private async Task ReloadAll(bool keepEdits = false)
     {

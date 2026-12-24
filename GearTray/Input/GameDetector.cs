@@ -124,6 +124,21 @@ public sealed class GameDetector : IDisposable
         return LibraryFolders.Any(f => path.Contains(f, StringComparison.OrdinalIgnoreCase)) || WindowsKnowsAsGame(path);
     }
 
+    /// <summary>Never a game: on the user's "never a game" list, or one of the launchers and tools that sit among games.</summary>
+    internal static bool IsNoGame(string path, IEnumerable<string> ignored) =>
+        ignored.Any(n => Normalize(n).Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase)) || NotGames.Any(n => path.Contains(n, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The game's own folder in its library (C:\…\steamapps\common\ELDEN RING), or null outside the libraries.</summary>
+    internal static string? LibraryGameFolder(string path)
+    {
+        foreach (var folder in LibraryFolders)
+        {
+            int i = path.IndexOf(folder, StringComparison.OrdinalIgnoreCase);
+            if (i >= 0 && path.IndexOf('\\', i + folder.Length) is var end && end > i + folder.Length) return path[..end];
+        }
+        return null;
+    }
+
     // ---------- Windows' own list of games ----------
     // Windows' Game Bar keeps every program it has recognised as a game (from its game database, or because the user
     // said so) under HKCU\System\GameConfigStore\Children, each with MatchedExeFullPath. That finds games wherever

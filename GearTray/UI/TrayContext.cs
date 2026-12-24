@@ -142,6 +142,7 @@ public sealed partial class TrayContext : ApplicationContext
             KeepBackup();
             CheckForUpdate();
             CheckForFirmware();
+            LookUpHdr();
             if (Pc.Trying) Task.Run(Pc.EndStuckTrial);
         };
         _statusTimer.Start();
@@ -203,6 +204,7 @@ public sealed partial class TrayContext : ApplicationContext
         Step("base station screen", ApplyHeadsetScreen);
         Step("sound output", ApplyHeadsetSound);
         Step("controller light", ReapplyControllerLight);
+        Step("HDR in games", Hdr.Start);
         Step("history", ApplyHistory);
         Step("held notifications", TakeHeldAlerts);
         if (SettingsStore.LoadProblem is string problem)
@@ -1163,6 +1165,8 @@ public sealed partial class TrayContext : ApplicationContext
             _menu.Items.Add(game);
         }
 
+        AddHdrToMenu();
+
         if (!Elevation.IsAdmin)
         {
             Info("Running without admin rights: some parts are off");
@@ -1405,7 +1409,7 @@ public sealed partial class TrayContext : ApplicationContext
         using var me = System.Diagnostics.Process.GetCurrentProcess();
         return new StatusReport(
             Application.ProductVersion, me.Id, Elevation.IsAdmin, me.StartTime, DateTime.Now, SettingsStore.FilePath, devices,
-            Sampler.Latest?.Stats?.CpuTemp, CpuTemperature.Status, GameModeActive, CurrentGame, ActiveProfile?.Name, PenActive);
+            Sampler.Latest?.Stats?.CpuTemp, CpuTemperature.Status, GameModeActive, CurrentGame, ActiveProfile?.Name, PenActive, HdrStatus());
     }
 
     private AppSettings? _importOnExit;

@@ -11,6 +11,7 @@ public sealed partial class TrayContext
     private void StartPc()
     {
         Pc = new PcSettings(Path.Combine(Log.Directory, "pc-settings.json"), text => History.Note("setting", text));
+        CreateHdr();
         if (PreviewOnly) return;
         Displays.Switching += Pc.BeforeSwitch;
         Displays.SwitchDone += Pc.AfterSwitch;
@@ -18,13 +19,14 @@ public sealed partial class TrayContext
 
     private void StopPc()
     {
+        Hdr.Stop(); // first: switching it can bring back a refresh rate
         Displays.Switching -= Pc.BeforeSwitch;
         Displays.SwitchDone -= Pc.AfterSwitch;
         if (!PreviewOnly) Pc.EndTrial(attempts: 5); // here and now: nothing else would, once GearTray has ended
     }
 
     /// <summary>The screens changed, by GearTray or in Windows: a rate set there counts, and an open PC tab shows them as they are.</summary>
-    private void PcScreensChanged() => Task.Run(Pc.NoticeRates).ContinueWith(_ => _ui.Post(_ => _form?.OnScreensChanged(), null), TaskScheduler.Default);
+    private void PcScreensChanged() => Task.Run(() => { Hdr.ScreensChanged(); Pc.NoticeRates(); }).ContinueWith(_ => _ui.Post(_ => _form?.OnScreensChanged(), null), TaskScheduler.Default);
 
     private volatile bool _hardwareShown;
 

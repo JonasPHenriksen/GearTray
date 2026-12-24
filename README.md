@@ -176,7 +176,8 @@ The **PC** tab shows some of Windows' settings and changes them:
 | Hardware | the graphics card's power and its limits, fan, clocks, temperatures, memory; graphics scheduling | **only shown** |
 
 - A change counts at once, and only when you click: nothing here is changed by
-  itself (but for a refresh rate you chose, see below), by a program profile, or
+  itself (but for a refresh rate you chose, see below, and HDR if you turn on
+  "HDR in games", the next section), by a program profile, or
   by a settings file or a backup.
 - What a setting was is written to `Data\pc-settings.json` before it is changed
   the first time, and **Put back** next to it brings exactly that back. After
@@ -195,6 +196,47 @@ The **PC** tab shows some of Windows' settings and changes them:
   drivers and scheduled tasks, and overclocking, fans, voltages and power
   limits. The last take the graphics card maker's program or the BIOS.
   Graphics scheduling is only shown, since Windows doesn't say how it keeps it.
+
+## HDR in games
+
+Windows has one HDR switch for a whole screen, and with it on, everything that
+isn't HDR looks different. **HDR in games** on the PC tab, once you turn it on, keeps it
+off on the desktop and switches it on while a ticked game runs:
+
+- **Which games.** The list has the installed games of Steam, Epic, GOG and the
+  Xbox app, the ones Windows' Game Bar knows, and any other GearTray sees
+  running. A game is ticked by itself if its store lists HDR: Steam does ("HDR
+  available"), and the Microsoft Store does, for the PC and the Xbox separately.
+  Epic and GOG games are looked up on Steam by name, and only a game with exactly
+  that name counts. A yes can be relied on, a no can't: Red Dead
+  Redemption 2 has HDR and Steam doesn't list it. So your own tick always
+  counts, and after ten minutes in a game that ran without HDR GearTray says so,
+  once per game.
+- **When.** On as soon as Steam says it's starting the game or its first program
+  runs (GearTray looks four times a second), because some games look for HDR only
+  while they start. Off a few seconds after its last program has ended; a
+  launcher that closes gets 45 seconds to bring up the game. In between it stays
+  on, also while another window is in front: each switch makes the screen black
+  for a moment. If you switch HDR by hand meanwhile, GearTray leaves it so until
+  the game has ended.
+- **Which screens.** The main one, if it's ticked. Every screen with HDR that
+  GearTray has seen is listed, since many take HDR and look worse with it.
+- **For once**, in the tray menu: **HDR for the next game** switches it on right
+  away and off after that game, whatever its tick, or after five minutes if none
+  was started. **HDR for this video** keeps it on while a video plays (a browser
+  or player keeps the display on then, which `powercfg /requests` shows) and
+  switches it off five minutes after the last one, or when the program is
+  closed. Reload the page (F5) after switching it on: YouTube in Firefox only looks
+  for HDR when it opens.
+
+The look-ups go to store.steampowered.com (a game's Steam number, or its name for
+a game from elsewhere) and displaycatalog.mp.microsoft.com (its store id), once
+per game, and again every two months for one that wasn't listed. Only yes or no is taken from
+an answer. They start when HDR in games is turned on, and can be switched off.
+Neither address is documented for programs; if one changes, the block says so.
+The list, the ticks and which screen has to be switched off again are in
+`Data\hdr-games.json`, not in the settings file or the backups. After a crash the
+next start switches HDR off.
 
 ## Insights: the PC's history
 
@@ -510,8 +552,13 @@ it to get them. GearTray:
 - writes copies of its backups into the second folder with your normal rights,
   not its own (`Util/AsUser.cs`): any program can change that folder, and could
   otherwise send the write somewhere else with a link;
-- changes Windows' settings from its own window only (PC tab), never because a
-  file, a command line or another program asks: `Data\pc-settings.json` isn't part
+- finds installed games in files and a registry value that other programs can change
+  (`Util/InstalledGames.cs`). It never runs or writes anything there, reads only
+  from this PC's drives and up to a size, and takes a name, a folder to compare
+  with and a number. The worst another program can do with them is switch HDR on;
+- changes Windows' settings from its own window and tray menu only, never because a
+  file, a command line or another program asks (HDR for a game you ticked is the
+  one exception): `Data\pc-settings.json` isn't part
   of the settings file or the backups, and an entry another program made for its
   start is only ever switched on or off, by its name;
 - only opens `update.bat` through Explorer, with your normal rights, and takes
@@ -650,6 +697,14 @@ whole test run), except `--screenshot` and `--uninstall`.
                                      changed them (only reads)
 --pc-test                            offline checks: Windows' settings changed and put back on a stand-in, the refresh rates
                                      over a screen switch, "what stands out", before and after
+--hdr [ask]                          the screens' HDR, the installed games and whether HDR comes on for each (only reads);
+                                     ask: also asks Steam and Microsoft now
+--hdr-watch SECONDS                  start a game meanwhile: when Steam's note, its first program and its window come, and
+                                     when HDR is on (only reads)
+--hdr-switch-test                    the main screen's HDR switched and back: how long it takes, and whether the refresh rate
+                                     stays (the screen goes black for a moment)
+--hdr-test                           offline checks of HDR in games on a made-up PC: when it's on, which games are found,
+                                     what the stores' answers mean
 --export-settings FILE               the running GearTray writes its settings to FILE, as Export settings does, with the
                                      mouse's and headset's as last read (with none
                                      running, the installed GearTray's saved settings are copied)
@@ -732,7 +787,7 @@ that also stores it.
 GearTray/
 ├── GearTray.ico            the app icon, written from UI/Logo.cs by --write-icon
 ├── Program.cs              entry: tray mode, CLI, single instance
-├── Cli.cs                  command-line mode (Cli.Checks.cs, Cli.Pc.cs: more of its offline checks)
+├── Cli.cs                  command-line mode (Cli.Checks.cs, Cli.Pc.cs, Cli.Hdr.cs: more of its offline checks)
 ├── HistorySample.cs        the made-up history for previews, and the history's tests and measurements
 ├── Hid/                    SetupAPI enumeration, overlapped HID I/O, feature reports
 ├── Devices/                one class per device, the keyboard's LED map, Xbox controllers, the device thread
@@ -741,5 +796,6 @@ GearTray/
 │                           the Shortcuts list and its blocker, the tablet's pen driver
 ├── UI/                     tray icon, logo, light/dark theme, settings window (one file per tab), keyboard painter, controller view
 └── Util/                   settings, log, elevation, the logon task and its clean start, PC stats and the shared
-                            sampler, the history (recorder, hardware list, disk health, Windows' problem reports)
+                            sampler, the history (recorder, hardware list, disk health, Windows' problem reports),
+                            the PC tab's settings, HDR in games
 ```

@@ -3,7 +3,7 @@ using GearTray.Util;
 namespace GearTray.UI.Tabs;
 
 /// <summary>
-/// The PC's own settings, as Windows has them: screens, mouse, power, the programs that start by themselves, games; and
+/// The PC's own settings, as Windows has them: screens, HDR in games, mouse, power, the programs that start by themselves, games; and
 /// the hardware, only shown. A change is made at once when something is clicked (there's no Apply), and "Put back"
 /// appears next to what GearTray changed. See PcSettings.
 /// </summary>
@@ -41,6 +41,11 @@ internal sealed class PcTab : SettingsTab
     }
 
     private readonly ScreenRow[] _screens = [.. Enumerable.Range(0, 6).Select(_ => new ScreenRow())];
+    private readonly CheckBox _hdrOn = new() { Text = "HDR off on the desktop, and on by itself while a game ticked here runs", AutoSize = true };
+    private readonly CheckedListBox _hdrGames = new() { Width = 600, Height = 170, CheckOnClick = true, IntegralHeight = false, HorizontalScrollbar = true };
+    private readonly CheckBox _hdrLookUp = new() { Text = "Look up which games have HDR, once per game, in Steam's and Microsoft's stores", AutoSize = true };
+    private readonly CheckBox[] _hdrScreens = [.. Enumerable.Range(0, 6).Select(_ => new CheckBox { AutoSize = true, Visible = false, Margin = new Padding(3, 5, 12, 3) })];
+    private readonly Label _hdrState = new() { AutoSize = true, MaximumSize = new Size(580, 0), Margin = new Padding(3, 4, 3, 4) };
     private readonly CheckBox _acceleration = new() { Text = "The pointer goes further when you move faster (“Enhance pointer precision”)", AutoSize = true };
     private readonly LabeledSlider _speed = new(1, 20, v => v == 10 ? "10 (Windows' default)" : v.ToString());
     private readonly System.Windows.Forms.Timer _speedSettles = new() { Interval = 400 };
@@ -68,7 +73,7 @@ internal sealed class PcTab : SettingsTab
 
     public PcTab(SettingsForm form, TrayContext tray) : base(form, tray, "pc", "PC")
     {
-        Info.Text = "Windows' own settings. A change counts at once, and “Put back” appears next to it. GearTray changes nothing here by itself, except to keep a refresh rate you chose.";
+        Info.Text = "Windows' own settings. A change counts at once, and “Put back” appears next to it. GearTray changes nothing here by itself, except to keep a refresh rate you chose, and to switch HDR for games once you've turned that on.";
 
         BackButton Back() => new(PutBack);
         var screens = AddSection("screens", "Screens");
@@ -83,6 +88,40 @@ internal sealed class PcTab : SettingsTab
         }
         screens.Note("A new refresh rate is tried first: without “Keep” within 15 seconds it goes back. GearTray keeps the rate you choose for a screen " +
                      "when your screen keys switch screens (Windows remembers one for each combination of screens), so “Put back” counts for all of them too.");
+
+        var hdr = AddSection("hdr", "HDR in games");
+        hdr.Span(_hdrOn);
+        hdr.Span(_hdrGames);
+        hdr.Span(Section.Line([Section.Caption("On these screens:"), .. _hdrScreens]));
+        foreach (var box in _hdrScreens)
+            box.CheckedChanged += async (_, _) =>
+            {
+                if (box.Tag is not GameHdr.HdrScreen screen) return;
+                bool use = box.Checked;
+                await SetHdr(() => Tray.Hdr.UseScreen(screen.Key, use), use ? $"GearTray switches HDR on the {screen.Name}." : $"GearTray leaves HDR on the {screen.Name} alone.");
+            };
+        hdr.Span(_hdrLookUp);
+        hdr.Span(_hdrState);
+        hdr.Note("A game is ticked by itself if its store lists HDR. Some games have HDR without being listed: tick those yourself. HDR stays on until the " +
+                 "game has ended, also while you're in another window, because each switch makes the screen black for a moment. Only the main screen " +
+                 "is switched, if it's ticked: many screens take HDR but look worse with it. The tray menu has “HDR for the next game” and “HDR for this video”, for once. A game that's missing here can be added under Game " +
+                 "mode on the Keyboard tab.");
+        _hdrOn.CheckedChanged += async (_, _) =>
+        {
+            bool on = _hdrOn.Checked;
+            await SetHdr(() => Tray.Hdr.SetAutomatic(on), on ? "HDR comes on for the games ticked here." : "GearTray doesn't switch HDR by itself any more.");
+        };
+        _hdrLookUp.CheckedChanged += async (_, _) =>
+        {
+            bool on = _hdrLookUp.Checked;
+            await SetHdr(() => Tray.Hdr.SetLookUp(on), on ? "Games are looked up." : "Games aren't looked up any more.");
+        };
+        _hdrGames.ItemCheck += (_, e) =>
+        {
+            if (_filling || _hdrGames.Items[e.Index] is not Item<HdrGame> { Value: var game }) return;
+            bool on = e.NewValue == CheckState.Checked;
+            Page.BeginInvoke(async () => await SetHdr(() => Tray.Hdr.Choose(game.Key, on), $"{game.Name}: HDR {(on ? "on" : "off")}."));
+        };
 
         var mouse = AddSection("mouse", "Mouse in Windows");
         (_accelerationBack, _speedBack) = (Back(), Back());
@@ -175,6 +214,17 @@ internal sealed class PcTab : SettingsTab
         finally { _one.Release(); }
     }
 
+    /// <summary>HDR in games: GearTray's own notes, not a setting of Windows, so there's nothing to put back.</summary>
+    private async Task SetHdr(Action change, string done)
+    {
+        if (_filling || TrayContext.PreviewOnly) return;
+        try { await Task.Run(() => { change(); _ = Tray.Hdr.LookUpAsync(DateTime.Now); }); }
+        catch (Exception ex) { Log.Warn("HDR in games: " + ex.Message); done = $"That couldn't be saved: {ex.Message}"; }
+        if (_startup.IsDisposed) return;
+        await LoadHdr();
+        Status(done);
+    }
+
     /// <summary>A new refresh rate: tried, not saved, until "Keep" is pressed.</summary>
     private async Task ChangeRate(ScreenRow row)
     {
@@ -242,8 +292,50 @@ internal sealed class PcTab : SettingsTab
             Try("graphics scheduling", Displays.GpuScheduling, null), Try("graphics card power limits", PcStats.GpuPowerLimits, null));
     }
 
+    /// <summary>The games and their ticks as they are.</summary>
+    /// <param name="look">Also look what's installed now.</param>
+    internal async Task LoadHdr(bool look = false)
+    {
+        var hdr = Tray.Hdr;
+        var (games, screens) = await Task.Run(() => { if (look) hdr.Refresh(); return (hdr.Games(), hdr.Screens()); });
+        if (_startup.IsDisposed) return;
+        bool filling = _filling;
+        _filling = true;
+        try
+        {
+            _hdrOn.Checked = hdr.Automatic;
+            _hdrLookUp.Checked = hdr.LookUp;
+            for (int i = 0; i < _hdrScreens.Length; i++)
+            {
+                var screen = i < screens.Count ? screens[i] : null;
+                (_hdrScreens[i].Tag, _hdrScreens[i].Text, _hdrScreens[i].Visible) = (screen, screen?.Name ?? "", screen is not null);
+                _hdrScreens[i].Checked = screen?.Use == true;
+            }
+            int top = _hdrGames.TopIndex;
+            _hdrGames.Items.Clear();
+            foreach (var g in games) _hdrGames.Items.Add(new Item<HdrGame>($"{g.Name}: {About(g)}", g), g.On());
+            if (top >= 0 && top < _hdrGames.Items.Count) _hdrGames.TopIndex = top;
+            _hdrGames.Height = Math.Clamp(games.Count, 2, 9) * _hdrGames.ItemHeight + 24;
+            var now = hdr.Now;
+            _hdrState.Text = games.Count == 0 ? "No games found yet. One you play comes on the list by itself."
+                : hdr.Automatic && !now.Screen && !TrayContext.PreviewOnly ? "Your main screen has no HDR, or isn't ticked here, so nothing is switched."
+                : now.Reason.Length > 0 ? (now.Problem is { } p ? $"HDR couldn't be switched on for {now.Reason}: {p}." : $"HDR is on for {now.Reason}.")
+                : hdr.LookUpProblem is { } why ? $"Looking up games didn't work: {why}. GearTray tries again every hour."
+                : hdr.Automatic ? "No game that's ticked is running, so HDR is off." : "This is off: GearTray doesn't switch HDR by itself.";
+        }
+        finally { _filling = filling; }
+
+        static string About(HdrGame g)
+        {
+            string store = g.Steam is not null ? "Steam" : "its store";
+            return g.Choice is bool chosen ? (chosen ? "you switched HDR on" : g.Listed == true ? $"you switched HDR off ({store} lists it)" : "you switched HDR off")
+                : g.Listed switch { true => $"{store} lists HDR", false => $"{store} doesn't list HDR", _ => g.Checked is null ? "not looked up yet" : "no store GearTray asks knows it" };
+        }
+    }
+
     protected override async Task LoadAsync()
     {
+        await LoadHdr(look: true);
         var now = await Task.Run(Read);
         if (_startup.IsDisposed) return;
         _filling = true;

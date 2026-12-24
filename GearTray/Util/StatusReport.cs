@@ -34,4 +34,6 @@ public sealed record StatusReport(
     string? Game,
     string? ProgramProfile,
     /// <summary>GearTray's own tablet driver moves the cursor (on, and Wacom's driver isn't installed).</summary>
-    bool PenDrivesCursor);
+    bool PenDrivesCursor,
+    /// <summary>What HDR is on for, in words; null from a GearTray before 0.30.</summary>
+    string? Hdr = null);
